@@ -11,10 +11,12 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -424,6 +426,17 @@ class EngineTest {
       assertEquals(99, step(e.run(list.get("runs").get(0).get("id").asText()), "s").get("output").asInt());
       assertEquals(1, list.get("counts").get("WAITING").asInt());
     }
+  }
+
+  @Test void typicalAndSlowDurationsAreNotPushedUpByOne() {
+    assertEquals(0, Engine.percentile(List.of(), 0.5));
+    assertEquals(70, Engine.percentile(List.of(70L), 0.95));
+    // Half of two runs took 10 ms or less; the old answer was the slower one.
+    assertEquals(10, Engine.percentile(List.of(20L, 10L), 0.5));
+    assertEquals(20, Engine.percentile(List.of(40L, 10L, 30L, 20L), 0.5));
+    List<Long> twenty = LongStream.rangeClosed(1, 20).boxed().toList();
+    assertEquals(19, Engine.percentile(twenty, 0.95));
+    assertEquals(20, Engine.percentile(twenty, 1.0));
   }
 
   @Test void listsAndCounts() throws Exception {

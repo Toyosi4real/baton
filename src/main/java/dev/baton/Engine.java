@@ -939,11 +939,13 @@ public final class Engine implements AutoCloseable {
     }
   }
 
-  private static long percentile(List<Long> values, double p) {
+  /** The smallest value that at least this share of the values do not exceed (nearest rank); 0 when there are none. */
+  static long percentile(List<Long> values, double p) {
     if (values.isEmpty()) return 0;
     List<Long> sorted = new ArrayList<>(values);
     Collections.sort(sorted);
-    return sorted.get((int) Math.min(sorted.size() - 1, Math.floor(p * sorted.size())));
+    int rank = (int) Math.ceil(p * sorted.size());
+    return sorted.get(Math.max(0, Math.min(sorted.size() - 1, rank - 1)));
   }
 
   /** What the journal held when the engine opened: runs still in progress, steps cut off, bytes dropped. */
