@@ -9,6 +9,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
@@ -59,7 +60,7 @@ public final class Steps {
       String u = url.textValue();
       if (!u.contains("{{") && !u.startsWith("http://") && !u.startsWith("https://"))
         throw new IllegalArgumentException("params.url must start with http:// or https://, got '" + u + "'");
-      String method = p.path("method").asText("GET").toUpperCase();
+      String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException("params.method must be GET, POST, PUT, PATCH or DELETE");
       if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");
     }
@@ -71,7 +72,7 @@ public final class Steps {
         uri = URI.create(p.path("url").asText());
         if (uri.getScheme() == null || !(uri.getScheme().equals("http") || uri.getScheme().equals("https"))) throw new IllegalArgumentException();
       } catch (IllegalArgumentException e) { throw new Fatal("'" + p.path("url").asText() + "' is not an http or https URL"); }
-      String method = p.path("method").asText("GET").toUpperCase();
+      String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))
           .header("Idempotency-Key", ctx.idempotencyKey());
       JsonNode body = p.get("body");

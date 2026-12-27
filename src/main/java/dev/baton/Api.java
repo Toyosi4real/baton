@@ -12,6 +12,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executors;
 
@@ -113,7 +114,7 @@ public final class Api implements AutoCloseable {
         }
         String status = q.get("status");
         if (status != null && !status.isBlank()) {
-          status = status.toUpperCase();
+          status = status.toUpperCase(Locale.ROOT);
           if (!java.util.Set.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED").contains(status))
             throw new IllegalArgumentException("'status' must be running, waiting, completed, failed or cancelled");
         }

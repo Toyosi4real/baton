@@ -13,6 +13,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
@@ -615,7 +616,7 @@ public final class Engine implements AutoCloseable {
     try {
       Run run = need(runId);
       if (name == null || name.isBlank()) throw new IllegalArgumentException("a signal needs a 'name'");
-      if (run.status != RunStatus.RUNNING) throw new Conflict("this run is " + run.status.name().toLowerCase() + " and no longer accepts signals");
+      if (run.status != RunStatus.RUNNING) throw new Conflict("this run is " + run.status.name().toLowerCase(Locale.ROOT) + " and no longer accepts signals");
       ObjectNode e = ev("signal", run).put("name", name);
       e.set("payload", payload == null ? NullNode.instance : payload);
       emit(e);
@@ -653,7 +654,7 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try {
       Run run = need(runId);
-      if (run.status != RunStatus.FAILED) throw new Conflict("only a failed run can be retried; this one is " + run.status.name().toLowerCase());
+      if (run.status != RunStatus.FAILED) throw new Conflict("only a failed run can be retried; this one is " + run.status.name().toLowerCase(Locale.ROOT));
       emit(ev("run_retried", run));
       advance(run);
       out = summary(run);
@@ -718,12 +719,12 @@ public final class Engine implements AutoCloseable {
       for (String k : List.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED")) c.put(k, 0);
       List<Run> all = new ArrayList<>(runs.values());
       Collections.reverse(all);
-      String q = query == null || query.isBlank() ? null : query.trim().toLowerCase();
+      String q = query == null || query.isBlank() ? null : query.trim().toLowerCase(Locale.ROOT);
       int matched = 0;
       for (Run r : all) {
         if (workflow != null && !workflow.isBlank() && !r.def.name().equals(workflow)) continue;
-        if (q != null && !r.id.contains(q) && !(r.key != null && r.key.toLowerCase().contains(q))
-            && !(r.input != null && Json.text(r.input).toLowerCase().contains(q))) continue;
+        if (q != null && !r.id.contains(q) && !(r.key != null && r.key.toLowerCase(Locale.ROOT).contains(q))
+            && !(r.input != null && Json.text(r.input).toLowerCase(Locale.ROOT).contains(q))) continue;
         boolean waiting = r.status == RunStatus.RUNNING
             && r.steps.values().stream().anyMatch(s -> s.status == StepStatus.WAITING && "signal".equals(s.waitKind));
         c.merge(r.status.name(), 1, Integer::sum);

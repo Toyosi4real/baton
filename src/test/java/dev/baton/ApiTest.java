@@ -13,6 +13,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -112,6 +113,24 @@ class ApiTest {
     assertEquals(404, get("/api/runs/run_missing").status());
     assertEquals(404, get("/api/nothing").status());
     assertEquals(413, post("/api/workflows", "{\"name\":\"" + "x".repeat(1_100_000) + "\"}").status());
+  }
+
+  @Test void statusNamesDoNotDependOnTheServersLanguage() throws Exception {
+    Locale before = Locale.getDefault();
+    Locale.setDefault(Locale.forLanguageTag("tr-TR"));  // where "waiting" in capitals is not "WAITING"
+    try {
+      post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}");
+      String id = post("/api/workflows/w/runs", "{}").body().get("id").asText();
+      Res waiting = get("/api/runs?status=waiting");
+      assertEquals(200, waiting.status());
+      assertEquals(1, waiting.body().get("runs").size());
+      assertEquals(200, post("/api/runs/" + id + "/cancel", null).status());
+      Res late = post("/api/runs/" + id + "/signal", "{\"name\":\"go\"}");
+      assertEquals(409, late.status());
+      assertTrue(late.body().get("error").asText().contains("this run is cancelled"), late.body().get("error").asText());
+    } finally {
+      Locale.setDefault(before);
+    }
   }
 
   @Test void anHttpStepCallsARealServer() throws Exception {
