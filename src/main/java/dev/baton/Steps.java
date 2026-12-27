@@ -3,6 +3,7 @@ package dev.baton;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -83,13 +84,15 @@ public final class Steps {
       });
       b.method(method, hasBody ? HttpRequest.BodyPublishers.ofString(body.isTextual() ? body.textValue() : Json.text(body))
                                : HttpRequest.BodyPublishers.noBody());
-      HttpResponse<byte[]> res = client.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+      // Read as a stream and stop just past the limit, so a huge or endless response cannot fill the memory.
+      HttpResponse<InputStream> res = client.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+      byte[] bytes;
+      try (InputStream in = res.body()) { bytes = in.readNBytes(MAX_BODY + 1); }
       int code = res.statusCode();
       String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
       if (code == 408 || code == 429 || code >= 500) throw new Exception("HTTP " + code + " from " + host);
       if (code < 200 || code >= 300) throw new Fatal("HTTP " + code + " from " + host);
       ObjectNode out = Json.obj().put("status", code);
-      byte[] bytes = res.body();
       if (bytes.length > MAX_BODY) throw new Fatal("the response from " + host + " is larger than 1 MB");
       String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
       JsonNode parsed = null;

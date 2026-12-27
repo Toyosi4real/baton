@@ -5,15 +5,20 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpServer;
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -153,6 +158,31 @@ class ApiTest {
     // 401 is the caller's mistake, so it is not retried despite max_attempts 3.
     assertEquals(1, gone.get("attempts").size());
     assertTrue(gone.get("error").asText().startsWith("HTTP 401 from 127.0.0.1"), gone.get("error").asText());
+  }
+
+  @Test void anHttpStepStopsReadingAResponseThatIsTooLarge() throws Exception {
+    final long most = 64L << 20;
+    AtomicLong sent = new AtomicLong();
+    HttpServer big = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    big.createContext("/", x -> {
+      x.sendResponseHeaders(200, 0);
+      byte[] chunk = new byte[64 << 10];
+      try (OutputStream out = x.getResponseBody()) {
+        while (sent.get() < most) { out.write(chunk); sent.addAndGet(chunk.length); }
+      } catch (IOException gone) { /* the step hung up, as it should */ }
+    });
+    big.start();
+    try {
+      post("/api/workflows", "{\"name\":\"big\",\"steps\":[{\"id\":\"call\",\"type\":\"http\",\"retry\":{\"max_attempts\":3,\"backoff_ms\":10},"
+          + "\"params\":{\"url\":\"http://127.0.0.1:" + big.getAddress().getPort() + "/\"}}]}");
+      JsonNode r = awaitRun(post("/api/workflows/big/runs", "{}").body().get("id").asText(), "FAILED");
+      JsonNode call = r.get("steps").get(0);
+      assertTrue(call.get("error").asText().contains("larger than 1 MB"), call.get("error").asText());
+      assertEquals(1, call.get("attempts").size());
+      assertTrue(sent.get() < most, "the whole " + sent.get() + " bytes were read");
+    } finally {
+      big.stop(0);
+    }
   }
 
   @Test void theEventStreamAnnouncesChanges() throws Exception {
