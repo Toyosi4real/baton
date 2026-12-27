@@ -592,21 +592,32 @@ public final class Engine implements AutoCloseable {
         if (existing != null) return new Started(summary(existing), false);
       }
       Defs.Workflow def = versions.lastEntry().getValue();
-      byte[] rnd = new byte[5];
-      random.nextBytes(rnd);
-      StringBuilder id = new StringBuilder("run_").append(Long.toString(now(), 36));
-      for (byte b : rnd) id.append(Character.forDigit((b & 0xff) % 36, 36));
-      ObjectNode e = Json.obj().put("t", "run_started").put("run", id.toString()).put("workflow", def.name()).put("version", def.version());
+      String id = newRunId();
+      ObjectNode e = Json.obj().put("t", "run_started").put("run", id).put("workflow", def.name()).put("version", def.version());
       e.set("input", input == null ? NullNode.instance : input);
       if (key != null) e.put("key", key);
       emit(e);
-      Run run = runs.get(id.toString());
+      Run run = runs.get(id);
       advance(run);
       res = new Started(summary(run), true);
     } finally {
       lock.unlock();
     }
     return res;
+  }
+
+  /**
+   * The time plus five random characters. Thousands of runs can start in the same millisecond,
+   * so an id that is already taken is drawn again rather than replacing the run that has it.
+   */
+  private String newRunId() {
+    while (true) {
+      byte[] rnd = new byte[5];
+      random.nextBytes(rnd);
+      StringBuilder id = new StringBuilder("run_").append(Long.toString(now(), 36));
+      for (byte b : rnd) id.append(Character.forDigit((b & 0xff) % 36, 36));
+      if (!runs.containsKey(id.toString())) return id.toString();
+    }
   }
 
   /** Sends a named signal to a run. A step waiting for it continues; otherwise it is kept for a step that will. */
