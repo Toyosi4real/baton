@@ -163,6 +163,10 @@ public final class Main {
       }
     }
 
+    if (!memory && Files.exists(data) && !Files.isDirectory(data)) {
+      System.err.println("baton: --data must be a folder, and " + data.toAbsolutePath() + " is a file");
+      return 1;
+    }
     Engine engine;
     try {
       engine = new Engine(memory ? null : data, workers, retain, null);

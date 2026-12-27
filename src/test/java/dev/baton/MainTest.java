@@ -43,6 +43,13 @@ class MainTest {
     assertTrue(printed(false, 0, "validate", "-h").contains("serve options:"));
   }
 
+  @Test void serveRefusesADataPathThatIsAFile(@TempDir Path dir) throws Exception {
+    Path file = Files.writeString(dir.resolve("notes.txt"), "not a journal");
+    String said = printed(true, 1, "serve", "--port", "0", "--data", file.toString());
+    assertTrue(said.startsWith("baton: --data must be a folder") && said.endsWith("notes.txt is a file"), said);
+    assertEquals("not a journal", Files.readString(file));
+  }
+
   @Test void validateSaysWhatIsWrongWithTheFile(@TempDir Path dir) throws Exception {
     Path good = Files.writeString(dir.resolve("good.json"), "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
     assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", good.toString()));
