@@ -94,6 +94,16 @@ class DefsTest {
     assertThrows(IllegalArgumentException.class, () -> Expr.parse("input.a = 1"));
   }
 
+  @Test void aConditionTooLongOrTooDeepIsRefusedRatherThanOverflowingTheStack() {
+    assertTrue(holds("!!(((input.ok)))", "{\"input\":{\"ok\":true}}"));
+    String deep = assertThrows(IllegalArgumentException.class, () -> Expr.parse("(".repeat(500) + "true" + ")".repeat(500))).getMessage();
+    assertTrue(deep.contains("nested more than 32 deep"), deep);
+    assertTrue(assertThrows(IllegalArgumentException.class, () -> Expr.parse("!".repeat(500) + "true")).getMessage().contains("nested more than 32 deep"));
+    String chain = String.join(" || ", java.util.Collections.nCopies(60_000, "input.ok"));
+    String why = reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"when\":\"" + chain + "\"}]}");
+    assertTrue(why.contains("'when' is not valid") && why.contains("the limit is 2000"), why);
+  }
+
   @Test void placeholders() {
     JsonNode ctx = Json.parse("{\"input\":{\"id\":\"A7\",\"total\":12.5,\"items\":[1,2]},\"steps\":{\"a\":{\"output\":{\"n\":3}}}}");
     JsonNode out = Template.resolve(Json.parse(

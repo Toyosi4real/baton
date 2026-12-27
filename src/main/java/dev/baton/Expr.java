@@ -24,7 +24,11 @@ final class Expr {
   record Bin(String op, Node l, Node r) implements Node {}
   record Not(Node n) implements Node {}
 
+  /** Longest condition accepted, and how deep brackets and '!' may nest: both keep parsing and evaluating off deep recursion. */
+  static final int MAX_LENGTH = 2000, MAX_DEPTH = 32;
+
   static Node parse(String src) {
+    if (src.length() > MAX_LENGTH) throw new IllegalArgumentException("it is " + src.length() + " characters long; the limit is " + MAX_LENGTH);
     P p = new P(src);
     Node n = p.or();
     p.ws();
@@ -92,7 +96,7 @@ final class Expr {
   private static final class P {
     private static final String[] OPS = {"==", "!=", ">=", "<=", ">", "<"};
     final String s;
-    int i;
+    int i, depth;
 
     P(String s) { this.s = s; }
 
@@ -118,13 +122,18 @@ final class Expr {
 
     Node unary() {
       ws();
-      if (i < s.length() && s.charAt(i) == '!' && !s.startsWith("!=", i)) { i++; return new Not(unary()); }
-      if (eat("(")) {
-        Node n = or();
+      boolean not = i < s.length() && s.charAt(i) == '!' && !s.startsWith("!=", i);
+      if (!not && !s.startsWith("(", i)) return atom();
+      if (++depth > MAX_DEPTH) throw err("brackets and '!' are nested more than " + MAX_DEPTH + " deep");
+      i++;
+      Node n;
+      if (not) n = new Not(unary());
+      else {
+        n = or();
         if (!eat(")")) throw err("missing ')'");
-        return n;
       }
-      return atom();
+      depth--;
+      return n;
     }
 
     Node atom() {
