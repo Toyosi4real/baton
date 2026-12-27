@@ -46,7 +46,10 @@ baton serve [--port 7800] [--host 127.0.0.1] [--data ./baton-data] [--memory]
             [--key <secret>] [--workers 64] [--retain 2000] [--demo]
 baton validate <file.json>
 baton bench [--runs 20000]
+baton --version
 ```
+
+`baton validate` checks a definition against the same rules as saving it, without starting a server: it prints the reason and exits with 1 if the workflow is refused. A mistyped command or option exits with 2.
 
 ## A workflow
 
@@ -108,6 +111,7 @@ curl localhost:7800/api/runs/RUN_ID/signal -d '{"name": "approve", "payload": {"
 | `POST /api/runs/{id}/cancel` · `/retry` | Stop a run; continue a failed one |
 | `GET /api/stats` | Counts, durations, waiting runs, failing steps |
 | `GET /api/events` | Server-sent stream that says when something changed |
+| `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
 Errors are `{"error": "..."}` with 400, 401, 404, 409, 413 or 500. With `--key`, every call except `/api/meta` needs `Authorization: Bearer <key>`.
 
