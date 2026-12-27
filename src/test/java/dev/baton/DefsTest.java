@@ -51,6 +51,17 @@ class DefsTest {
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"when\":\"input.x >\"}]}").contains("'when' is not valid"));
   }
 
+  @Test void aTimeLimitOnAWaitOrSleepStepMustBeWhereTheEngineLooksForIt() {
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"timeout_ms\":5000,\"params\":{\"signal\":\"go\"}}]}")
+        .contains("goes in params.timeout_ms"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\",\"timeout_ms\":5000,\"params\":{\"duration_ms\":10}}]}")
+        .contains("cannot have a timeout_ms"));
+    parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\",\"timeout_ms\":5000}}]}");
+    // One saved before this rule existed still loads from the journal.
+    Defs.parse(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"timeout_ms\":5000,\"params\":{\"signal\":\"go\"}}]}"),
+        1, Steps.builtins(), false);
+  }
+
   @Test void refusesACircle() {
     String why = reason("""
         {"name":"w","steps":[{"id":"a","type":"simulate","needs":["c"]},{"id":"b","type":"simulate","needs":["a"]},

@@ -107,6 +107,11 @@ public final class Defs {
         throw new Invalid("step '" + id + "': " + e.getMessage());
       }
       long timeout = longField(s, "timeout_ms", 0, 0, MAX_WAIT_MS, id);
+      // The engine handles these two itself and never applies a step's own time limit to them, so say where it belongs.
+      if (checkParams && timeout > 0 && type.equals("wait"))
+        throw new Invalid("step '" + id + "': a wait step's time limit goes in params.timeout_ms, not in the step's timeout_ms");
+      if (checkParams && timeout > 0 && type.equals("sleep"))
+        throw new Invalid("step '" + id + "': a sleep step cannot have a timeout_ms; it ends after params.duration_ms");
       String when = s.path("when").isTextual() && !s.get("when").textValue().isBlank() ? s.get("when").textValue() : null;
       Expr.Node cond = null;
       if (when != null) {

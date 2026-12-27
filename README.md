@@ -15,7 +15,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Workflows as data.** A workflow is a JSON document: steps, which steps each one needs, and optional conditions. Steps with no dependency between them run at the same time.
 - **Durable runs.** Every change to a run is written to an append-only journal before it takes effect in memory. On start, the engine replays the journal and carries on: timers are re-armed, pending retries still happen, steps that were cut off run again.
 - **Retries** with exponential backoff and a cap, per step. Errors that retrying cannot fix (an HTTP 4xx, for instance) fail at once.
-- **Time limits** per step.
+- **Time limits** per step: `timeout_ms` on the step, or `params.timeout_ms` for how long a `wait` step waits.
 - **Waiting for the outside world.** A `wait` step pauses the run until a named signal arrives, by API or from the console, for as long as it takes. A `sleep` step is a timer that survives restarts.
 - **Branching.** `when` conditions such as `input.total > 400 && steps.check.output.ok == true`. A skipped step does not block the steps after it.
 - **Passing data along.** `{{input.field}}` and `{{steps.ID.output.field}}` in a step's parameters are filled in when it runs.
@@ -78,7 +78,7 @@ baton --version
 | Step type | What it does |
 |---|---|
 | `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. Sends an `Idempotency-Key` header that is the same for every attempt of that step. |
-| `wait` | Pauses until a named signal arrives. The signal's payload becomes the step's output. Optional `timeout_ms`. |
+| `wait` | Pauses until a named signal arrives. The signal's payload becomes the step's output. Optional `params.timeout_ms`, after which the step fails. |
 | `sleep` | Pauses for `duration_ms`. |
 | `transform` | Builds a value from the run's data. |
 | `simulate` | Waits, then succeeds or fails at a set rate. For demos and tests. |
@@ -142,7 +142,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-50 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+51 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 ## Layout
 
