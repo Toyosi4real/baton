@@ -47,6 +47,8 @@ public final class Main {
 
   static int run(String[] args) {
     if (args.length == 0 || args[0].equals("--help") || args[0].equals("-h") || args[0].equals("help")) { System.out.print(HELP); return 0; }
+    // "baton serve --help" is asking the same question, not naming an option or a file.
+    if (args.length > 1 && (args[1].equals("--help") || args[1].equals("-h"))) { System.out.print(HELP); return 0; }
     switch (args[0]) {
       case "--version", "version" -> { System.out.println("baton " + VERSION); return 0; }
       case "validate" -> { return validate(args); }
