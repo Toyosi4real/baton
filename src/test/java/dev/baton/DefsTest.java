@@ -38,6 +38,7 @@ class DefsTest {
     assertTrue(reason("{\"name\":\"Bad Name\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}").contains("'name'"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[]}").contains("at least one step"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"teleport\"}]}").contains("unknown type 'teleport'"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\"}]}").contains("needs a 'type'"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"},{\"id\":\"a\",\"type\":\"simulate\"}]}").contains("both called 'a'"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"needs\":[\"zz\"]}]}").contains("not a step"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"needs\":[\"a\"]}]}").contains("needs itself"));

@@ -60,6 +60,7 @@ public final class Defs {
       if (id == null || !NAME.matcher(id).matches()) throw new Invalid("every step needs an 'id' made of lower-case letters, digits, '-' or '_'");
       if (byId.containsKey(id)) throw new Invalid("two steps are both called '" + id + "'");
       String type = s.path("type").asText("");
+      if (type.isBlank()) throw new Invalid("step '" + id + "' needs a 'type' such as http, wait, sleep or transform");
       if (!Steps.NATIVE.contains(type) && !handlers.containsKey(type)) {
         List<String> known = new ArrayList<>(handlers.keySet());
         known.addAll(Steps.NATIVE);
