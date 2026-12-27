@@ -1,0 +1,14 @@
+{
+  "name": "trial-reminder",
+  "description": "Create an account, wait out the trial, then remind the customer only if they have not been active.",
+  "example_input": {"account": "acct_2051", "plan": "team"},
+  "steps": [
+    {"id": "create-account", "type": "simulate",
+     "params": {"latency_ms": [100, 400], "output": {"account": "{{input.account}}", "plan": "{{input.plan}}"}}},
+    {"id": "trial-period", "type": "sleep", "needs": ["create-account"], "params": {"duration_ms": 20000}},
+    {"id": "check-activity", "type": "simulate", "needs": ["trial-period"], "retry": {"max_attempts": 3, "backoff_ms": 500},
+     "params": {"latency_ms": [100, 500], "fail_rate": 0.1, "error": "analytics query timed out", "output": {"active": false}}},
+    {"id": "send-reminder", "type": "simulate", "needs": ["check-activity"], "when": "steps.check-activity.output.active == false",
+     "params": {"latency_ms": [100, 300], "output": {"email": "trial-ending", "to": "{{input.account}}"}}}
+  ]
+}

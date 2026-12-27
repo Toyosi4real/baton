@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baton</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%238f7dff'/%3E%3Cpath d='M8 21 L21 8 M19 8h5v5' stroke='%23fff' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>
+  (function () {
+    var t = localStorage.getItem('baton-theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+    document.documentElement.dataset.theme = t;
+  })();
+</script>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/overview" aria-label="Baton home">
+    <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--accent)"/><path d="M8 21 L21 8 M19 8h5v5" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>Baton</span>
+  </a>
+  <nav id="nav" aria-label="Sections">
+    <a href="#/overview" data-r="overview">Overview</a>
+    <a href="#/runs" data-r="runs">Runs</a>
+    <a href="#/workflows" data-r="workflows">Workflows</a>
+  </nav>
+  <div class="top-right">
+    <span id="demo-badge" class="badge accent" hidden>Sample data</span>
+    <span id="live" class="live off" title="Connection to the engine"><i></i><b>Connecting</b></span>
+    <button id="theme" class="btn ghost small" type="button" aria-label="Switch between light and dark">Theme</button>
+  </div>
+</header>
+<main id="main" tabindex="-1"></main>
+<div id="toasts" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

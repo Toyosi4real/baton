@@ -1,0 +1,11 @@
+{
+  "name": "uptime-probe",
+  "description": "Call a URL and record what it answered. Uses a real HTTP request.",
+  "example_input": {"url": "http://127.0.0.1:7800/api/meta"},
+  "steps": [
+    {"id": "probe", "type": "http", "timeout_ms": 8000, "retry": {"max_attempts": 3, "backoff_ms": 1000},
+     "params": {"method": "GET", "url": "{{input.url}}"}},
+    {"id": "record", "type": "transform", "needs": ["probe"],
+     "params": {"output": {"url": "{{input.url}}", "status": "{{steps.probe.output.status}}", "body": "{{steps.probe.output.body}}"}}}
+  ]
+}

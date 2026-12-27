@@ -1,0 +1,107 @@
+package dev.baton;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.junit.jupiter.api.Test;
+
+class DefsTest {
+  private static Defs.Workflow parse(String json) { return Defs.parse(Json.parse(json), 1, Steps.builtins()); }
+
+  private static String reason(String json) {
+    return assertThrows(Defs.Invalid.class, () -> parse(json)).getMessage();
+  }
+
+  @Test void readsAWorkflow() {
+    Defs.Workflow w = parse("""
+        {"name":"w","steps":[
+          {"id":"a","type":"simulate"},
+          {"id":"b","type":"simulate","needs":["a"],"retry":{"max_attempts":4,"backoff_ms":100},"timeout_ms":500,
+           "when":"steps.a.output.ok == true","params":{"output":"{{steps.a.output}}"}}]}""");
+    assertEquals(2, w.steps().size());
+    assertEquals(4, w.step("b").retry().maxAttempts());
+    assertEquals(500, w.step("b").timeoutMs());
+    assertEquals(1, w.step("a").retry().maxAttempts());
+  }
+
+  @Test void backoffGrowsAndIsCapped() {
+    Defs.Retry r = new Defs.Retry(5, 100, 2, 350);
+    assertEquals(100, r.delayAfter(1));
+    assertEquals(200, r.delayAfter(2));
+    assertEquals(350, r.delayAfter(3));
+  }
+
+  @Test void refusesWorkflowsThatCouldNotRun() {
+    assertTrue(reason("{\"name\":\"Bad Name\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}").contains("'name'"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[]}").contains("at least one step"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"teleport\"}]}").contains("unknown type 'teleport'"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"},{\"id\":\"a\",\"type\":\"simulate\"}]}").contains("both called 'a'"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"needs\":[\"zz\"]}]}").contains("not a step"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"needs\":[\"a\"]}]}").contains("needs itself"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\"}]}").contains("duration_ms"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\"}]}").contains("params.signal"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\"}]}").contains("params.url"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"retry\":{\"max_attempts\":0}}]}").contains("max_attempts"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"when\":\"input.x >\"}]}").contains("'when' is not valid"));
+  }
+
+  @Test void refusesACircle() {
+    String why = reason("""
+        {"name":"w","steps":[{"id":"a","type":"simulate","needs":["c"]},{"id":"b","type":"simulate","needs":["a"]},
+                             {"id":"c","type":"simulate","needs":["b"]},{"id":"d","type":"simulate"}]}""");
+    assertTrue(why.contains("circle") && why.endsWith(": a, b, c"), why);
+  }
+
+  @Test void aStepMayOnlyReadStepsThatFinishBeforeIt() {
+    String why = reason("""
+        {"name":"w","steps":[{"id":"a","type":"simulate"},
+                             {"id":"b","type":"simulate","params":{"output":"{{steps.a.output}}"}}]}""");
+    assertTrue(why.contains("not certain to finish first"), why);
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"when\":\"steps.ghost.output.x == 1\"}]}").contains("no step 'ghost'"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"params\":{\"output\":\"{{secrets.token}}\"}}]}").contains("starts with input, steps or run"));
+    // Reading a step two links upstream is fine.
+    parse("""
+        {"name":"w","steps":[{"id":"a","type":"simulate"},{"id":"b","type":"simulate","needs":["a"]},
+                             {"id":"c","type":"simulate","needs":["b"],"params":{"output":"{{steps.a.output}}"}}]}""");
+  }
+
+  private static boolean holds(String expr, String ctx) { return Expr.truthy(Expr.eval(Expr.parse(expr), Json.parse(ctx))); }
+
+  @Test void conditions() {
+    String ctx = "{\"input\":{\"total\":450.5,\"tier\":\"gold\",\"tags\":[\"a\",\"b\"],\"ok\":true,\"n\":0},"
+        + "\"steps\":{\"pay-now\":{\"status\":\"COMPLETED\",\"output\":{\"approved\":false}}}}";
+    assertTrue(holds("input.total > 400", ctx));
+    assertFalse(holds("input.total > 450.5", ctx));
+    assertTrue(holds("input.total >= 450.5 && input.tier == 'gold'", ctx));
+    assertTrue(holds("input.tier != \"silver\"", ctx));
+    assertTrue(holds("input.missing == null", ctx));
+    assertFalse(holds("input.missing > 1", ctx));
+    assertTrue(holds("input.tags.1 == 'b'", ctx));
+    assertTrue(holds("steps.pay-now.status == 'COMPLETED' && steps.pay-now.output.approved != true", ctx));
+    assertTrue(holds("!input.n && input.ok", ctx));
+    assertTrue(holds("input.n || (input.total < 500 && !steps.pay-now.output.approved)", ctx));
+    assertFalse(holds("input.n", ctx));
+    assertTrue(holds("input.total > -1", ctx));
+    assertThrows(IllegalArgumentException.class, () -> Expr.parse("input.total >"));
+    assertThrows(IllegalArgumentException.class, () -> Expr.parse("(input.a == 1"));
+    assertThrows(IllegalArgumentException.class, () -> Expr.parse("input.a == 'open"));
+    assertThrows(IllegalArgumentException.class, () -> Expr.parse("input.a = 1"));
+  }
+
+  @Test void placeholders() {
+    JsonNode ctx = Json.parse("{\"input\":{\"id\":\"A7\",\"total\":12.5,\"items\":[1,2]},\"steps\":{\"a\":{\"output\":{\"n\":3}}}}");
+    JsonNode out = Template.resolve(Json.parse(
+        "{\"whole\":\"{{input.total}}\",\"list\":\"{{ input.items }}\",\"text\":\"order {{input.id}} has {{steps.a.output.n}} items\","
+            + "\"nested\":[{\"x\":\"{{steps.a.output}}\"}],\"gone\":\"{{input.nope}}\",\"plain\":7}"), ctx);
+    assertTrue(out.get("whole").isNumber());
+    assertEquals(12.5, out.get("whole").asDouble());
+    assertEquals(2, out.get("list").size());
+    assertEquals("order A7 has 3 items", out.get("text").asText());
+    assertEquals(3, out.get("nested").get(0).get("x").get("n").asInt());
+    assertTrue(out.get("gone").isNull());
+    assertEquals(7, out.get("plain").asInt());
+  }
+}

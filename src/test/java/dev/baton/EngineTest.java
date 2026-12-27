@@ -1,0 +1,436 @@
+package dev.baton;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class EngineTest {
+  @TempDir Path dir;
+
+  private static Engine memory() throws IOException { return new Engine(null, 16, 1000, null); }
+
+  private static JsonNode await(Engine e, String id, String status) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (true) {
+      JsonNode r = e.run(id);
+      if (r.get("status").asText().equals(status)) return r;
+      if (System.currentTimeMillis() > deadline) { fail("run stayed " + r.get("status").asText() + ", expected " + status + ": " + r); }
+      Thread.sleep(10);
+    }
+  }
+
+  private static JsonNode awaitStep(Engine e, String id, String step, String status) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (true) {
+      JsonNode s = step(e.run(id), step);
+      if (s.get("status").asText().equals(status)) return s;
+      if (System.currentTimeMillis() > deadline) { fail("step " + step + " stayed " + s.get("status").asText() + ", expected " + status); }
+      Thread.sleep(10);
+    }
+  }
+
+  private static JsonNode step(JsonNode run, String id) {
+    for (JsonNode s : run.get("steps")) if (s.get("id").asText().equals(id)) return s;
+    throw new AssertionError("no step " + id);
+  }
+
+  private static String start(Engine e, String wf, String input) { return e.start(wf, Json.parse(input), null).run().get("id").asText(); }
+
+  @Test void runsStepsInOrderAndPassesResultsAlong() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"chain","steps":[
+            {"id":"a","type":"transform","params":{"output":{"n":"{{input.n}}","who":"{{input.who}}"}}},
+            {"id":"b","type":"transform","needs":["a"],"params":{"output":{"greeting":"hello {{steps.a.output.who}}","n":"{{steps.a.output.n}}"}}},
+            {"id":"c","type":"transform","needs":["b"],"params":{"output":"{{steps.b.output}}"}}]}"""));
+      JsonNode r = await(e, start(e, "chain", "{\"n\":41,\"who\":\"Ada\"}"), "COMPLETED");
+      assertEquals("hello Ada", step(r, "c").get("output").get("greeting").asText());
+      assertEquals(41, step(r, "c").get("output").get("n").asInt());
+      assertEquals(3, r.get("steps_done").asInt());
+      assertTrue(step(r, "a").get("ended_at").asLong() <= step(r, "b").get("started_at").asLong());
+    }
+  }
+
+  @Test void stepsWithNoLinkBetweenThemRunAtTheSameTime() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"fan","steps":[
+            {"id":"start","type":"simulate"},
+            {"id":"left","type":"simulate","needs":["start"],"params":{"latency_ms":300}},
+            {"id":"right","type":"simulate","needs":["start"],"params":{"latency_ms":300}},
+            {"id":"join","type":"simulate","needs":["left","right"]}]}"""));
+      JsonNode r = await(e, start(e, "fan", "{}"), "COMPLETED");
+      assertTrue(r.get("duration_ms").asLong() < 550, "took " + r.get("duration_ms"));
+      assertTrue(step(r, "join").get("started_at").asLong() >= Math.max(step(r, "left").get("ended_at").asLong(), step(r, "right").get("ended_at").asLong()));
+    }
+  }
+
+  @Test void retriesAFailingStepWithGrowingDelays() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"flaky","steps":[{"id":"a","type":"simulate","retry":{"max_attempts":4,"backoff_ms":60,"multiplier":2},
+            "params":{"fail_first":2,"error":"503 from upstream","output":{"ok":true}}}]}"""));
+      JsonNode a = step(await(e, start(e, "flaky", "{}"), "COMPLETED"), "a");
+      assertEquals(3, a.get("attempts").size());
+      assertEquals("503 from upstream", a.get("attempts").get(0).get("error").asText());
+      assertFalse(a.get("attempts").get(2).has("error"));
+      long gap1 = a.get("attempts").get(1).get("start").asLong() - a.get("attempts").get(0).get("end").asLong();
+      long gap2 = a.get("attempts").get(2).get("start").asLong() - a.get("attempts").get(1).get("end").asLong();
+      assertTrue(gap1 >= 55 && gap2 >= 115, gap1 + " then " + gap2);
+      assertTrue(a.get("output").get("ok").asBoolean());
+    }
+  }
+
+  @Test void givesUpAfterTheLastAttemptAndCanBeRetriedFromThere() throws Exception {
+    AtomicInteger firstRan = new AtomicInteger();
+    Steps.Handler counting = ctx -> { firstRan.incrementAndGet(); return Json.obj().put("done", true); };
+    try (Engine e = new Engine(null, 8, 100, Map.of("count", counting))) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"gives-up","steps":[
+            {"id":"first","type":"count"},
+            {"id":"second","type":"simulate","needs":["first"],"retry":{"max_attempts":2,"backoff_ms":20},"params":{"fail_first":3,"error":"still down"}},
+            {"id":"third","type":"simulate","needs":["second"]}]}"""));
+      String id = start(e, "gives-up", "{}");
+      JsonNode r = await(e, id, "FAILED");
+      assertEquals("step 'second' failed: still down", r.get("error").asText());
+      assertEquals(2, step(r, "second").get("attempts").size());
+      assertEquals("CANCELLED", step(r, "third").get("status").asText());
+      assertThrows(Engine.Conflict.class, () -> e.signal(id, "x", null));
+
+      e.retry(id);  // attempts 3 and 4: the third still fails, the fourth works
+      r = await(e, id, "COMPLETED");
+      assertEquals(4, step(r, "second").get("attempts").size());
+      assertEquals("COMPLETED", step(r, "third").get("status").asText());
+      assertEquals(1, firstRan.get(), "a completed step must not run again on retry");
+      assertThrows(Engine.Conflict.class, () -> e.retry(id));
+    }
+  }
+
+  @Test void aFatalErrorIsNotRetried() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"fatal","steps":[{"id":"a","type":"simulate","retry":{"max_attempts":5,"backoff_ms":10},"params":{"fatal":true,"error":"bad request"}}]}"""));
+      JsonNode r = await(e, start(e, "fatal", "{}"), "FAILED");
+      assertEquals(1, step(r, "a").get("attempts").size());
+    }
+  }
+
+  @Test void aStepThatTakesTooLongIsStopped() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"slow","steps":[{"id":"a","type":"simulate","timeout_ms":80,"params":{"latency_ms":5000}}]}"""));
+      JsonNode r = await(e, start(e, "slow", "{}"), "FAILED");
+      assertTrue(r.get("error").asText().contains("timed out after 80 ms"), r.get("error").asText());
+      assertTrue(r.get("duration_ms").asLong() < 2000);
+    }
+  }
+
+  @Test void whenDecidesWhichBranchRuns() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"branch","steps":[
+            {"id":"check","type":"transform","params":{"output":{"big":"{{input.big}}"}}},
+            {"id":"review","type":"transform","needs":["check"],"when":"steps.check.output.big == true","params":{"output":"reviewed"}},
+            {"id":"fast-path","type":"transform","needs":["check"],"when":"steps.check.output.big != true","params":{"output":"fast"}},
+            {"id":"finish","type":"transform","needs":["review","fast-path"],"params":{"output":{"review":"{{steps.review.status}}","fast":"{{steps.fast-path.status}}"}}}]}"""));
+      JsonNode big = await(e, start(e, "branch", "{\"big\":true}"), "COMPLETED");
+      assertEquals("COMPLETED", step(big, "review").get("status").asText());
+      assertEquals("SKIPPED", step(big, "fast-path").get("status").asText());
+      assertEquals("SKIPPED", step(big, "finish").get("output").get("fast").asText());
+      JsonNode small = await(e, start(e, "branch", "{\"big\":false}"), "COMPLETED");
+      assertEquals("SKIPPED", step(small, "review").get("status").asText());
+      assertEquals("fast", step(small, "fast-path").get("output").asText());
+    }
+  }
+
+  private static final String APPROVAL = """
+      {"name":"approval","steps":[
+        {"id":"ask","type":"wait","params":{"signal":"approve","timeout_ms":%d}},
+        {"id":"act","type":"transform","needs":["ask"],"params":{"output":{"by":"{{steps.ask.output.by}}"}}}]}""";
+
+  @Test void waitsForASignalFromOutside() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse(APPROVAL.formatted(0)));
+      String id = start(e, "approval", "{}");
+      JsonNode ask = awaitStep(e, id, "ask", "WAITING");
+      assertEquals("approve", ask.get("signal").asText());
+      assertEquals(1, e.waiting().size());
+      assertEquals("approve", e.run(id).get("waiting_for").asText());
+      e.signal(id, "something-else", null);   // not what the step waits for
+      assertEquals("RUNNING", e.run(id).get("status").asText());
+      e.signal(id, "approve", Json.parse("{\"by\":\"dana\"}"));
+      JsonNode r = await(e, id, "COMPLETED");
+      assertEquals("dana", step(r, "act").get("output").get("by").asText());
+      assertEquals(0, e.waiting().size());
+    }
+  }
+
+  @Test void aSignalThatArrivesEarlyIsKept() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"early","steps":[
+            {"id":"work","type":"simulate","params":{"latency_ms":250}},
+            {"id":"ask","type":"wait","needs":["work"],"params":{"signal":"go"}}]}"""));
+      String id = start(e, "early", "{}");
+      e.signal(id, "go", Json.parse("{\"n\":1}"));
+      JsonNode r = await(e, id, "COMPLETED");
+      assertEquals(1, step(r, "ask").get("output").get("n").asInt());
+    }
+  }
+
+  @Test void aWaitCanRunOutOfTime() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse(APPROVAL.formatted(120)));
+      JsonNode r = await(e, start(e, "approval", "{}"), "FAILED");
+      assertTrue(r.get("error").asText().contains("no 'approve' signal arrived within 120 ms"), r.get("error").asText());
+    }
+  }
+
+  @Test void sleepsForTheTimeAsked() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"nap","steps":[{"id":"nap","type":"sleep","params":{"duration_ms":200}},{"id":"after","type":"simulate","needs":["nap"]}]}"""));
+      JsonNode r = await(e, start(e, "nap", "{}"), "COMPLETED");
+      long slept = step(r, "nap").get("ended_at").asLong() - step(r, "nap").get("started_at").asLong();
+      assertTrue(slept >= 195 && slept < 1500, "slept " + slept);
+    }
+  }
+
+  @Test void cancelStopsARunAndWhatItWasDoing() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1), interrupted = new CountDownLatch(1);
+    Steps.Handler blocking = ctx -> {
+      entered.countDown();
+      try { Thread.sleep(60_000); } catch (InterruptedException ie) { interrupted.countDown(); throw ie; }
+      return null;
+    };
+    try (Engine e = new Engine(null, 8, 100, Map.of("block", blocking))) {
+      e.saveWorkflow(Json.parse("{\"name\":\"long\",\"steps\":[{\"id\":\"a\",\"type\":\"block\"},{\"id\":\"b\",\"type\":\"simulate\",\"needs\":[\"a\"]}]}"));
+      String id = start(e, "long", "{}");
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      e.cancel(id);
+      JsonNode r = e.run(id);
+      assertEquals("CANCELLED", r.get("status").asText());
+      assertEquals("CANCELLED", step(r, "a").get("status").asText());
+      assertEquals("CANCELLED", step(r, "b").get("status").asText());
+      assertTrue(interrupted.await(5, TimeUnit.SECONDS), "the running step should have been interrupted");
+      assertThrows(Engine.Conflict.class, () -> e.cancel(id));
+      assertThrows(Engine.NotFound.class, () -> e.cancel("run_nope"));
+    }
+  }
+
+  @Test void theSameKeyStartsOnlyOneRun() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"once\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}"));
+      Engine.Started first = e.start("once", Json.obj(), "order-77");
+      Engine.Started again = e.start("once", Json.obj(), "order-77");
+      Engine.Started other = e.start("once", Json.obj(), "order-78");
+      assertTrue(first.created());
+      assertFalse(again.created());
+      assertEquals(first.run().get("id"), again.run().get("id"));
+      assertTrue(other.created());
+      assertThrows(Engine.NotFound.class, () -> e.start("missing", Json.obj(), null));
+    }
+  }
+
+  @Test void aRunKeepsTheVersionItStartedWith() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"v\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
+      String old = start(e, "v", "{}");
+      ObjectNode v2 = e.saveWorkflow(Json.parse("{\"name\":\"v\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}},{\"id\":\"extra\",\"type\":\"simulate\",\"needs\":[\"ask\"]}]}"));
+      assertEquals(2, v2.get("version").asInt());
+      // Saving the same definition again does not make a third version.
+      assertEquals(2, e.saveWorkflow(Json.parse("{\"name\":\"v\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}},{\"id\":\"extra\",\"type\":\"simulate\",\"needs\":[\"ask\"]}]}")).get("version").asInt());
+      String fresh = start(e, "v", "{}");
+      e.signal(old, "go", null);
+      e.signal(fresh, "go", null);
+      assertEquals(1, await(e, old, "COMPLETED").get("steps_total").asInt());
+      assertEquals(2, await(e, fresh, "COMPLETED").get("steps_total").asInt());
+    }
+  }
+
+  @Test void limitsHowManyStepsRunAtOnce() throws Exception {
+    AtomicInteger now = new AtomicInteger(), peak = new AtomicInteger();
+    Steps.Handler tracked = ctx -> {
+      peak.accumulateAndGet(now.incrementAndGet(), Math::max);
+      Thread.sleep(40);
+      now.decrementAndGet();
+      return null;
+    };
+    try (Engine e = new Engine(null, 3, 100, Map.of("tracked", tracked))) {
+      e.saveWorkflow(Json.parse("{\"name\":\"t\",\"steps\":[{\"id\":\"a\",\"type\":\"tracked\"}]}"));
+      String last = null;
+      for (int i = 0; i < 20; i++) last = start(e, "t", "{}");
+      await(e, last, "COMPLETED");
+      Thread.sleep(200);
+      assertEquals(3, peak.get());
+      assertEquals(20, e.stats().get("totals").get("completed").asInt());
+    }
+  }
+
+  // ---------------------------------------------------------------- surviving a stop
+
+  @Test void picksUpWhereItStoppedAfterARestart() throws Exception {
+    AtomicInteger firstRan = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of("count", ctx -> { firstRan.incrementAndGet(); return Json.obj().put("n", 7); });
+    String def = """
+        {"name":"durable","steps":[
+          {"id":"first","type":"count"},
+          {"id":"nap","type":"sleep","needs":["first"],"params":{"duration_ms":400}},
+          {"id":"ask","type":"wait","needs":["first"],"params":{"signal":"go"}},
+          {"id":"last","type":"transform","needs":["nap","ask"],"params":{"output":{"n":"{{steps.first.output.n}}","who":"{{steps.ask.output.who}}"}}}]}""";
+    String id;
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      e.saveWorkflow(Json.parse(def));
+      id = start(e, "durable", "{\"x\":1}");
+      awaitStep(e, id, "ask", "WAITING");
+      awaitStep(e, id, "nap", "WAITING");
+    }
+    Thread.sleep(500);  // the sleep's time passes while nothing is running
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      JsonNode r = e.run(id);
+      assertEquals("RUNNING", r.get("status").asText());
+      assertEquals(1, r.get("input").get("x").asInt());
+      awaitStep(e, id, "nap", "COMPLETED");        // its timer was due, so it fires at once
+      assertEquals("WAITING", step(e.run(id), "ask").get("status").asText());
+      e.signal(id, "go", Json.parse("{\"who\":\"sam\"}"));
+      r = await(e, id, "COMPLETED");
+      assertEquals(7, step(r, "last").get("output").get("n").asInt());
+      assertEquals("sam", step(r, "last").get("output").get("who").asText());
+      assertEquals(1, firstRan.get(), "a step that had completed must not run again after a restart");
+      assertTrue(e.openingReport().contains("resumed 1 in progress"), e.openingReport());
+    }
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      assertEquals("COMPLETED", e.run(id).get("status").asText());
+      assertEquals(1, firstRan.get());
+    }
+  }
+
+  @Test void aStepCutOffByAStopRunsAgainWithoutUsingUpARetry() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    Steps.Handler hangs = ctx -> { entered.countDown(); Thread.sleep(60_000); return null; };
+    String def = "{\"name\":\"cut\",\"steps\":[{\"id\":\"a\",\"type\":\"work\"},{\"id\":\"b\",\"type\":\"simulate\",\"needs\":[\"a\"]}]}";
+    String id;
+    try (Engine e = new Engine(dir, 8, 100, Map.of("work", hangs))) {
+      e.saveWorkflow(Json.parse(def));
+      id = start(e, "cut", "{}");
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+    }
+    Steps.Handler works = ctx -> Json.obj().put("attempt", ctx.attempt());
+    try (Engine e = new Engine(dir, 8, 100, Map.of("work", works))) {
+      JsonNode r = await(e, id, "COMPLETED");
+      JsonNode a = step(r, "a");
+      assertEquals(2, a.get("attempts").size());
+      assertTrue(a.get("attempts").get(0).get("interrupted").asBoolean());
+      assertEquals(0, a.get("failures").asInt(), "max_attempts is 1, so a counted failure would have failed the run");
+      assertEquals(2, a.get("output").get("attempt").asInt());
+    }
+  }
+
+  @Test void aRetryThatWasPendingStillHappensAfterARestart() throws Exception {
+    String def = """
+        {"name":"backoff","steps":[{"id":"a","type":"simulate","retry":{"max_attempts":3,"backoff_ms":600,"multiplier":1},"params":{"fail_first":1}}]}""";
+    String id;
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      e.saveWorkflow(Json.parse(def));
+      id = start(e, "backoff", "{}");
+      awaitStep(e, id, "a", "RETRYING");
+    }
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertEquals("RETRYING", step(e.run(id), "a").get("status").asText());
+      JsonNode r = await(e, id, "COMPLETED");
+      assertEquals(2, step(r, "a").get("attempts").size());
+    }
+  }
+
+  @Test void recoversFromAJournalCutShort() throws Exception {
+    String a, b;
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"s\",\"type\":\"simulate\"}]}"));
+      a = start(e, "w", "{}");
+      await(e, a, "COMPLETED");
+      b = start(e, "w", "{}");
+      await(e, b, "COMPLETED");
+    }
+    Path journal = dir.resolve("journal.log");
+    byte[] all = Files.readAllBytes(journal);
+    Files.write(journal, java.util.Arrays.copyOf(all, all.length - 9));  // the last event, run b finishing, is torn
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertTrue(e.openingReport().contains("dropped"), e.openingReport());
+      assertEquals("COMPLETED", e.run(a).get("status").asText());
+      // Run b's steps were all done; only the note that it finished was lost. It is finished again, not rerun.
+      JsonNode r = await(e, b, "COMPLETED");
+      assertEquals(1, step(r, "s").get("attempts").size());
+    }
+  }
+
+  @Test void forgetsOldFinishedRunsAndShrinksTheJournal() throws Exception {
+    String keep = null;
+    long before;
+    try (Engine e = new Engine(dir, 8, 5, null)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"s\",\"type\":\"transform\",\"params\":{\"output\":\"{{input.i}}\"}}]}"));
+      String waiting = null;
+      e.saveWorkflow(Json.parse("{\"name\":\"held\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
+      waiting = start(e, "held", "{}");
+      for (int i = 0; i < 40; i++) { keep = start(e, "w", "{\"i\":" + i + "}"); await(e, keep, "COMPLETED"); }
+      assertEquals(6, e.listRuns(null, null, null, 500).get("total").asInt(), "5 finished runs and the one still waiting");
+      assertEquals("RUNNING", e.run(waiting).get("status").asText());
+      e.sync();
+      before = Files.size(dir.resolve("journal.log"));
+      e.compact();
+      assertTrue(Files.size(dir.resolve("journal.log")) < before / 3, "journal should shrink");
+      String afterCompaction = start(e, "w", "{\"i\":99}");
+      await(e, afterCompaction, "COMPLETED");
+    }
+    try (Engine e = new Engine(dir, 8, 5, null)) {
+      JsonNode list = e.listRuns(null, null, null, 500);
+      assertEquals(6, list.get("total").asInt());
+      assertEquals(99, step(e.run(list.get("runs").get(0).get("id").asText()), "s").get("output").asInt());
+      assertEquals(1, list.get("counts").get("WAITING").asInt());
+    }
+  }
+
+  @Test void listsAndCounts() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"ok\",\"steps\":[{\"id\":\"s\",\"type\":\"simulate\"}]}"));
+      e.saveWorkflow(Json.parse("{\"name\":\"bad\",\"steps\":[{\"id\":\"s\",\"type\":\"simulate\",\"params\":{\"fatal\":true}}]}"));
+      String a = start(e, "ok", "{\"customer\":\"Northwind\"}");
+      String b = start(e, "bad", "{}");
+      await(e, a, "COMPLETED");
+      await(e, b, "FAILED");
+      assertEquals(1, e.listRuns("FAILED", null, null, 10).get("runs").size());
+      assertEquals(1, e.listRuns(null, "ok", null, 10).get("runs").size());
+      assertEquals(a, e.listRuns(null, null, "northwind", 10).get("runs").get(0).get("id").asText());
+      assertEquals(2, e.listRuns(null, null, null, 1).get("matched").asInt());
+      assertEquals(1, e.listRuns(null, null, null, 1).get("runs").size());
+      JsonNode stats = e.stats();
+      assertEquals(1, stats.get("totals").get("completed").asInt());
+      assertEquals(1, stats.get("totals").get("failed").asInt());
+      assertEquals(1, stats.get("recent_failures").size());
+      assertEquals("bad", stats.get("flaky_steps").get(0).get("workflow").asText());
+      assertEquals(2, e.workflows().get("workflows").size());
+    }
+  }
+
+  @Test void theSampleWorkflowsAreValid() throws Exception {
+    try (Engine e = memory()) {
+      Demo.install(e);
+      assertEquals(Demo.WORKFLOWS.size(), e.workflows().get("workflows").size());
+      String id = start(e, "trial-reminder", "{\"account\":\"acct_1\",\"plan\":\"team\"}");
+      awaitStep(e, id, "trial-period", "WAITING");
+    }
+  }
+}

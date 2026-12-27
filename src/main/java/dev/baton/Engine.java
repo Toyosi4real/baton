@@ -1,0 +1,965 @@
+package dev.baton;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.NullNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * Runs workflows and remembers how far each one has got.
+ *
+ * Everything that happens to a run is first written to the journal as an event
+ * and only then applied to the copy in memory, by the same {@link #apply} that
+ * rebuilds that copy when the process starts. So a restarted engine is in the
+ * state the journal describes, and carries on from there.
+ *
+ * A step whose result did not reach the journal before a crash is run again.
+ * Steps therefore run at least once, and should be safe to repeat.
+ */
+public final class Engine implements AutoCloseable {
+  public enum RunStatus { RUNNING, COMPLETED, FAILED, CANCELLED }
+  public enum StepStatus { PENDING, RUNNING, WAITING, RETRYING, COMPLETED, FAILED, SKIPPED, CANCELLED }
+
+  public static final class NotFound extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    NotFound(String m) { super(m); }
+  }
+
+  public static final class Conflict extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    Conflict(String m) { super(m); }
+  }
+
+  /** The result of asking for a run to start: the run, and whether this call created it. */
+  public record Started(ObjectNode run, boolean created) {}
+
+  private static final int MAX_OUTPUT_BYTES = 256 << 10;
+
+  private static final class Attempt {
+    final int n;
+    final long start;
+    long end;
+    String error;
+    boolean interrupted;
+    Attempt(int n, long start) { this.n = n; this.start = start; }
+  }
+
+  private static final class StepState {
+    StepStatus status = StepStatus.PENDING;
+    int attempt;        // number of the latest attempt
+    int failures;       // failed attempts that count towards the retry limit
+    long startedAt, endedAt, wakeAt;
+    String waitKind;    // "timer" or "signal" while WAITING
+    String signal;
+    JsonNode params, output;
+    String error;
+    final List<Attempt> attempts = new ArrayList<>();
+  }
+
+  private static final class Run {
+    final String id;
+    final Defs.Workflow def;
+    final JsonNode input;
+    final String key;
+    final long startedAt;
+    RunStatus status = RunStatus.RUNNING;
+    long endedAt;
+    String error;
+    final Map<String, StepState> steps = new LinkedHashMap<>();
+    final Map<String, JsonNode> signals = new HashMap<>();  // received, not yet used by a step
+    final List<ObjectNode> history = new ArrayList<>();
+
+    Run(String id, Defs.Workflow def, JsonNode input, String key, long startedAt) {
+      this.id = id; this.def = def; this.input = input; this.key = key; this.startedAt = startedAt;
+      for (Defs.Step s : def.steps()) steps.put(s.id(), new StepState());
+    }
+  }
+
+  private final ReentrantLock lock = new ReentrantLock();
+  private final Journal journal;
+  private final Map<String, Steps.Handler> handlers = new LinkedHashMap<>();
+  private final Map<String, TreeMap<Integer, Defs.Workflow>> workflows = new TreeMap<>();
+  private final List<ObjectNode> defEvents = new ArrayList<>();
+  private final LinkedHashMap<String, Run> runs = new LinkedHashMap<>();
+  private final Map<String, String> byKey = new HashMap<>();
+  private final ArrayDeque<String> finished = new ArrayDeque<>();
+  private final Map<String, Future<?>> inflight = new HashMap<>();
+  private final ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor();
+  private final ScheduledExecutorService timers = Executors.newSingleThreadScheduledExecutor(r -> {
+    Thread t = new Thread(r, "baton-timers");
+    t.setDaemon(true);
+    return t;
+  });
+  private final Semaphore slots;
+  private final int retain;
+  private final SecureRandom random = new SecureRandom();
+  private final Object changeMonitor = new Object();
+  private final long openedAt = System.currentTimeMillis();
+  private long changes;
+  private long liveEvents, droppedEvents;
+  private int recoveredRuns, interruptedSteps;
+  private boolean closed;
+
+  /**
+   * @param dataDir where the journal lives, or null to keep everything in memory
+   * @param workers how many steps may run at the same moment
+   * @param retain  how many finished runs to keep; older ones are forgotten
+   * @param extra   step types beyond the built-in ones, by name
+   */
+  public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra) throws IOException {
+    handlers.putAll(Steps.builtins());
+    if (extra != null) handlers.putAll(extra);
+    this.slots = new Semaphore(Math.max(1, workers));
+    this.retain = Math.max(1, retain);
+    this.journal = dataDir == null ? Journal.memory()
+        : Journal.open(dataDir.resolve("journal.log"), bytes -> { apply((ObjectNode) Json.parse(bytes)); liveEvents++; });
+    lock.lock();
+    try { evict(); recover(); } finally { lock.unlock(); }
+    timers.scheduleWithFixedDelay(this::flush, 20, 20, TimeUnit.MILLISECONDS);
+  }
+
+  private static long now() { return System.currentTimeMillis(); }
+
+  // ---------------------------------------------------------------- events
+
+  private ObjectNode ev(String type, Run run) {
+    ObjectNode e = Json.obj().put("t", type);
+    if (run != null) e.put("run", run.id);
+    return e;
+  }
+
+  /** Records an event and applies it. The caller holds the lock. */
+  private void emit(ObjectNode e) {
+    e.put("ts", now());
+    journal.append(Json.bytes(e));
+    apply(e);
+    liveEvents++;
+    synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+  }
+
+  /** The only place state changes. Used for live events and for replaying the journal. */
+  private void apply(ObjectNode e) {
+    String t = e.path("t").asText();
+    long ts = e.path("ts").asLong();
+    if (t.equals("workflow_saved")) {
+      Defs.Workflow w = Defs.parse(e.get("def"), e.get("version").asInt(), handlers);
+      workflows.computeIfAbsent(w.name(), k -> new TreeMap<>()).put(w.version(), w);
+      defEvents.add(e);
+      return;
+    }
+    if (t.equals("run_started")) {
+      TreeMap<Integer, Defs.Workflow> versions = workflows.get(e.get("workflow").asText());
+      Defs.Workflow w = versions == null ? null : versions.get(e.get("version").asInt());
+      if (w == null) return;
+      String key = e.path("key").isTextual() ? e.get("key").textValue() : null;
+      Run r = new Run(e.get("run").asText(), w, e.get("input"), key, ts);
+      r.history.add(e);
+      runs.put(r.id, r);
+      if (key != null) byKey.put(w.name() + "\n" + key, r.id);
+      return;
+    }
+    Run r = runs.get(e.path("run").asText());
+    if (r == null) return;
+    r.history.add(e);
+    StepState st = e.has("step") ? r.steps.get(e.get("step").asText()) : null;
+    switch (t) {
+      case "step_started" -> {
+        st.status = StepStatus.RUNNING;
+        st.attempt = e.get("attempt").asInt();
+        st.params = e.get("params");
+        st.error = null;
+        if (st.startedAt == 0) st.startedAt = ts;
+        st.attempts.add(new Attempt(st.attempt, ts));
+      }
+      case "step_waiting" -> {
+        st.status = StepStatus.WAITING;
+        st.attempt = e.get("attempt").asInt();
+        st.waitKind = e.get("kind").asText();
+        st.wakeAt = e.path("until").asLong(0);
+        st.signal = e.path("signal").isTextual() ? e.get("signal").textValue() : null;
+        st.params = e.get("params");
+        st.error = null;
+        if (st.startedAt == 0) st.startedAt = ts;
+        st.attempts.add(new Attempt(st.attempt, ts));
+      }
+      case "step_completed" -> {
+        st.status = StepStatus.COMPLETED;
+        st.output = e.get("output");
+        st.endedAt = ts;
+        st.wakeAt = 0;
+        if (!st.attempts.isEmpty()) st.attempts.get(st.attempts.size() - 1).end = ts;
+        if ("signal".equals(st.waitKind) && st.signal != null) r.signals.remove(st.signal);
+      }
+      case "step_failed" -> {
+        boolean interrupted = e.path("interrupted").asBoolean(false);
+        if (!st.attempts.isEmpty()) {
+          Attempt a = st.attempts.get(st.attempts.size() - 1);
+          a.end = ts;
+          a.error = e.path("error").asText();
+          a.interrupted = interrupted;
+        }
+        if (!interrupted) st.failures++;
+        st.error = e.path("error").asText();
+        long retryAt = e.path("retry_at").asLong(0);
+        if (retryAt > 0) { st.status = StepStatus.RETRYING; st.wakeAt = retryAt; }
+        else { st.status = StepStatus.FAILED; st.endedAt = ts; st.wakeAt = 0; }
+      }
+      case "step_skipped" -> {
+        st.status = StepStatus.SKIPPED;
+        st.startedAt = ts;
+        st.endedAt = ts;
+      }
+      case "signal" -> r.signals.put(e.get("name").asText(), e.get("payload"));
+      case "run_finished" -> {
+        r.status = RunStatus.valueOf(e.get("status").asText());
+        r.endedAt = ts;
+        r.error = e.path("error").isTextual() ? e.get("error").textValue() : null;
+        for (StepState s : r.steps.values()) {
+          if (s.status == StepStatus.PENDING || s.status == StepStatus.RUNNING || s.status == StepStatus.WAITING || s.status == StepStatus.RETRYING) {
+            if (!s.attempts.isEmpty() && s.attempts.get(s.attempts.size() - 1).end == 0) s.attempts.get(s.attempts.size() - 1).end = ts;
+            s.status = StepStatus.CANCELLED;
+            if (s.startedAt != 0) s.endedAt = ts;
+            s.wakeAt = 0;
+          }
+        }
+        finished.add(r.id);
+      }
+      case "run_retried" -> {
+        r.status = RunStatus.RUNNING;
+        r.endedAt = 0;
+        r.error = null;
+        finished.remove(r.id);
+        for (StepState s : r.steps.values()) {
+          if (s.status == StepStatus.FAILED || s.status == StepStatus.CANCELLED) {
+            s.status = StepStatus.PENDING;
+            s.failures = 0;
+            s.error = null;
+            s.endedAt = 0;
+          }
+        }
+      }
+      default -> { }
+    }
+  }
+
+  // ---------------------------------------------------------------- moving a run forward
+
+  private static boolean satisfied(StepStatus s) { return s == StepStatus.COMPLETED || s == StepStatus.SKIPPED; }
+
+  private ObjectNode context(Run run) {
+    ObjectNode ctx = Json.obj();
+    ctx.set("input", run.input == null ? NullNode.instance : run.input);
+    ctx.putObject("run").put("id", run.id).put("workflow", run.def.name());
+    ObjectNode steps = ctx.putObject("steps");
+    run.steps.forEach((id, st) -> {
+      ObjectNode s = steps.putObject(id).put("status", st.status.name());
+      s.set("output", st.output == null ? NullNode.instance : st.output);
+    });
+    return ctx;
+  }
+
+  /** Starts every step that has become ready, and finishes the run when nothing is left. Caller holds the lock. */
+  private void advance(Run run) {
+    if (run.status != RunStatus.RUNNING) return;
+    boolean changed = true;
+    while (changed && run.status == RunStatus.RUNNING) {
+      changed = false;
+      if (run.steps.values().stream().anyMatch(s -> s.status == StepStatus.FAILED)) break;
+      for (Defs.Step s : run.def.steps()) {
+        StepState st = run.steps.get(s.id());
+        if (st.status != StepStatus.PENDING) continue;
+        if (!s.needs().stream().allMatch(n -> satisfied(run.steps.get(n).status))) continue;
+        if (s.cond() != null && !Expr.truthy(Expr.eval(s.cond(), context(run)))) {
+          emit(ev("step_skipped", run).put("step", s.id()).put("reason", "'when' was false: " + s.when()));
+        } else {
+          begin(run, s, st);
+        }
+        changed = true;
+      }
+    }
+    String failedId = null;
+    boolean running = false, waiting = false, pending = false;
+    for (Map.Entry<String, StepState> en : run.steps.entrySet()) {
+      switch (en.getValue().status) {
+        case FAILED -> { if (failedId == null) failedId = en.getKey(); }
+        case RUNNING -> running = true;
+        case WAITING, RETRYING -> waiting = true;
+        case PENDING -> pending = true;
+        default -> { }
+      }
+    }
+    if (failedId != null) {
+      // Let steps that are executing right now finish; nothing new starts, and waits are abandoned.
+      if (running) return;
+      for (Map.Entry<String, Future<?>> f : new ArrayList<>(inflight.entrySet()))
+        if (f.getKey().startsWith(run.id + "/")) { f.getValue().cancel(true); inflight.remove(f.getKey()); }
+      emit(ev("run_finished", run).put("status", "FAILED")
+          .put("error", "step '" + failedId + "' failed: " + run.steps.get(failedId).error));
+      evict();
+    } else if (!running && !waiting && !pending) {
+      emit(ev("run_finished", run).put("status", "COMPLETED"));
+      evict();
+    }
+  }
+
+  private void begin(Run run, Defs.Step s, StepState st) {
+    JsonNode params = Template.resolve(s.params(), context(run));
+    int attempt = st.attempt + 1;
+    switch (s.type()) {
+      case "sleep" -> {
+        long until = now() + params.path("duration_ms").asLong(0);
+        ObjectNode e = ev("step_waiting", run).put("step", s.id()).put("attempt", attempt).put("kind", "timer").put("until", until);
+        e.set("params", params);
+        emit(e);
+        schedule(run.id, s.id(), until - now());
+      }
+      case "wait" -> {
+        String name = params.path("signal").asText();
+        long timeout = params.path("timeout_ms").asLong(0);
+        long until = timeout > 0 ? now() + timeout : 0;
+        ObjectNode e = ev("step_waiting", run).put("step", s.id()).put("attempt", attempt).put("kind", "signal")
+            .put("signal", name).put("until", until);
+        e.set("params", params);
+        emit(e);
+        if (run.signals.containsKey(name)) deliver(run, name);  // the signal arrived before the step did
+        else if (until > 0) schedule(run.id, s.id(), timeout);
+      }
+      default -> dispatch(run, s, attempt, params);
+    }
+  }
+
+  private void dispatch(Run run, Defs.Step s, int attempt, JsonNode params) {
+    ObjectNode e = ev("step_started", run).put("step", s.id()).put("attempt", attempt);
+    e.set("params", params);
+    emit(e);
+    String runId = run.id;
+    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, s, attempt, params)));
+  }
+
+  /** Runs one attempt of a step on its own thread, then records how it went. */
+  private void execute(String runId, Defs.Step s, int attempt, JsonNode params) {
+    Steps.Handler handler = handlers.get(s.type());
+    Steps.Ctx ctx = new Steps.Ctx(runId, s.id(), attempt, params);
+    JsonNode out = null;
+    String err = null;
+    boolean fatal = false, held = false;
+    try {
+      slots.acquire();
+      held = true;
+      if (s.timeoutMs() > 0) {
+        Future<JsonNode> inner = exec.submit(() -> handler.run(ctx));
+        try {
+          out = inner.get(s.timeoutMs(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException te) {
+          inner.cancel(true);
+          err = "timed out after " + s.timeoutMs() + " ms";
+        } catch (ExecutionException ee) {
+          Throwable c = ee.getCause();
+          err = message(c);
+          fatal = c instanceof Steps.Fatal;
+        } catch (InterruptedException ie) {
+          inner.cancel(true);
+          throw ie;
+        }
+      } else {
+        out = handler.run(ctx);
+      }
+      if (err == null) {
+        if (out == null) out = NullNode.instance;
+        if (Json.bytes(out).length > MAX_OUTPUT_BYTES) { err = "the step's output is larger than 256 KB"; fatal = true; }
+      }
+    } catch (InterruptedException ie) {
+      return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
+    } catch (Steps.Fatal f) {
+      err = f.getMessage();
+      fatal = true;
+    } catch (Exception | LinkageError ex) {
+      err = message(ex);
+    } finally {
+      if (held) slots.release();
+    }
+
+    lock.lock();
+    try {
+      if (closed) return;
+      Run run = runs.get(runId);
+      if (run == null || run.status != RunStatus.RUNNING) return;
+      StepState st = run.steps.get(s.id());
+      if (st.status != StepStatus.RUNNING || st.attempt != attempt) return;
+      inflight.remove(runId + "/" + s.id());
+      if (err == null) {
+        ObjectNode e = ev("step_completed", run).put("step", s.id()).put("attempt", attempt);
+        e.set("output", out);
+        emit(e);
+      } else {
+        int failures = st.failures + 1;
+        long retryAt = !fatal && failures < s.retry().maxAttempts() ? now() + s.retry().delayAfter(failures) : 0;
+        emit(ev("step_failed", run).put("step", s.id()).put("attempt", attempt).put("error", err).put("retry_at", retryAt));
+        if (retryAt > 0) schedule(runId, s.id(), retryAt - now());
+      }
+      advance(run);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static String message(Throwable t) {
+    if (t == null) return "unknown error";
+    String m = t.getMessage();
+    if (t instanceof java.net.ConnectException) return "could not connect" + (m == null ? "" : ": " + m);
+    if (t instanceof java.net.http.HttpTimeoutException) return "the request timed out";
+    return m == null || m.isBlank() ? t.getClass().getSimpleName() : m;
+  }
+
+  private void schedule(String runId, String stepId, long delayMs) {
+    if (closed) return;
+    timers.schedule(() -> onTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS);
+  }
+
+  /** A sleep ended, a wait ran out of time, or it is time to try a failed step again. */
+  private void onTimer(String runId, String stepId) {
+    lock.lock();
+    try {
+      if (closed) return;
+      Run run = runs.get(runId);
+      if (run == null || run.status != RunStatus.RUNNING) return;
+      StepState st = run.steps.get(stepId);
+      Defs.Step s = run.def.step(stepId);
+      long now = now();
+      if ((st.status == StepStatus.WAITING || st.status == StepStatus.RETRYING) && st.wakeAt > now) {
+        schedule(runId, stepId, st.wakeAt - now);
+      } else if (st.status == StepStatus.WAITING && st.wakeAt > 0) {
+        if ("timer".equals(st.waitKind)) {
+          ObjectNode e = ev("step_completed", run).put("step", stepId).put("attempt", st.attempt);
+          e.putObject("output").put("slept_ms", now - st.attempts.get(st.attempts.size() - 1).start);
+          emit(e);
+        } else {
+          emit(ev("step_failed", run).put("step", stepId).put("attempt", st.attempt)
+              .put("error", "no '" + st.signal + "' signal arrived within " + s.params().path("timeout_ms").asLong() + " ms").put("retry_at", 0));
+        }
+        advance(run);
+      } else if (st.status == StepStatus.RETRYING) {
+        dispatch(run, s, st.attempt + 1, Template.resolve(s.params(), context(run)));
+      }
+    } catch (RuntimeException ex) {
+      System.err.println("baton: timer for " + runId + "/" + stepId + " failed: " + ex);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Gives a received signal to the step waiting for it, if there is one. */
+  private void deliver(Run run, String name) {
+    for (Map.Entry<String, StepState> en : run.steps.entrySet()) {
+      StepState st = en.getValue();
+      if (st.status == StepStatus.WAITING && "signal".equals(st.waitKind) && name.equals(st.signal)) {
+        ObjectNode e = ev("step_completed", run).put("step", en.getKey()).put("attempt", st.attempt);
+        e.set("output", run.signals.get(name));
+        emit(e);
+        return;
+      }
+    }
+  }
+
+  /** After the journal has been replayed: pick up everything that was in progress. */
+  private void recover() {
+    for (Run run : new ArrayList<>(runs.values())) {
+      if (run.status != RunStatus.RUNNING) continue;
+      recoveredRuns++;
+      for (Defs.Step s : run.def.steps()) {
+        StepState st = run.steps.get(s.id());
+        if (st.status == StepStatus.RUNNING) {
+          // The attempt was cut off by the stop. It does not count against the retry limit.
+          interruptedSteps++;
+          emit(ev("step_failed", run).put("step", s.id()).put("attempt", st.attempt)
+              .put("error", "interrupted when the engine stopped").put("interrupted", true).put("retry_at", now()));
+          schedule(run.id, s.id(), 0);
+        } else if (st.status == StepStatus.RETRYING || (st.status == StepStatus.WAITING && st.wakeAt > 0)) {
+          schedule(run.id, s.id(), st.wakeAt - now());
+        }
+      }
+      advance(run);
+    }
+  }
+
+  /** Forgets the oldest finished runs beyond the number to keep. Caller holds the lock. */
+  private void evict() {
+    while (finished.size() > retain) {
+      Run r = runs.remove(finished.pollFirst());
+      if (r == null) continue;
+      if (r.key != null) byKey.remove(r.def.name() + "\n" + r.key, r.id);
+      droppedEvents += r.history.size();
+      liveEvents -= r.history.size();
+    }
+  }
+
+  private void flush() {
+    try {
+      journal.sync();
+      // Rewrite the journal once more than half of it describes runs that have been forgotten.
+      if (droppedEvents > 5000 && droppedEvents > liveEvents) compact();
+    } catch (RuntimeException e) {
+      System.err.println("baton: could not write the journal: " + e);
+    }
+  }
+
+  /** Rewrites the journal so it holds only what is still remembered. */
+  public void compact() {
+    lock.lock();
+    try {
+      List<byte[]> records = new ArrayList<>();
+      for (ObjectNode e : defEvents) records.add(Json.bytes(e));
+      for (Run r : runs.values()) for (ObjectNode e : r.history) records.add(Json.bytes(e));
+      journal.rewrite(records);
+      liveEvents = records.size();
+      droppedEvents = 0;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Returns once everything recorded so far is on disk. */
+  public void sync() { journal.sync(); }
+
+  // ---------------------------------------------------------------- commands
+
+  /** Checks a definition without saving it. Throws {@link Defs.Invalid} with the reason if it could not run. */
+  public ObjectNode validate(JsonNode def) {
+    return workflowJson(Defs.parse(def, 0, handlers), 0);
+  }
+
+  /** Saves a definition as the next version of its workflow. Runs already started keep the version they began with. */
+  public ObjectNode saveWorkflow(JsonNode def) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      Defs.Workflow parsed = Defs.parse(def, 1, handlers);
+      TreeMap<Integer, Defs.Workflow> versions = workflows.get(parsed.name());
+      int version = versions == null ? 1 : versions.lastKey() + 1;
+      if (versions != null && versions.lastEntry().getValue().raw().equals(def)) return workflowJson(versions.lastEntry().getValue(), versions.size());
+      ObjectNode e = Json.obj().put("t", "workflow_saved").put("version", version);
+      e.set("def", def.deepCopy());
+      emit(e);
+      out = workflowJson(workflows.get(parsed.name()).get(version), version);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  /**
+   * Starts a run of the newest version of a workflow. With a key, a second call
+   * with the same key returns the first run instead of starting another.
+   */
+  public Started start(String workflow, JsonNode input, String key) {
+    Started res = startUnsynced(workflow, input, key);
+    if (res.created()) sync();
+    return res;
+  }
+
+  /** As {@link #start}, but returns before the run is on disk; the journal catches up within 20 ms. */
+  public Started startUnsynced(String workflow, JsonNode input, String key) {
+    Started res;
+    lock.lock();
+    try {
+      TreeMap<Integer, Defs.Workflow> versions = workflows.get(workflow);
+      if (versions == null) throw new NotFound("there is no workflow called '" + workflow + "'");
+      if (key != null && (key.isBlank() || key.length() > 200)) throw new IllegalArgumentException("'key' must be 1 to 200 characters");
+      if (key != null) {
+        Run existing = runs.get(byKey.getOrDefault(workflow + "\n" + key, ""));
+        if (existing != null) return new Started(summary(existing), false);
+      }
+      Defs.Workflow def = versions.lastEntry().getValue();
+      byte[] rnd = new byte[5];
+      random.nextBytes(rnd);
+      StringBuilder id = new StringBuilder("run_").append(Long.toString(now(), 36));
+      for (byte b : rnd) id.append(Character.forDigit((b & 0xff) % 36, 36));
+      ObjectNode e = Json.obj().put("t", "run_started").put("run", id.toString()).put("workflow", def.name()).put("version", def.version());
+      e.set("input", input == null ? NullNode.instance : input);
+      if (key != null) e.put("key", key);
+      emit(e);
+      Run run = runs.get(id.toString());
+      advance(run);
+      res = new Started(summary(run), true);
+    } finally {
+      lock.unlock();
+    }
+    return res;
+  }
+
+  /** Sends a named signal to a run. A step waiting for it continues; otherwise it is kept for a step that will. */
+  public ObjectNode signal(String runId, String name, JsonNode payload) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      Run run = need(runId);
+      if (name == null || name.isBlank()) throw new IllegalArgumentException("a signal needs a 'name'");
+      if (run.status != RunStatus.RUNNING) throw new Conflict("this run is " + run.status.name().toLowerCase() + " and no longer accepts signals");
+      ObjectNode e = ev("signal", run).put("name", name);
+      e.set("payload", payload == null ? NullNode.instance : payload);
+      emit(e);
+      deliver(run, name);
+      advance(run);
+      out = summary(run);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  public ObjectNode cancel(String runId) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      Run run = need(runId);
+      if (run.status != RunStatus.RUNNING) throw new Conflict("this run has already " + (run.status == RunStatus.CANCELLED ? "been cancelled" : "finished"));
+      for (Map.Entry<String, Future<?>> f : new ArrayList<>(inflight.entrySet()))
+        if (f.getKey().startsWith(run.id + "/")) { f.getValue().cancel(true); inflight.remove(f.getKey()); }
+      emit(ev("run_finished", run).put("status", "CANCELLED"));
+      evict();
+      out = summary(run);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  /** Continues a failed run from the steps that failed. Steps that completed are not run again. */
+  public ObjectNode retry(String runId) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      Run run = need(runId);
+      if (run.status != RunStatus.FAILED) throw new Conflict("only a failed run can be retried; this one is " + run.status.name().toLowerCase());
+      emit(ev("run_retried", run));
+      advance(run);
+      out = summary(run);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  private Run need(String id) {
+    Run r = runs.get(id);
+    if (r == null) throw new NotFound("there is no run '" + id + "'");
+    return r;
+  }
+
+  // ---------------------------------------------------------------- views
+
+  /** Blocks until something has changed since the given counter, or the time is up. Returns the counter now. */
+  public long awaitChange(long since, long maxWaitMs) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+    synchronized (changeMonitor) {
+      while (changes == since) {
+        long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        if (left <= 0) break;
+        changeMonitor.wait(left);
+      }
+      return changes;
+    }
+  }
+
+  private ObjectNode summary(Run r) {
+    ObjectNode o = Json.obj().put("id", r.id).put("workflow", r.def.name()).put("version", r.def.version())
+        .put("status", r.status.name()).put("started_at", r.startedAt).put("ended_at", r.endedAt)
+        .put("duration_ms", (r.endedAt > 0 ? r.endedAt : now()) - r.startedAt);
+    if (r.key != null) o.put("key", r.key);
+    if (r.error != null) o.put("error", r.error);
+    ArrayNode progress = o.putArray("progress");
+    ArrayNode active = o.putArray("active");
+    int done = 0, attempts = 0;
+    String waitingOn = null;
+    for (Map.Entry<String, StepState> en : r.steps.entrySet()) {
+      StepState st = en.getValue();
+      progress.add(st.status.name());
+      attempts += st.attempts.size();
+      if (st.status == StepStatus.COMPLETED || st.status == StepStatus.SKIPPED) done++;
+      if (st.status == StepStatus.RUNNING || st.status == StepStatus.WAITING || st.status == StepStatus.RETRYING) active.add(en.getKey());
+      if (st.status == StepStatus.WAITING && "signal".equals(st.waitKind)) waitingOn = st.signal;
+    }
+    o.put("steps_total", r.steps.size()).put("steps_done", done).put("attempts", attempts);
+    if (waitingOn != null) o.put("waiting_for", waitingOn);
+    return o;
+  }
+
+  public ObjectNode listRuns(String status, String workflow, String query, int limit) {
+    lock.lock();
+    try {
+      ObjectNode out = Json.obj().put("now", now());
+      ArrayNode list = out.putArray("runs");
+      ObjectNode counts = out.putObject("counts");
+      Map<String, Integer> c = new LinkedHashMap<>();
+      for (String k : List.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED")) c.put(k, 0);
+      List<Run> all = new ArrayList<>(runs.values());
+      Collections.reverse(all);
+      String q = query == null || query.isBlank() ? null : query.trim().toLowerCase();
+      int matched = 0;
+      for (Run r : all) {
+        if (workflow != null && !workflow.isBlank() && !r.def.name().equals(workflow)) continue;
+        if (q != null && !r.id.contains(q) && !(r.key != null && r.key.toLowerCase().contains(q))
+            && !(r.input != null && Json.text(r.input).toLowerCase().contains(q))) continue;
+        boolean waiting = r.status == RunStatus.RUNNING
+            && r.steps.values().stream().anyMatch(s -> s.status == StepStatus.WAITING && "signal".equals(s.waitKind));
+        c.merge(r.status.name(), 1, Integer::sum);
+        if (waiting) c.merge("WAITING", 1, Integer::sum);
+        if (status != null && !status.isBlank()) {
+          if (status.equals("WAITING") ? !waiting : !r.status.name().equals(status)) continue;
+        }
+        if (matched++ < limit) list.add(summary(r));
+      }
+      c.forEach(counts::put);
+      out.put("matched", matched).put("total", all.size());
+      return out;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  public ObjectNode run(String id) {
+    lock.lock();
+    try {
+      Run r = need(id);
+      ObjectNode o = summary(r).put("now", now());
+      o.set("input", r.input == null ? NullNode.instance : r.input);
+      ArrayNode steps = o.putArray("steps");
+      for (Defs.Step s : r.def.steps()) {
+        StepState st = r.steps.get(s.id());
+        ObjectNode j = stepDefJson(s).put("status", st.status.name()).put("attempt", st.attempt).put("failures", st.failures)
+            .put("started_at", st.startedAt).put("ended_at", st.endedAt).put("wake_at", st.wakeAt);
+        if (st.status == StepStatus.WAITING) { j.put("wait_kind", st.waitKind); if (st.signal != null) j.put("signal", st.signal); }
+        if (st.error != null) j.put("error", st.error);
+        if (st.params != null) j.set("resolved_params", st.params);
+        if (st.output != null) j.set("output", st.output);
+        ArrayNode attempts = j.putArray("attempts");
+        for (Attempt a : st.attempts) {
+          ObjectNode aj = attempts.addObject().put("n", a.n).put("start", a.start).put("end", a.end);
+          if (a.error != null) aj.put("error", a.error);
+          if (a.interrupted) aj.put("interrupted", true);
+        }
+        steps.add(j);
+      }
+      ArrayNode history = o.putArray("history");
+      r.history.forEach(history::add);
+      return o.deepCopy();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static ObjectNode stepDefJson(Defs.Step s) {
+    ObjectNode j = Json.obj().put("id", s.id()).put("type", s.type());
+    ArrayNode needs = j.putArray("needs");
+    s.needs().forEach(needs::add);
+    if (s.when() != null) j.put("when", s.when());
+    if (s.timeoutMs() > 0) j.put("timeout_ms", s.timeoutMs());
+    j.put("max_attempts", s.retry().maxAttempts());
+    j.set("params", s.params());
+    return j;
+  }
+
+  private ObjectNode workflowJson(Defs.Workflow w, int versionCount) {
+    ObjectNode o = Json.obj().put("name", w.name()).put("version", w.version()).put("versions", versionCount)
+        .put("description", w.description());
+    ArrayNode steps = o.putArray("steps");
+    w.steps().forEach(s -> steps.add(stepDefJson(s)));
+    o.set("definition", w.raw());
+    if (w.raw().has("example_input")) o.set("example_input", w.raw().get("example_input"));
+    return o;
+  }
+
+  public ObjectNode workflows() {
+    lock.lock();
+    try {
+      ObjectNode out = Json.obj();
+      ArrayNode list = out.putArray("workflows");
+      for (TreeMap<Integer, Defs.Workflow> versions : workflows.values()) {
+        Defs.Workflow w = versions.lastEntry().getValue();
+        ObjectNode o = workflowJson(w, versions.size());
+        int total = 0, active = 0;
+        for (Run r : runs.values()) if (r.def.name().equals(w.name())) { total++; if (r.status == RunStatus.RUNNING) active++; }
+        o.put("runs", total).put("active", active);
+        list.add(o);
+      }
+      ArrayNode types = out.putArray("step_types");
+      handlers.keySet().forEach(types::add);
+      Steps.NATIVE.stream().sorted().forEach(types::add);
+      return out.deepCopy();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  public ObjectNode workflow(String name) {
+    lock.lock();
+    try {
+      TreeMap<Integer, Defs.Workflow> versions = workflows.get(name);
+      if (versions == null) throw new NotFound("there is no workflow called '" + name + "'");
+      return workflowJson(versions.lastEntry().getValue(), versions.size()).deepCopy();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  public boolean hasWorkflow(String name) {
+    lock.lock();
+    try { return workflows.containsKey(name); } finally { lock.unlock(); }
+  }
+
+  /** Runs that are stopped until a person or another system sends a signal. Oldest first. */
+  public ArrayNode waiting() {
+    lock.lock();
+    try {
+      ArrayNode out = Json.arr();
+      for (Run r : runs.values()) {
+        if (r.status != RunStatus.RUNNING) continue;
+        for (Map.Entry<String, StepState> en : r.steps.entrySet()) {
+          StepState st = en.getValue();
+          if (st.status != StepStatus.WAITING || !"signal".equals(st.waitKind)) continue;
+          ObjectNode o = out.addObject().put("run", r.id).put("workflow", r.def.name()).put("step", en.getKey())
+              .put("signal", st.signal).put("since", st.attempts.get(st.attempts.size() - 1).start).put("until", st.wakeAt);
+          o.set("input", r.input == null ? NullNode.instance : r.input.deepCopy());
+        }
+      }
+      return out;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  public ObjectNode stats() {
+    lock.lock();
+    try {
+      long now = now();
+      final int minutes = 30;
+      long[] completed = new long[minutes], failed = new long[minutes];
+      int running = 0, done = 0, fail = 0, cancelled = 0, retries = 0;
+      List<Long> durations = new ArrayList<>();
+      Map<String, long[]> perWf = new TreeMap<>();            // total, active, completed, failed
+      Map<String, List<Long>> perWfDur = new HashMap<>();
+      Map<String, long[]> perStep = new HashMap<>();          // attempts, failed attempts
+      ArrayNode failures = Json.arr();
+      List<Run> all = new ArrayList<>(runs.values());
+      Collections.reverse(all);
+      for (String name : workflows.keySet()) perWf.put(name, new long[4]);
+      for (Run r : all) {
+        long[] w = perWf.computeIfAbsent(r.def.name(), k -> new long[4]);
+        w[0]++;
+        switch (r.status) {
+          case RUNNING -> { running++; w[1]++; }
+          case COMPLETED -> {
+            done++; w[2]++;
+            durations.add(r.endedAt - r.startedAt);
+            perWfDur.computeIfAbsent(r.def.name(), k -> new ArrayList<>()).add(r.endedAt - r.startedAt);
+          }
+          case FAILED -> {
+            fail++; w[3]++;
+            if (failures.size() < 8) failures.add(summary(r));
+          }
+          case CANCELLED -> cancelled++;
+        }
+        if (r.endedAt > 0) {
+          long ago = (now - r.endedAt) / 60_000;
+          if (ago >= 0 && ago < minutes) {
+            if (r.status == RunStatus.COMPLETED) completed[(int) (minutes - 1 - ago)]++;
+            else if (r.status == RunStatus.FAILED) failed[(int) (minutes - 1 - ago)]++;
+          }
+        }
+        for (Map.Entry<String, StepState> en : r.steps.entrySet()) {
+          long[] s = perStep.computeIfAbsent(r.def.name() + "\n" + en.getKey(), k -> new long[2]);
+          for (Attempt a : en.getValue().attempts) {
+            s[0]++;
+            if (a.error != null && !a.interrupted) { s[1]++; }
+          }
+          retries += Math.max(0, en.getValue().attempts.size() - 1);
+        }
+      }
+      ObjectNode out = Json.obj().put("now", now).put("uptime_ms", now - openedAt);
+      out.putObject("totals").put("runs", all.size()).put("running", running).put("completed", done).put("failed", fail)
+          .put("cancelled", cancelled).put("retries", retries)
+          .put("p50_ms", percentile(durations, 0.5)).put("p95_ms", percentile(durations, 0.95));
+      ObjectNode series = out.putObject("series").put("minutes", minutes);
+      ArrayNode sc = series.putArray("completed"), sf = series.putArray("failed");
+      for (int i = 0; i < minutes; i++) { sc.add(completed[i]); sf.add(failed[i]); }
+      ArrayNode wfs = out.putArray("workflows");
+      perWf.forEach((name, w) -> wfs.addObject().put("name", name).put("runs", w[0]).put("active", w[1]).put("completed", w[2])
+          .put("failed", w[3]).put("p50_ms", percentile(perWfDur.getOrDefault(name, List.of()), 0.5))
+          .put("p95_ms", percentile(perWfDur.getOrDefault(name, List.of()), 0.95)));
+      ArrayNode flaky = out.putArray("flaky_steps");
+      perStep.entrySet().stream().filter(en -> en.getValue()[1] > 0)
+          .sorted((a, b) -> Long.compare(b.getValue()[1], a.getValue()[1])).limit(6)
+          .forEach(en -> {
+            String[] k = en.getKey().split("\n");
+            flaky.addObject().put("workflow", k[0]).put("step", k[1]).put("attempts", en.getValue()[0]).put("failed", en.getValue()[1]);
+          });
+      out.set("waiting", waiting());
+      out.set("recent_failures", failures);
+      out.putObject("storage").put("journal_bytes", journal.size()).put("events", liveEvents).put("retained_runs_limit", retain)
+          .put("recovered_runs", recoveredRuns).put("interrupted_steps", interruptedSteps).put("dropped_bytes", journal.droppedBytes());
+      return out.deepCopy();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static long percentile(List<Long> values, double p) {
+    if (values.isEmpty()) return 0;
+    List<Long> sorted = new ArrayList<>(values);
+    Collections.sort(sorted);
+    return sorted.get((int) Math.min(sorted.size() - 1, Math.floor(p * sorted.size())));
+  }
+
+  /** What the journal held when the engine opened: runs still in progress, steps cut off, bytes dropped. */
+  public String openingReport() {
+    lock.lock();
+    try {
+      StringBuilder sb = new StringBuilder();
+      sb.append(workflows.size()).append(workflows.size() == 1 ? " workflow, " : " workflows, ").append(runs.size()).append(runs.size() == 1 ? " run" : " runs");
+      if (recoveredRuns > 0) sb.append("; resumed ").append(recoveredRuns).append(" in progress");
+      if (interruptedSteps > 0) sb.append(" (").append(interruptedSteps).append(interruptedSteps == 1 ? " step" : " steps").append(" restarted)");
+      if (journal.droppedBytes() > 0) sb.append("; dropped ").append(journal.droppedBytes()).append(" bytes of an unfinished write");
+      return sb.toString();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  @Override public void close() {
+    lock.lock();
+    try {
+      if (closed) return;
+      closed = true;
+    } finally {
+      lock.unlock();
+    }
+    timers.shutdownNow();
+    exec.shutdownNow();
+    synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+    journal.close();
+  }
+}

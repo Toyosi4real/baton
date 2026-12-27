@@ -1,0 +1,31 @@
+{
+  "name": "order-fulfilment",
+  "description": "Take payment and reserve stock together, ask a manager about large orders, then ship or refund.",
+  "example_input": {"order_id": "A1042", "total": 640.5, "items": 3, "warehouse": "Rotterdam"},
+  "steps": [
+    {"id": "validate", "type": "simulate",
+     "params": {"latency_ms": [80, 250], "output": {"order_id": "{{input.order_id}}", "total": "{{input.total}}"}}},
+    {"id": "charge", "type": "simulate", "needs": ["validate"], "timeout_ms": 5000,
+     "retry": {"max_attempts": 4, "backoff_ms": 800, "multiplier": 2},
+     "params": {"latency_ms": [300, 1200], "fail_rate": 0.25, "error": "payment provider returned 503",
+                "output": {"charge_id": "ch_{{input.order_id}}", "amount": "{{input.total}}"}}},
+    {"id": "reserve-stock", "type": "simulate", "needs": ["validate"],
+     "retry": {"max_attempts": 3, "backoff_ms": 500},
+     "params": {"latency_ms": [200, 900], "fail_rate": 0.1, "error": "warehouse API timed out",
+                "output": {"warehouse": "{{input.warehouse}}", "items": "{{input.items}}"}}},
+    {"id": "manager-approval", "type": "wait", "needs": ["charge", "reserve-stock"], "when": "input.total > 400",
+     "params": {"signal": "approve", "timeout_ms": 240000}},
+    {"id": "ship", "type": "simulate", "needs": ["manager-approval"],
+     "when": "steps.manager-approval.status == 'SKIPPED' || steps.manager-approval.output.approved == true",
+     "retry": {"max_attempts": 3, "backoff_ms": 700},
+     "params": {"latency_ms": [400, 1500], "fail_rate": 0.08, "error": "carrier rejected the label",
+                "output": {"tracking": "TRK-{{input.order_id}}", "from": "{{steps.reserve-stock.output.warehouse}}"}}},
+    {"id": "refund", "type": "simulate", "needs": ["manager-approval"],
+     "when": "steps.manager-approval.status == 'COMPLETED' && steps.manager-approval.output.approved != true",
+     "params": {"latency_ms": [200, 600], "output": {"refunded": "{{steps.charge.output.amount}}"}}},
+    {"id": "email-customer", "type": "simulate", "needs": ["ship", "refund"],
+     "params": {"latency_ms": [100, 400], "output": {"sent": true}}},
+    {"id": "update-analytics", "type": "simulate", "needs": ["ship"], "when": "steps.ship.status == 'COMPLETED'",
+     "params": {"latency_ms": [60, 200]}}
+  ]
+}

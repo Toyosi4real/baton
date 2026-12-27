@@ -1,0 +1,192 @@
+package dev.baton;
+
+import java.io.IOException;
+import java.net.BindException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+public final class Main {
+  private Main() {}
+
+  static final String VERSION = "0.1.0";
+
+  private static final String HELP = """
+      baton %s - durable workflow engine
+
+      Usage:
+        baton serve [options]        start the engine, API and console
+        baton validate <file.json>   check a workflow definition
+        baton bench [--runs <n>]     measure runs per second on this machine
+        baton --version
+
+      serve options:
+        --port <n>       port to listen on (default 7800)
+        --host <addr>    address to bind (default 127.0.0.1)
+        --data <dir>     where the journal is kept (default ./baton-data)
+        --memory         keep everything in memory, write nothing
+        --key <secret>   require 'Authorization: Bearer <secret>' on the API
+        --workers <n>    steps that may run at the same moment (default 64)
+        --retain <n>     finished runs to keep (default 2000)
+        --demo           add sample workflows and a stream of sample runs
+      """.formatted(VERSION);
+
+  private static final class Usage extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    Usage(String m) { super(m); }
+  }
+
+  public static void main(String[] args) {
+    try {
+      System.exit(run(args));
+    } catch (Usage e) {
+      System.err.println("baton: " + e.getMessage());
+      System.exit(2);
+    }
+  }
+
+  static int run(String[] args) {
+    if (args.length == 0 || args[0].equals("--help") || args[0].equals("-h") || args[0].equals("help")) { System.out.print(HELP); return 0; }
+    switch (args[0]) {
+      case "--version", "version" -> { System.out.println("baton " + VERSION); return 0; }
+      case "validate" -> { return validate(args); }
+      case "serve" -> { return serve(args); }
+      case "bench" -> { return bench(args); }
+      default -> throw new Usage("unknown command '" + args[0] + "' (see baton --help)");
+    }
+  }
+
+  private static int validate(String[] args) {
+    if (args.length != 2) throw new Usage("usage: baton validate <file.json>");
+    try (Engine engine = new Engine(null, 1, 1, null)) {
+      String text = Files.readString(Path.of(args[1]), StandardCharsets.UTF_8);
+      var w = engine.validate(Json.parse(text));
+      System.out.println("ok: '" + w.get("name").asText() + "' with " + w.get("steps").size() + (w.get("steps").size() == 1 ? " step" : " steps"));
+      return 0;
+    } catch (IllegalArgumentException e) {
+      System.err.println("baton: " + args[1] + " is not a valid workflow: " + e.getMessage());
+      return 1;
+    } catch (IOException e) {
+      System.err.println("baton: cannot read " + args[1]);
+      return 1;
+    }
+  }
+
+  /** Starts many runs of a three-step workflow and times them, in memory and then with the journal on disk. */
+  private static int bench(String[] args) {
+    int runs = 20_000;
+    for (int i = 1; i < args.length; i++) {
+      if (args[i].equals("--runs") && i + 1 < args.length) runs = number("--runs", args[++i], 100, 5_000_000);
+      else throw new Usage("unknown option '" + args[i] + "' (see baton --help)");
+    }
+    String def = "{\"name\":\"bench\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",\"params\":{\"output\":{\"n\":\"{{input.n}}\"}}},"
+        + "{\"id\":\"b\",\"type\":\"transform\",\"needs\":[\"a\"],\"params\":{\"output\":\"{{steps.a.output.n}}\"}},"
+        + "{\"id\":\"c\",\"type\":\"transform\",\"needs\":[\"b\"],\"params\":{\"output\":\"{{steps.b.output}}\"}}]}";
+    System.out.println(runs + " runs of a three-step workflow, 8 events each");
+    try {
+      Path dir = Files.createTempDirectory("baton-bench");
+      for (boolean disk : new boolean[] {false, true}) {
+        try (Engine engine = new Engine(disk ? dir : null, 64, runs + 1, null)) {
+          engine.saveWorkflow(Json.parse(def));
+          long t0 = System.nanoTime();
+          int n = runs;
+          Thread[] starters = new Thread[8];
+          for (int s = 0; s < starters.length; s++) {
+            int from = s;
+            starters[s] = Thread.ofVirtual().start(() -> {
+              for (int i = from; i < n; i += starters.length) engine.startUnsynced("bench", Json.obj().put("n", i), null);
+            });
+          }
+          for (Thread th : starters) th.join();
+          while (engine.stats().get("totals").get("completed").asInt() < runs) Thread.sleep(5);
+          engine.sync();
+          double secs = (System.nanoTime() - t0) / 1e9;
+          System.out.printf("  %-22s %,8.0f runs/s  %,9.0f events/s%n", disk ? "journal on disk" : "in memory", runs / secs, runs * 8 / secs);
+          if (disk) System.out.printf("  journal size           %,d bytes (%d per run)%n", Files.size(dir.resolve("journal.log")), Files.size(dir.resolve("journal.log")) / runs);
+        }
+      }
+      Files.deleteIfExists(dir.resolve("journal.log"));
+      Files.deleteIfExists(dir);
+      return 0;
+    } catch (IOException | InterruptedException e) {
+      System.err.println("baton: bench failed: " + e.getMessage());
+      return 1;
+    }
+  }
+
+  private static int number(String flag, String value, int min, int max) {
+    try {
+      int n = Integer.parseInt(value);
+      if (n >= min && n <= max) return n;
+    } catch (NumberFormatException ignored) { /* reported below */ }
+    throw new Usage(flag + " must be a whole number from " + min + " to " + max + ", got '" + value + "'");
+  }
+
+  private static int serve(String[] args) {
+    int port = 7800, workers = 64, retain = 2000;
+    String host = "127.0.0.1", key = null;
+    Path data = Path.of("baton-data");
+    boolean memory = false, demo = false;
+    for (int i = 1; i < args.length; i++) {
+      String a = args[i];
+      switch (a) {
+        case "--memory" -> memory = true;
+        case "--demo" -> demo = true;
+        case "--port", "--host", "--data", "--key", "--workers", "--retain" -> {
+          if (i + 1 >= args.length) throw new Usage(a + " needs a value");
+          String v = args[++i];
+          switch (a) {
+            case "--port" -> port = number(a, v, 0, 65535);
+            case "--workers" -> workers = number(a, v, 1, 10_000);
+            case "--retain" -> retain = number(a, v, 1, 1_000_000);
+            case "--host" -> host = v;
+            case "--data" -> data = Path.of(v);
+            default -> { if (v.isBlank()) throw new Usage("--key must not be empty"); key = v; }
+          }
+        }
+        default -> throw new Usage("unknown option '" + a + "' (see baton --help)");
+      }
+    }
+
+    Engine engine;
+    try {
+      engine = new Engine(memory ? null : data, workers, retain, null);
+    } catch (IOException | RuntimeException e) {
+      System.err.println("baton: cannot open " + data.toAbsolutePath() + ": " + e.getMessage());
+      return 1;
+    }
+    Api api;
+    try {
+      if (demo) Demo.install(engine);
+      api = new Api(engine, host, port, key, demo, VERSION);
+    } catch (BindException e) {
+      engine.close();
+      System.err.println("baton: cannot listen on " + host + ":" + port + " (is something else using it?)");
+      return 1;
+    } catch (IOException | RuntimeException e) {
+      engine.close();
+      System.err.println("baton: cannot start: " + e.getMessage());
+      return 1;
+    }
+    System.out.println("loaded " + engine.openingReport());
+    System.out.println("baton " + VERSION + " listening on http://" + host + ":" + api.port() + "  ("
+        + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
+    if (key != null) System.out.println("the API requires the key given with --key");
+    Thread demoThread = demo ? Demo.start(engine, api.port()) : null;
+
+    Thread main = Thread.currentThread();
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+      if (demoThread != null) demoThread.interrupt();
+      api.close();
+      engine.close();
+      System.out.println("stopped cleanly");
+      main.interrupt();
+    }));
+    try {
+      Thread.sleep(Long.MAX_VALUE);
+    } catch (InterruptedException e) {
+      // shutting down
+    }
+    return 0;
+  }
+}

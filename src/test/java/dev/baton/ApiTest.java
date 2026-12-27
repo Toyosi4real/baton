@@ -1,0 +1,144 @@
+package dev.baton;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+class ApiTest {
+  private Engine engine;
+  private Api api;
+  private String base;
+  private final HttpClient http = HttpClient.newHttpClient();
+
+  @BeforeEach void up() throws Exception {
+    engine = new Engine(null, 16, 1000, null);
+    api = new Api(engine, "127.0.0.1", 0, "s3cret", false, "test");
+    base = "http://127.0.0.1:" + api.port();
+  }
+
+  @AfterEach void down() {
+    api.close();
+    engine.close();
+  }
+
+  private record Res(int status, JsonNode body) {}
+
+  private Res call(String method, String path, String body, String key) throws Exception {
+    HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + path));
+    if (key != null) b.header("Authorization", "Bearer " + key);
+    b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+    HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+    return new Res(r.statusCode(), r.headers().firstValue("content-type").orElse("").contains("json") ? Json.parse(r.body()) : null);
+  }
+
+  private Res get(String path) throws Exception { return call("GET", path, null, "s3cret"); }
+  private Res post(String path, String body) throws Exception { return call("POST", path, body, "s3cret"); }
+
+  private JsonNode awaitRun(String id, String status) throws Exception {
+    for (int i = 0; i < 500; i++) {
+      JsonNode r = get("/api/runs/" + id).body();
+      if (r.get("status").asText().equals(status)) return r;
+      Thread.sleep(10);
+    }
+    throw new AssertionError("run never became " + status);
+  }
+
+  @Test void theConsoleIsServedAndTheApiNeedsTheKey() throws Exception {
+    HttpResponse<String> page = http.send(HttpRequest.newBuilder(URI.create(base + "/")).build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, page.statusCode());
+    assertTrue(page.body().contains("Baton"));
+    assertEquals(404, call("GET", "/../pom.xml", null, null).status());
+    Res meta = call("GET", "/api/meta", null, null);
+    assertEquals(200, meta.status());
+    assertTrue(meta.body().get("needs_key").asBoolean());
+    assertEquals(401, call("GET", "/api/runs", null, null).status());
+    assertEquals(401, call("GET", "/api/runs", null, "wrong").status());
+    assertEquals(200, get("/api/runs").status());
+  }
+
+  @Test void aWorkflowFromSaveToFinish() throws Exception {
+    Res bad = post("/api/workflows", "{\"name\":\"x\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"needs\":[\"b\"]}]}");
+    assertEquals(400, bad.status());
+    assertTrue(bad.body().get("error").asText().contains("not a step"));
+    assertEquals(400, post("/api/workflows", "{not json").status());
+    assertEquals(400, post("/api/workflows/validate", "{\"name\":\"x\"}").status());
+
+    String def = "{\"name\":\"signup\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"confirm\"}},"
+        + "{\"id\":\"welcome\",\"type\":\"transform\",\"needs\":[\"ask\"],\"params\":{\"output\":{\"to\":\"{{input.email}}\",\"code\":\"{{steps.ask.output.code}}\"}}}]}";
+    assertTrue(post("/api/workflows/validate", def).body().get("valid").asBoolean());
+    assertEquals(0, get("/api/workflows").body().get("workflows").size());
+    Res saved = post("/api/workflows", def);
+    assertEquals(201, saved.status());
+    assertEquals(1, saved.body().get("version").asInt());
+    assertEquals(2, get("/api/workflows/signup").body().get("steps").size());
+    assertEquals(404, get("/api/workflows/nope").status());
+
+    assertEquals(404, post("/api/workflows/nope/runs", "{}").status());
+    Res started = post("/api/workflows/signup/runs", "{\"input\":{\"email\":\"a@example.com\"},\"key\":\"k1\"}");
+    assertEquals(201, started.status());
+    String id = started.body().get("id").asText();
+    Res again = post("/api/workflows/signup/runs", "{\"input\":{\"email\":\"a@example.com\"},\"key\":\"k1\"}");
+    assertEquals(200, again.status());
+    assertEquals(id, again.body().get("id").asText());
+    assertFalse(again.body().get("created").asBoolean());
+
+    assertEquals(1, get("/api/runs?status=waiting").body().get("runs").size());
+    assertEquals(400, get("/api/runs?status=sideways").status());
+    assertEquals(400, get("/api/runs?limit=lots").status());
+    assertEquals(1, get("/api/stats").body().get("waiting").size());
+
+    assertEquals(400, post("/api/runs/" + id + "/signal", "{\"payload\":1}").status());
+    assertEquals(409, post("/api/runs/" + id + "/retry", null).status());
+    assertEquals(200, post("/api/runs/" + id + "/signal", "{\"name\":\"confirm\",\"payload\":{\"code\":\"7781\"}}").status());
+    JsonNode done = awaitRun(id, "COMPLETED");
+    assertEquals("7781", done.get("steps").get(1).get("output").get("code").asText());
+    assertEquals("a@example.com", done.get("steps").get(1).get("output").get("to").asText());
+    assertTrue(done.get("history").size() >= 6);
+    assertEquals(409, post("/api/runs/" + id + "/cancel", null).status());
+    assertEquals(409, post("/api/runs/" + id + "/signal", "{\"name\":\"confirm\"}").status());
+    assertEquals(404, get("/api/runs/run_missing").status());
+    assertEquals(404, get("/api/nothing").status());
+    assertEquals(413, post("/api/workflows", "{\"name\":\"" + "x".repeat(1_100_000) + "\"}").status());
+  }
+
+  @Test void anHttpStepCallsARealServer() throws Exception {
+    post("/api/workflows", "{\"name\":\"probe\",\"steps\":[{\"id\":\"call\",\"type\":\"http\",\"params\":{\"url\":\"" + base + "/api/meta\"}},"
+        + "{\"id\":\"gone\",\"type\":\"http\",\"needs\":[\"call\"],\"retry\":{\"max_attempts\":3,\"backoff_ms\":10},\"params\":{\"url\":\"" + base + "/api/runs\"}}]}");
+    String id = post("/api/workflows/probe/runs", "{}").body().get("id").asText();
+    JsonNode r = awaitRun(id, "FAILED");
+    JsonNode call = r.get("steps").get(0), gone = r.get("steps").get(1);
+    assertEquals(200, call.get("output").get("status").asInt());
+    assertEquals("baton", call.get("output").get("body").get("name").asText());
+    // 401 is the caller's mistake, so it is not retried despite max_attempts 3.
+    assertEquals(1, gone.get("attempts").size());
+    assertTrue(gone.get("error").asText().startsWith("HTTP 401 from 127.0.0.1"), gone.get("error").asText());
+  }
+
+  @Test void theEventStreamAnnouncesChanges() throws Exception {
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}");
+    HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/events")).header("Authorization", "Bearer s3cret").build();
+    HttpResponse<InputStream> res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+    assertEquals(200, res.statusCode());
+    try (BufferedReader in = new BufferedReader(new InputStreamReader(res.body(), StandardCharsets.UTF_8))) {
+      String first = in.readLine();
+      assertTrue(first.startsWith("data: {\"v\":"), first);
+      post("/api/workflows/w/runs", "{}");
+      String line;
+      do { line = in.readLine(); } while (line != null && line.isEmpty());
+      assertTrue(line != null && line.startsWith("data: {\"v\":") && !line.equals(first), line);
+    }
+  }
+}

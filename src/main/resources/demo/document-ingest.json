@@ -1,0 +1,27 @@
+{
+  "name": "document-ingest",
+  "description": "Prepare a document for AI search: extract text, split it, then embed and summarise in parallel before indexing.",
+  "example_input": {"document": "supplier-contract-0412.pdf", "pages": 18, "collection": "contracts"},
+  "steps": [
+    {"id": "fetch", "type": "simulate", "retry": {"max_attempts": 3, "backoff_ms": 400},
+     "params": {"latency_ms": [150, 600], "fail_rate": 0.05, "error": "storage returned 500",
+                "output": {"document": "{{input.document}}", "pages": "{{input.pages}}"}}},
+    {"id": "extract-text", "type": "simulate", "needs": ["fetch"],
+     "params": {"latency_ms": [400, 1600], "fail_rate": 0.05, "error": "the file is password protected",
+                "output": {"pages": "{{steps.fetch.output.pages}}"}}},
+    {"id": "chunk", "type": "simulate", "needs": ["extract-text"],
+     "params": {"latency_ms": [80, 300], "output": {"chunks": "{{input.pages}}"}}},
+    {"id": "embed", "type": "simulate", "needs": ["chunk"], "timeout_ms": 8000,
+     "retry": {"max_attempts": 5, "backoff_ms": 600, "multiplier": 2, "max_backoff_ms": 5000},
+     "params": {"latency_ms": [500, 2200], "fail_rate": 0.3, "error": "embedding API returned 429 (rate limited)",
+                "output": {"vectors": "{{steps.chunk.output.chunks}}", "model": "embed-v3"}}},
+    {"id": "summarise", "type": "simulate", "needs": ["chunk"], "timeout_ms": 10000,
+     "retry": {"max_attempts": 3, "backoff_ms": 1000},
+     "params": {"latency_ms": [900, 3200], "fail_rate": 0.12, "error": "model returned 529 (overloaded)",
+                "output": {"summary": "Summary of {{input.document}}"}}},
+    {"id": "index", "type": "simulate", "needs": ["embed", "summarise"], "retry": {"max_attempts": 3, "backoff_ms": 500},
+     "params": {"latency_ms": [200, 700], "fail_rate": 0.04, "error": "search index is read-only",
+                "output": {"collection": "{{input.collection}}", "indexed": "{{steps.embed.output.vectors}}"}}},
+    {"id": "notify", "type": "simulate", "needs": ["index"], "params": {"latency_ms": [60, 200], "output": {"sent": true}}}
+  ]
+}

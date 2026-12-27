@@ -1,0 +1,225 @@
+package dev.baton;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.Executors;
+
+/** The HTTP API and the console's files. */
+public final class Api implements AutoCloseable {
+  private static final int MAX_BODY = 1 << 20;
+
+  private static final class TooLarge extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
+  private final Engine engine;
+  private final HttpServer server;
+  private final String key;
+  private final boolean demo;
+  private final String version;
+  private volatile boolean stopping;
+
+  public Api(Engine engine, String host, int port, String key, boolean demo, String version) throws IOException {
+    this.engine = engine;
+    this.key = key;
+    this.demo = demo;
+    this.version = version;
+    server = HttpServer.create(new InetSocketAddress(host, port), 128);
+    server.createContext("/", this::handle);
+    server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+    server.start();
+  }
+
+  public int port() { return server.getAddress().getPort(); }
+
+  @Override public void close() {
+    stopping = true;
+    server.stop(0);
+  }
+
+  private void handle(HttpExchange x) {
+    try (x) {
+      String path = x.getRequestURI().getPath();
+      try {
+        if (!path.startsWith("/api/")) { serveFile(x, path); return; }
+        if (path.equals("/api/meta")) {
+          json(x, 200, Json.obj().put("name", "baton").put("version", version).put("needs_key", key != null).put("demo", demo));
+          return;
+        }
+        if (key != null && !authorised(x)) {
+          json(x, 401, error("this server needs a key: send 'Authorization: Bearer <key>'"));
+          return;
+        }
+        route(x, path.substring(5).split("/"));
+      } catch (Engine.NotFound e) {
+        json(x, 404, error(e.getMessage()));
+      } catch (Engine.Conflict e) {
+        json(x, 409, error(e.getMessage()));
+      } catch (TooLarge e) {
+        json(x, 413, error("the request body is larger than 1 MB"));
+      } catch (IllegalArgumentException e) {
+        json(x, 400, error(e.getMessage()));
+      } catch (IOException e) {
+        // the client went away
+      } catch (RuntimeException e) {
+        System.err.println("baton: " + x.getRequestMethod() + " " + path + " failed: " + e);
+        json(x, 500, error("internal error"));
+      }
+    } catch (IOException ignored) {
+      // nothing left to tell a client that has gone
+    }
+  }
+
+  private void route(HttpExchange x, String[] p) throws IOException {
+    String m = x.getRequestMethod();
+    Map<String, String> q = query(x);
+    if (p.length == 1 && p[0].equals("stats") && m.equals("GET")) { json(x, 200, engine.stats()); return; }
+    if (p.length == 1 && p[0].equals("events") && m.equals("GET")) { events(x); return; }
+    if (p[0].equals("workflows")) {
+      if (p.length == 1 && m.equals("GET")) { json(x, 200, engine.workflows()); return; }
+      if (p.length == 1 && m.equals("POST")) { json(x, 201, engine.saveWorkflow(body(x))); return; }
+      if (p.length == 2 && p[1].equals("validate") && m.equals("POST")) {
+        json(x, 200, Json.obj().put("valid", true).set("workflow", engine.validate(body(x))));
+        return;
+      }
+      if (p.length == 2 && m.equals("GET")) { json(x, 200, engine.workflow(p[1])); return; }
+      if (p.length == 3 && p[2].equals("runs") && m.equals("POST")) {
+        JsonNode b = optionalBody(x);
+        if (!b.isObject()) throw new IllegalArgumentException("send an object such as {\"input\": {...}}");
+        JsonNode k = b.get("key");
+        if (k != null && !k.isNull() && !k.isTextual()) throw new IllegalArgumentException("'key' must be text");
+        Engine.Started s = engine.start(p[1], b.get("input"), k == null || k.isNull() ? null : k.textValue());
+        json(x, s.created() ? 201 : 200, s.run().put("created", s.created()));
+        return;
+      }
+    }
+    if (p[0].equals("runs")) {
+      if (p.length == 1 && m.equals("GET")) {
+        int limit = 100;
+        if (q.containsKey("limit")) {
+          try { limit = Math.max(1, Math.min(500, Integer.parseInt(q.get("limit")))); }
+          catch (NumberFormatException e) { throw new IllegalArgumentException("'limit' must be a number from 1 to 500"); }
+        }
+        String status = q.get("status");
+        if (status != null && !status.isBlank()) {
+          status = status.toUpperCase();
+          if (!java.util.Set.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED").contains(status))
+            throw new IllegalArgumentException("'status' must be running, waiting, completed, failed or cancelled");
+        }
+        json(x, 200, engine.listRuns(status, q.get("workflow"), q.get("q"), limit));
+        return;
+      }
+      if (p.length == 2 && m.equals("GET")) { json(x, 200, engine.run(p[1])); return; }
+      if (p.length == 3 && m.equals("POST")) {
+        switch (p[2]) {
+          case "cancel" -> { json(x, 200, engine.cancel(p[1])); return; }
+          case "retry" -> { json(x, 200, engine.retry(p[1])); return; }
+          case "signal" -> {
+            JsonNode b = body(x);
+            if (!b.isObject() || !b.path("name").isTextual()) throw new IllegalArgumentException("send {\"name\": \"...\", \"payload\": ...}");
+            json(x, 200, engine.signal(p[1], b.get("name").textValue(), b.get("payload")));
+            return;
+          }
+          default -> { }
+        }
+      }
+    }
+    json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
+  }
+
+  /** A stream that says "something changed" so the console can refresh; at most a few times a second. */
+  private void events(HttpExchange x) throws IOException {
+    x.getResponseHeaders().set("Content-Type", "text/event-stream");
+    x.getResponseHeaders().set("Cache-Control", "no-store");
+    x.sendResponseHeaders(200, 0);
+    OutputStream out = x.getResponseBody();
+    long seen = -1;
+    try {
+      while (!stopping) {
+        long v = engine.awaitChange(seen, 15_000);
+        out.write((v == seen ? ": keep-alive\n\n" : "data: {\"v\":" + v + "}\n\n").getBytes(StandardCharsets.UTF_8));
+        out.flush();
+        seen = v;
+        Thread.sleep(350);
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private boolean authorised(HttpExchange x) {
+    String h = x.getRequestHeaders().getFirst("Authorization");
+    if (h == null || !h.startsWith("Bearer ")) return false;
+    return MessageDigest.isEqual(h.substring(7).getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static Map<String, String> query(HttpExchange x) {
+    Map<String, String> out = new HashMap<>();
+    String raw = x.getRequestURI().getRawQuery();
+    if (raw == null) return out;
+    for (String part : raw.split("&")) {
+      int eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      out.put(URLDecoder.decode(part.substring(0, eq), StandardCharsets.UTF_8), URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8));
+    }
+    return out;
+  }
+
+  private static byte[] read(HttpExchange x) throws IOException {
+    try (InputStream in = x.getRequestBody()) {
+      byte[] b = in.readNBytes(MAX_BODY + 1);
+      if (b.length > MAX_BODY) throw new TooLarge();
+      return b;
+    }
+  }
+
+  private static JsonNode body(HttpExchange x) throws IOException {
+    return Json.parse(new String(read(x), StandardCharsets.UTF_8));
+  }
+
+  private static JsonNode optionalBody(HttpExchange x) throws IOException {
+    String s = new String(read(x), StandardCharsets.UTF_8);
+    return s.isBlank() ? Json.obj() : Json.parse(s);
+  }
+
+  private static ObjectNode error(String message) { return Json.obj().put("error", message); }
+
+  private static void json(HttpExchange x, int status, JsonNode body) throws IOException {
+    byte[] b = Json.bytes(body);
+    x.getResponseHeaders().set("Content-Type", "application/json");
+    x.getResponseHeaders().set("Cache-Control", "no-store");
+    x.sendResponseHeaders(status, b.length);
+    try (OutputStream out = x.getResponseBody()) { out.write(b); }
+  }
+
+  private static final Map<String, String[]> FILES = Map.of(
+      "/", new String[] {"index.html", "text/html; charset=utf-8"},
+      "/index.html", new String[] {"index.html", "text/html; charset=utf-8"},
+      "/app.js", new String[] {"app.js", "text/javascript; charset=utf-8"},
+      "/style.css", new String[] {"style.css", "text/css; charset=utf-8"});
+
+  private void serveFile(HttpExchange x, String path) throws IOException {
+    String[] f = FILES.get(path);
+    if (f == null || !x.getRequestMethod().equals("GET")) { json(x, 404, error("not found")); return; }
+    try (InputStream in = Api.class.getResourceAsStream("/ui/" + f[0])) {
+      if (in == null) { json(x, 404, error("not found")); return; }
+      byte[] b = in.readAllBytes();
+      x.getResponseHeaders().set("Content-Type", f[1]);
+      x.getResponseHeaders().set("Cache-Control", "no-cache");
+      x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+      x.sendResponseHeaders(200, b.length);
+      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+    }
+  }
+}

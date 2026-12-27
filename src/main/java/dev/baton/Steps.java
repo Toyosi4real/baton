@@ -1,0 +1,127 @@
+package dev.baton;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.NullNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
+
+/** The kinds of work a step can do. "sleep" and "wait" are handled by the engine itself. */
+public final class Steps {
+  private Steps() {}
+
+  /** Thrown by a handler when trying again cannot help; the step fails without further attempts. */
+  public static final class Fatal extends Exception {
+    private static final long serialVersionUID = 1L;
+    public Fatal(String message) { super(message); }
+  }
+
+  /** What a handler is given: the step's parameters with placeholders already filled in. */
+  public record Ctx(String runId, String stepId, int attempt, JsonNode params) {
+    /** The same for every attempt of this step in this run, so the receiver can ignore repeats. */
+    public String idempotencyKey() { return runId + "/" + stepId; }
+  }
+
+  public interface Handler {
+    JsonNode run(Ctx ctx) throws Exception;
+
+    /** Checks parameters when a workflow is saved; throw IllegalArgumentException to reject it. */
+    default void validate(JsonNode params) {}
+  }
+
+  static final Set<String> NATIVE = Set.of("sleep", "wait");
+
+  static Map<String, Handler> builtins() {
+    Map<String, Handler> m = new LinkedHashMap<>();
+    m.put("http", new Http());
+    m.put("simulate", new Simulate());
+    m.put("transform", ctx -> ctx.params().path("output").isMissingNode() ? NullNode.instance : ctx.params().get("output"));
+    return m;
+  }
+
+  /** Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. */
+  static final class Http implements Handler {
+    private static final int MAX_BODY = 1 << 20;
+    private final HttpClient client = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NORMAL).build();
+
+    @Override public void validate(JsonNode p) {
+      JsonNode url = p.get("url");
+      if (url == null || !url.isTextual() || url.textValue().isBlank()) throw new IllegalArgumentException("an http step needs params.url");
+      String method = p.path("method").asText("GET").toUpperCase();
+      if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException("params.method must be GET, POST, PUT, PATCH or DELETE");
+      if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");
+    }
+
+    @Override public JsonNode run(Ctx ctx) throws Exception {
+      JsonNode p = ctx.params();
+      URI uri;
+      try {
+        uri = URI.create(p.path("url").asText());
+        if (uri.getScheme() == null || !(uri.getScheme().equals("http") || uri.getScheme().equals("https"))) throw new IllegalArgumentException();
+      } catch (IllegalArgumentException e) { throw new Fatal("'" + p.path("url").asText() + "' is not an http or https URL"); }
+      String method = p.path("method").asText("GET").toUpperCase();
+      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))
+          .header("Idempotency-Key", ctx.idempotencyKey());
+      JsonNode body = p.get("body");
+      boolean hasBody = body != null && !body.isNull();
+      if (hasBody) b.header("Content-Type", "application/json");
+      p.path("headers").fields().forEachRemaining(h -> {
+        try { b.setHeader(h.getKey(), h.getValue().asText()); } catch (IllegalArgumentException ignored) { /* restricted header */ }
+      });
+      b.method(method, hasBody ? HttpRequest.BodyPublishers.ofString(body.isTextual() ? body.textValue() : Json.text(body))
+                               : HttpRequest.BodyPublishers.noBody());
+      HttpResponse<byte[]> res = client.send(b.build(), HttpResponse.BodyHandlers.ofByteArray());
+      int code = res.statusCode();
+      String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
+      if (code == 408 || code == 429 || code >= 500) throw new Exception("HTTP " + code + " from " + host);
+      if (code < 200 || code >= 300) throw new Fatal("HTTP " + code + " from " + host);
+      ObjectNode out = Json.obj().put("status", code);
+      byte[] bytes = res.body();
+      if (bytes.length > MAX_BODY) throw new Fatal("the response from " + host + " is larger than 1 MB");
+      String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+      JsonNode parsed = null;
+      if (res.headers().firstValue("content-type").orElse("").contains("json")) {
+        try { parsed = Json.M.readTree(text); } catch (Exception ignored) { /* keep the text */ }
+      }
+      if (parsed != null) out.set("body", parsed); else out.put("body", text);
+      return out;
+    }
+  }
+
+  /**
+   * Stands in for real work in demos and tests: waits, then succeeds or fails.
+   * latency_ms: a number or [min, max]; fail_rate: 0 to 1; fail_first: fail this many
+   * attempts before succeeding; fatal: fail without retrying; output: the result.
+   */
+  static final class Simulate implements Handler {
+    @Override public void validate(JsonNode p) {
+      double rate = p.path("fail_rate").asDouble(0);
+      if (rate < 0 || rate > 1) throw new IllegalArgumentException("params.fail_rate must be between 0 and 1");
+      JsonNode l = p.get("latency_ms");
+      if (l != null && !(l.isNumber() || (l.isArray() && l.size() == 2 && l.get(0).isNumber() && l.get(1).isNumber())))
+        throw new IllegalArgumentException("params.latency_ms must be a number or [min, max]");
+    }
+
+    @Override public JsonNode run(Ctx ctx) throws Exception {
+      JsonNode p = ctx.params();
+      ThreadLocalRandom rnd = ThreadLocalRandom.current();
+      JsonNode l = p.get("latency_ms");
+      long ms = 0;
+      if (l != null && l.isNumber()) ms = l.asLong();
+      else if (l != null && l.isArray()) ms = rnd.nextLong(l.get(0).asLong(), Math.max(l.get(0).asLong(), l.get(1).asLong()) + 1);
+      if (ms > 0) Thread.sleep(ms);
+      String error = p.path("error").asText("simulated failure");
+      if (p.path("fatal").asBoolean(false)) throw new Fatal(error);
+      if (ctx.attempt() <= p.path("fail_first").asInt(0) || rnd.nextDouble() < p.path("fail_rate").asDouble(0)) throw new Exception(error);
+      return p.has("output") ? p.get("output") : NullNode.instance;
+    }
+  }
+}
