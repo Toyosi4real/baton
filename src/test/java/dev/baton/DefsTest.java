@@ -115,6 +115,13 @@ class DefsTest {
     assertTrue(why.contains("'when' is not valid") && why.contains("the limit is 2000"), why);
   }
 
+  @Test void aLongConditionSavedBeforeTheLimitStillLoadsFromTheJournal() {
+    String when = "input.n > 0" + " && input.n > 0".repeat(200);
+    String json = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",\"when\":\"" + when + "\",\"params\":{\"output\":1}}]}";
+    assertThrows(Defs.Invalid.class, () -> parse(json));
+    assertEquals(1, Defs.parse(Json.parse(json), 1, Steps.builtins(), false).steps().size());
+  }
+
   @Test void placeholders() {
     JsonNode ctx = Json.parse("{\"input\":{\"id\":\"A7\",\"total\":12.5,\"items\":[1,2]},\"steps\":{\"a\":{\"output\":{\"n\":3}}}}");
     JsonNode out = Template.resolve(Json.parse(

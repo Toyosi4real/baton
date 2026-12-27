@@ -28,8 +28,17 @@ final class Expr {
   static final int MAX_LENGTH = 2000, MAX_DEPTH = 32;
 
   static Node parse(String src) {
-    if (src.length() > MAX_LENGTH) throw new IllegalArgumentException("it is " + src.length() + " characters long; the limit is " + MAX_LENGTH);
+    return parse(src, true);
+  }
+
+  /**
+   * @param limits false when reading a condition back from the journal: it was accepted when it was saved,
+   *               so limits added since must not stop the engine opening
+   */
+  static Node parse(String src, boolean limits) {
+    if (limits && src.length() > MAX_LENGTH) throw new IllegalArgumentException("it is " + src.length() + " characters long; the limit is " + MAX_LENGTH);
     P p = new P(src);
+    p.maxDepth = limits ? MAX_DEPTH : 400;
     Node n = p.or();
     p.ws();
     if (p.i < src.length()) throw p.err("unexpected '" + src.charAt(p.i) + "'");
@@ -96,7 +105,7 @@ final class Expr {
   private static final class P {
     private static final String[] OPS = {"==", "!=", ">=", "<=", ">", "<"};
     final String s;
-    int i, depth;
+    int i, depth, maxDepth = MAX_DEPTH;
 
     P(String s) { this.s = s; }
 
@@ -124,7 +133,7 @@ final class Expr {
       ws();
       boolean not = i < s.length() && s.charAt(i) == '!' && !s.startsWith("!=", i);
       if (!not && !s.startsWith("(", i)) return atom();
-      if (++depth > MAX_DEPTH) throw err("brackets and '!' are nested more than " + MAX_DEPTH + " deep");
+      if (++depth > maxDepth) throw err("brackets and '!' are nested more than " + maxDepth + " deep");
       i++;
       Node n;
       if (not) n = new Not(unary());

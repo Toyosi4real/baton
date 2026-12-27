@@ -115,7 +115,7 @@ public final class Defs {
       String when = s.path("when").isTextual() && !s.get("when").textValue().isBlank() ? s.get("when").textValue() : null;
       Expr.Node cond = null;
       if (when != null) {
-        try { cond = Expr.parse(when); } catch (IllegalArgumentException e) { throw new Invalid("step '" + id + "': 'when' is not valid: " + e.getMessage()); }
+        try { cond = Expr.parse(when, checkParams); } catch (IllegalArgumentException e) { throw new Invalid("step '" + id + "': 'when' is not valid: " + e.getMessage()); }
       } else if (s.has("when") && !s.get("when").isNull() && !s.get("when").isTextual()) {
         throw new Invalid("step '" + id + "': 'when' must be text such as \"input.total > 400\"");
       }
