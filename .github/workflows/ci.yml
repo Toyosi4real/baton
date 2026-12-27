@@ -2,6 +2,13 @@ name: ci
 on:
   push:
   pull_request:
+# The build only reads the repository, so its token needs nothing more.
+permissions:
+  contents: read
+# A newer push to the same branch makes the run for the older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     strategy:
