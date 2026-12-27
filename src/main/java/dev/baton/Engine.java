@@ -162,7 +162,7 @@ public final class Engine implements AutoCloseable {
     String t = e.path("t").asText();
     long ts = e.path("ts").asLong();
     if (t.equals("workflow_saved")) {
-      Defs.Workflow w = Defs.parse(e.get("def"), e.get("version").asInt(), handlers);
+      Defs.Workflow w = Defs.parse(e.get("def"), e.get("version").asInt(), handlers, false);
       workflows.computeIfAbsent(w.name(), k -> new TreeMap<>()).put(w.version(), w);
       defEvents.add(e);
       return;

@@ -377,6 +377,29 @@ class EngineTest {
     }
   }
 
+  @Test void aSavedWorkflowStillLoadsWhenItsStepTypeHasBecomeStricter() throws Exception {
+    Steps.Handler lenient = ctx -> ctx.params().get("to");
+    Steps.Handler strict = new Steps.Handler() {
+      @Override public JsonNode run(Steps.Ctx ctx) { return ctx.params().get("to"); }
+      @Override public void validate(JsonNode p) {
+        if (!p.path("to").asText().contains("@")) throw new IllegalArgumentException("params.to must be an email address");
+      }
+    };
+    String def = "{\"name\":\"w\",\"steps\":[{\"id\":\"s\",\"type\":\"notify\",\"params\":{\"to\":\"ops\"}}]}";
+    String id;
+    try (Engine e = new Engine(dir, 8, 100, Map.of("notify", lenient))) {
+      e.saveWorkflow(Json.parse(def));
+      id = start(e, "w", "{}");
+      await(e, id, "COMPLETED");
+    }
+    try (Engine e = new Engine(dir, 8, 100, Map.of("notify", strict))) {
+      assertEquals("COMPLETED", e.run(id).get("status").asText());
+      assertEquals(1, e.workflows().get("workflows").size());
+      // Saving it again is a new request, so the stricter check applies.
+      assertThrows(Defs.Invalid.class, () -> e.saveWorkflow(Json.parse(def.replace("ops", "noc"))));
+    }
+  }
+
   @Test void forgetsOldFinishedRunsAndShrinksTheJournal() throws Exception {
     String keep = null;
     long before;

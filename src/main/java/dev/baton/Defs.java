@@ -45,6 +45,14 @@ public final class Defs {
   private static final long MAX_WAIT_MS = 366L * 24 * 3600 * 1000;
 
   static Workflow parse(JsonNode j, int version, Map<String, Steps.Handler> handlers) {
+    return parse(j, version, handlers, true);
+  }
+
+  /**
+   * @param checkParams false when reading a definition back from the journal: it was accepted when it was
+   *                    saved, and a step type whose own check has since become stricter must not stop the engine opening
+   */
+  static Workflow parse(JsonNode j, int version, Map<String, Steps.Handler> handlers, boolean checkParams) {
     if (j == null || !j.isObject()) throw new Invalid("a workflow is a JSON object with 'name' and 'steps'");
     String name = j.path("name").isTextual() ? j.get("name").textValue() : null;
     if (name == null || !NAME.matcher(name).matches())
@@ -91,7 +99,7 @@ public final class Defs {
             JsonNode t = params.get("timeout_ms");
             if (t != null && (!t.isNumber() || t.asLong() < 0 || t.asLong() > MAX_WAIT_MS)) throw new Invalid("params.timeout_ms must be a number of milliseconds up to one year");
           }
-          default -> handlers.get(type).validate(params);
+          default -> { if (checkParams) handlers.get(type).validate(params); }
         }
       } catch (Invalid e) {
         throw new Invalid("step '" + id + "': " + e.getMessage());
