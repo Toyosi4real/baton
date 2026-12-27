@@ -76,8 +76,10 @@ public final class Main {
   private static int bench(String[] args) {
     int runs = 20_000;
     for (int i = 1; i < args.length; i++) {
-      if (args[i].equals("--runs") && i + 1 < args.length) runs = number("--runs", args[++i], 100, 5_000_000);
-      else throw new Usage("unknown option '" + args[i] + "' (see baton --help)");
+      if (args[i].equals("--runs")) {
+        if (i + 1 >= args.length) throw new Usage("--runs needs a value");
+        runs = number("--runs", args[++i], 100, 5_000_000);
+      } else throw new Usage("unknown option '" + args[i] + "' (see baton --help)");
     }
     String def = "{\"name\":\"bench\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",\"params\":{\"output\":{\"n\":\"{{input.n}}\"}}},"
         + "{\"id\":\"b\",\"type\":\"transform\",\"needs\":[\"a\"],\"params\":{\"output\":\"{{steps.a.output.n}}\"}},"
