@@ -142,7 +142,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-44 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+45 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 ## Layout
 

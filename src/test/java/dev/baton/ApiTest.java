@@ -115,6 +115,15 @@ class ApiTest {
     assertEquals(413, post("/api/workflows", "{\"name\":\"" + "x".repeat(1_100_000) + "\"}").status());
   }
 
+  @Test void aBodyThatIsNotJsonIsRefusedWithWhereItWentWrong() throws Exception {
+    String cut = post("/api/workflows", "{\"name\":\"w\",\n \"steps\":[1,").body().get("error").asText();
+    assertTrue(cut.startsWith("not valid JSON: ") && cut.endsWith("(line 2, column 13)"), cut);
+    assertFalse(cut.contains("Source"), cut);
+    String stray = post("/api/workflows", "{\"name\": w}").body().get("error").asText();
+    assertTrue(stray.endsWith("(line 1, column 11)"), stray);
+    assertEquals("the body is empty; send JSON", post("/api/workflows", "  ").body().get("error").asText());
+  }
+
   @Test void statusNamesDoNotDependOnTheServersLanguage() throws Exception {
     Locale before = Locale.getDefault();
     Locale.setDefault(Locale.forLanguageTag("tr-TR"));  // where "waiting" in capitals is not "WAITING"

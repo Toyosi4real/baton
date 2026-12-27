@@ -24,8 +24,16 @@ public final class Json {
       if (n == null || n.isMissingNode()) throw new IllegalArgumentException("the body is empty; send JSON");
       return n;
     } catch (JsonProcessingException e) {
-      throw new IllegalArgumentException("not valid JSON: " + e.getOriginalMessage());
+      throw new IllegalArgumentException("not valid JSON: " + describe(e));
     }
+  }
+
+  /** The parser's reason and where it stopped, without its notes about a source it was told not to show. */
+  private static String describe(JsonProcessingException e) {
+    String why = e.getOriginalMessage().replaceAll("\\[Source: [^\\]]*; line: (\\d+), column: (\\d+)\\]", "line $1, column $2");
+    int nl = why.indexOf('\n');
+    if (nl >= 0) why = why.substring(0, nl);
+    return e.getLocation() == null ? why : why + " (line " + e.getLocation().getLineNr() + ", column " + e.getLocation().getColumnNr() + ")";
   }
 
   public static JsonNode parse(byte[] b) {
