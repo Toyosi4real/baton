@@ -248,6 +248,51 @@ class EngineTest {
     }
   }
 
+  @Test void aKeyIsRememberedAcrossARestartAndFreedWhenItsRunIsForgotten() throws Exception {
+    AtomicInteger firstRan = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of("count", ctx -> { firstRan.incrementAndGet(); return Json.obj(); });
+    String def = """
+        {"name":"pay","steps":[{"id":"first","type":"count"},
+          {"id":"second","type":"simulate","needs":["first"],"params":{"fail_first":1,"error":"card declined"}}]}""";
+    String id;
+    try (Engine e = new Engine(dir, 8, 2, extra)) {
+      e.saveWorkflow(Json.parse(def));
+      id = e.start("pay", Json.obj(), "order-9").run().get("id").asText();
+      await(e, id, "FAILED");
+    }
+    try (Engine e = new Engine(dir, 8, 2, extra)) {
+      Engine.Started again = e.start("pay", Json.obj(), "order-9");
+      assertFalse(again.created(), "the key must still point at the first run after a restart");
+      assertEquals(id, again.run().get("id").asText());
+      assertEquals("FAILED", again.run().get("status").asText());
+      e.retry(id);
+      await(e, id, "COMPLETED");
+      assertEquals(1, firstRan.get(), "a step that completed before the restart must not run again");
+
+      // Two newer finished runs push the first out of the two that are kept; its key can then start a new run.
+      await(e, e.start("pay", Json.obj(), null).run().get("id").asText(), "FAILED");
+      await(e, e.start("pay", Json.obj(), null).run().get("id").asText(), "FAILED");
+      assertThrows(Engine.NotFound.class, () -> e.run(id));
+      Engine.Started fresh = e.start("pay", Json.obj(), "order-9");
+      assertTrue(fresh.created());
+      assertFalse(fresh.run().get("id").asText().equals(id));
+    }
+  }
+
+  @Test void aWaitThatRanOutOfTimeCanBeRetriedAndThenAnswered() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse(APPROVAL.formatted(400)));
+      String id = start(e, "approval", "{}");
+      await(e, id, "FAILED");
+      e.retry(id);
+      assertEquals("WAITING", step(e.run(id), "ask").get("status").asText());
+      e.signal(id, "approve", Json.obj().put("by", "sam"));
+      JsonNode r = await(e, id, "COMPLETED");
+      assertEquals("sam", step(r, "act").get("output").get("by").asText());
+      assertEquals(2, step(r, "ask").get("attempts").size());
+    }
+  }
+
   @Test void aRunKeepsTheVersionItStartedWith() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("{\"name\":\"v\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
