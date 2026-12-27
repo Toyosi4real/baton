@@ -47,7 +47,7 @@ class ApiTest {
     if (key != null) b.header("Authorization", "Bearer " + key);
     b.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
     HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
-    return new Res(r.statusCode(), r.headers().firstValue("content-type").orElse("").contains("json") ? Json.parse(r.body()) : null);
+    return new Res(r.statusCode(), r.headers().firstValue("content-type").orElse("").contains("json") && !r.body().isEmpty() ? Json.parse(r.body()) : null);
   }
 
   private Res get(String path) throws Exception { return call("GET", path, null, "s3cret"); }
@@ -73,6 +73,18 @@ class ApiTest {
     assertEquals(401, call("GET", "/api/runs", null, null).status());
     assertEquals(401, call("GET", "/api/runs", null, "wrong").status());
     assertEquals(200, get("/api/runs").status());
+  }
+
+  @Test void aHeadRequestGetsTheHeadersWithoutTheBody() throws Exception {
+    HttpResponse<String> page = http.send(HttpRequest.newBuilder(URI.create(base + "/")).build(), HttpResponse.BodyHandlers.ofString());
+    HttpRequest head = HttpRequest.newBuilder(URI.create(base + "/")).method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
+    HttpResponse<String> r = http.send(head, HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, r.statusCode());
+    assertEquals("", r.body());
+    assertEquals("text/html; charset=utf-8", r.headers().firstValue("content-type").orElse(""));
+    assertEquals(page.body().getBytes(StandardCharsets.UTF_8).length, r.headers().firstValueAsLong("content-length").orElse(-1));
+    assertEquals(404, call("HEAD", "/nothing-here", null, null).status());
+    assertEquals(401, call("HEAD", "/api/runs", null, null).status());
   }
 
   @Test void aWorkflowFromSaveToFinish() throws Exception {

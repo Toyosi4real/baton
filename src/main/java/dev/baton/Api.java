@@ -200,6 +200,16 @@ public final class Api implements AutoCloseable {
     byte[] b = Json.bytes(body);
     x.getResponseHeaders().set("Content-Type", "application/json");
     x.getResponseHeaders().set("Cache-Control", "no-store");
+    send(x, status, b);
+  }
+
+  /** Sends the headers and the body; a HEAD request gets the same headers, the length included, and no body. */
+  private static void send(HttpExchange x, int status, byte[] b) throws IOException {
+    if (x.getRequestMethod().equals("HEAD")) {
+      x.getResponseHeaders().set("Content-Length", Integer.toString(b.length));
+      x.sendResponseHeaders(status, -1);
+      return;
+    }
     x.sendResponseHeaders(status, b.length);
     try (OutputStream out = x.getResponseBody()) { out.write(b); }
   }
@@ -212,15 +222,15 @@ public final class Api implements AutoCloseable {
 
   private void serveFile(HttpExchange x, String path) throws IOException {
     String[] f = FILES.get(path);
-    if (f == null || !x.getRequestMethod().equals("GET")) { json(x, 404, error("not found")); return; }
+    boolean reading = x.getRequestMethod().equals("GET") || x.getRequestMethod().equals("HEAD");
+    if (f == null || !reading) { json(x, 404, error("not found")); return; }
     try (InputStream in = Api.class.getResourceAsStream("/ui/" + f[0])) {
       if (in == null) { json(x, 404, error("not found")); return; }
       byte[] b = in.readAllBytes();
       x.getResponseHeaders().set("Content-Type", f[1]);
       x.getResponseHeaders().set("Cache-Control", "no-cache");
       x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
-      x.sendResponseHeaders(200, b.length);
-      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+      send(x, 200, b);
     }
   }
 }
