@@ -133,6 +133,15 @@ let pressing = false;
 document.addEventListener('pointerdown', () => { pressing = true; }, true);
 for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { pressing = false; }, true);
 
+// A redraw also replaces the link or tab the keyboard is on, which would drop focus back to the top of the page.
+// Links are found again by where they go, and anything marked data-focus by that name.
+function focusKey(el) {
+  if (!el || !$('#main').contains(el)) return null;
+  if (el.dataset.focus) return `[data-focus="${CSS.escape(el.dataset.focus)}"]`;
+  if (el.tagName === 'A' && el.getAttribute('href')) return `a[href="${CSS.escape(el.getAttribute('href'))}"]`;
+  return null;
+}
+
 let refreshTimer = null, refreshing = false, again = false;
 function refresh(delay) {
   if (refreshTimer) { if (delay > 0) return; clearTimeout(refreshTimer); }
@@ -141,8 +150,13 @@ function refresh(delay) {
     if (pressing) { refresh(150); return; }
     if (refreshing) { again = true; return; }
     refreshing = true;
+    const focused = document.activeElement, key = focusKey(focused);
     try { if (state.page && state.page.update && !document.hidden) await state.page.update(); }
     catch (e) { if (e.message !== 'key needed' && state.page && state.page.fail) state.page.fail(e); }
+    if (key && !focused.isConnected && document.activeElement === document.body) {
+      const same = $('#main').querySelector(key);
+      if (same) same.focus({ preventScroll: true });
+    }
     refreshing = false;
     if (again) { again = false; refresh(600); }
   }, delay);
@@ -320,7 +334,7 @@ const Runs = {
     const d = await api(`/runs?${q}`);
     const c = d.counts;
     const tabs = [['', 'All', c.RUNNING + c.COMPLETED + c.FAILED + c.CANCELLED], ['RUNNING', 'Running', c.RUNNING], ['WAITING', 'Waiting', c.WAITING], ['COMPLETED', 'Completed', c.COMPLETED], ['FAILED', 'Failed', c.FAILED], ['CANCELLED', 'Cancelled', c.CANCELLED]];
-    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; refresh(0); } }, label, h('b', {}, num(n)))));
+    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; refresh(0); } }, label, h('b', {}, num(n)))));
     if (!d.runs.length) {
       $('#runs-table').replaceChildren(h('div', { class: 'empty' }, h('b', {}, d.total ? 'No runs match' : 'No runs yet'), d.total ? 'Try another status or clear the search.' : 'Start one from a workflow\'s page.'));
     } else {
