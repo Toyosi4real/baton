@@ -55,6 +55,10 @@ public final class Steps {
     @Override public void validate(JsonNode p) {
       JsonNode url = p.get("url");
       if (url == null || !url.isTextual() || url.textValue().isBlank()) throw new IllegalArgumentException("an http step needs params.url");
+      // A URL built from placeholders can only be checked when the step runs; a fixed one can be refused now.
+      String u = url.textValue();
+      if (!u.contains("{{") && !u.startsWith("http://") && !u.startsWith("https://"))
+        throw new IllegalArgumentException("params.url must start with http:// or https://, got '" + u + "'");
       String method = p.path("method").asText("GET").toUpperCase();
       if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException("params.method must be GET, POST, PUT, PATCH or DELETE");
       if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");

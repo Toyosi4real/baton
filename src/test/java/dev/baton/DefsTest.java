@@ -45,6 +45,8 @@ class DefsTest {
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\"}]}").contains("duration_ms"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\"}]}").contains("params.signal"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\"}]}").contains("params.url"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"ftp://files.internal/a\"}}]}").contains("must start with http:// or https://"));
+    parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"{{input.base}}/orders\"}}]}");
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"retry\":{\"max_attempts\":0}}]}").contains("max_attempts"));
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"when\":\"input.x >\"}]}").contains("'when' is not valid"));
   }
