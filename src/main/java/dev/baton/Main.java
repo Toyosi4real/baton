@@ -2,8 +2,10 @@ package dev.baton;
 
 import java.io.IOException;
 import java.net.BindException;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 
 public final class Main {
@@ -61,12 +63,21 @@ public final class Main {
   private static int validate(String[] args) {
     if (args.length != 2) throw new Usage("usage: baton validate <file.json>");
     try (Engine engine = new Engine(null, 1, 1, null)) {
-      String text = Files.readString(Path.of(args[1]), StandardCharsets.UTF_8);
+      Path file = Path.of(args[1]);
+      if (Files.isDirectory(file)) { System.err.println("baton: " + args[1] + " is a folder, not a file"); return 1; }
+      String text = Files.readString(file, StandardCharsets.UTF_8);
+      if (text.isBlank()) { System.err.println("baton: " + args[1] + " is empty"); return 1; }
       var w = engine.validate(Json.parse(text));
       System.out.println("ok: '" + w.get("name").asText() + "' with " + w.get("steps").size() + (w.get("steps").size() == 1 ? " step" : " steps"));
       return 0;
     } catch (IllegalArgumentException e) {
       System.err.println("baton: " + args[1] + " is not a valid workflow: " + e.getMessage());
+      return 1;
+    } catch (NoSuchFileException e) {
+      System.err.println("baton: there is no file " + args[1]);
+      return 1;
+    } catch (CharacterCodingException e) {
+      System.err.println("baton: " + args[1] + " is not UTF-8 text");
       return 1;
     } catch (IOException e) {
       System.err.println("baton: cannot read " + args[1]);

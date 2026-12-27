@@ -7,7 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class MainTest {
   private static String refused(String... args) {
@@ -21,18 +24,34 @@ class MainTest {
     assertEquals(0, Main.run(new String[] {"--version"}));
   }
 
-  @Test void helpCanBeAskedForAfterACommand() {
-    PrintStream before = System.out;
+  /** Runs a command and returns what it printed, on the stream given, after checking how it ended. */
+  private static String printed(boolean toErr, int expectedExit, String... args) {
+    PrintStream before = toErr ? System.err : System.out;
     ByteArrayOutputStream shown = new ByteArrayOutputStream();
-    System.setOut(new PrintStream(shown, true, StandardCharsets.UTF_8));
+    PrintStream capture = new PrintStream(shown, true, StandardCharsets.UTF_8);
+    if (toErr) System.setErr(capture); else System.setOut(capture);
     try {
-      assertEquals(0, Main.run(new String[] {"serve", "--help"}));
-      assertEquals(0, Main.run(new String[] {"validate", "-h"}));
+      assertEquals(expectedExit, Main.run(args));
     } finally {
-      System.setOut(before);
+      if (toErr) System.setErr(before); else System.setOut(before);
     }
-    String text = shown.toString(StandardCharsets.UTF_8);
-    assertEquals(2, text.split("serve options:", -1).length - 1, text);
+    return shown.toString(StandardCharsets.UTF_8).strip();
+  }
+
+  @Test void helpCanBeAskedForAfterACommand() {
+    assertTrue(printed(false, 0, "serve", "--help").contains("serve options:"));
+    assertTrue(printed(false, 0, "validate", "-h").contains("serve options:"));
+  }
+
+  @Test void validateSaysWhatIsWrongWithTheFile(@TempDir Path dir) throws Exception {
+    Path good = Files.writeString(dir.resolve("good.json"), "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
+    assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", good.toString()));
+    Path refused = Files.writeString(dir.resolve("refused.json"), "{\"name\":\"w\",\"steps\":[]}");
+    assertTrue(printed(true, 1, "validate", refused.toString()).endsWith("is not a valid workflow: 'steps' must be a list with at least one step"));
+    assertTrue(printed(true, 1, "validate", dir.resolve("missing.json").toString()).startsWith("baton: there is no file "));
+    assertTrue(printed(true, 1, "validate", dir.toString()).endsWith("is a folder, not a file"));
+    assertTrue(printed(true, 1, "validate", Files.writeString(dir.resolve("empty.json"), " \n").toString()).endsWith("empty.json is empty"));
+    assertTrue(printed(true, 1, "validate", Files.write(dir.resolve("latin1.json"), new byte[] {'{', '"', (byte) 0xe9, '"', '}'}).toString()).endsWith("is not UTF-8 text"));
   }
 
   @Test void anOptionWithoutItsValueOrWithABadOneSaysSo() {
