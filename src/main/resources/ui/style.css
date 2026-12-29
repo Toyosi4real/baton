@@ -3,7 +3,7 @@
   --border: #232733; --border-strong: #343a4a;
   --text: #e9ebf1; --text-2: #a9afbd; --muted: #7c8392;
   --accent: #8f7dff; --accent-ink: #ffffff; --accent-soft: rgba(143, 125, 255, .14);
-  --running: #57a2ff; --waiting: #e7ac42; --retrying: #f18f55; --completed: #3fcf90; --failed: #f47272; --idle: #5b6272;
+  --running: #57a2ff; --waiting: #e7ac42; --retrying: #f18f55; --completed: #3fcf90; --failed: #f47272; --idle: #5b6272; --undo: #3cc4d6;
   --shadow: 0 1px 0 rgba(255,255,255,.03) inset, 0 12px 32px rgba(0,0,0,.35);
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -14,7 +14,7 @@
   --border: #e4e5ec; --border-strong: #cdd0db;
   --text: #14161b; --text-2: #434957; --muted: #687082;
   --accent: #5a45e0; --accent-soft: rgba(90, 69, 224, .1);
-  --running: #1c6fe0; --waiting: #a86b00; --retrying: #c2570c; --completed: #0f8457; --failed: #cf3131; --idle: #9299a8;
+  --running: #1c6fe0; --waiting: #a86b00; --retrying: #c2570c; --completed: #0f8457; --failed: #cf3131; --idle: #9299a8; --undo: #0b7c8d;
   --shadow: 0 1px 2px rgba(20,22,27,.05), 0 10px 28px rgba(20,22,27,.07);
   color-scheme: light;
 }
@@ -70,12 +70,15 @@ main { position: relative; z-index: 1; max-width: 1320px; margin: 0 auto; paddin
 .s-RUNNING { --c: var(--running); } .s-WAITING { --c: var(--waiting); } .s-RETRYING { --c: var(--retrying); }
 .s-COMPLETED { --c: var(--completed); } .s-FAILED { --c: var(--failed); }
 .s-PENDING, .s-SKIPPED, .s-CANCELLED { --c: var(--idle); }
+.s-COMPENSATING, .s-COMPENSATED { --c: var(--undo); } .s-COMPENSATION_FAILED { --c: var(--failed); }
+/* How far one step's undo has got. These come after the step's own colour so they win where both are set. */
+.u-PENDING { --c: var(--idle); } .u-RUNNING, .u-COMPLETED { --c: var(--undo); } .u-RETRYING { --c: var(--retrying); } .u-FAILED { --c: var(--failed); }
 .dot[class*="s-"] { background: var(--c); }
 
 .pill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
   color: var(--c, var(--muted)); background: color-mix(in srgb, var(--c, var(--idle)) 14%, transparent); white-space: nowrap; }
 .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.pill.s-RUNNING::before, .pill.s-RETRYING::before { animation: blink 1.2s ease-in-out infinite; }
+.pill.s-RUNNING::before, .pill.s-RETRYING::before, .pill.s-COMPENSATING::before, .pill.u-RUNNING::before, .pill.u-RETRYING::before { animation: blink 1.2s ease-in-out infinite; }
 @keyframes blink { 50% { opacity: .25; } }
 .badge { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 7px; font-size: 11.5px; font-weight: 600; background: var(--surface-3); color: var(--text-2); }
 .badge.accent { background: var(--accent-soft); color: var(--accent); }
@@ -115,7 +118,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .segs { display: flex; gap: 2px; width: 132px; }
 .segs i { flex: 1; height: 6px; border-radius: 3px; background: var(--c, var(--idle)); opacity: .9; }
 .segs i.s-PENDING { opacity: .28; } .segs i.s-SKIPPED, .segs i.s-CANCELLED { opacity: .45; }
-.segs i.s-RUNNING, .segs i.s-RETRYING { animation: blink 1.2s ease-in-out infinite; }
+.segs i.s-RUNNING, .segs i.s-RETRYING, .segs i.s-COMPENSATING { animation: blink 1.2s ease-in-out infinite; }
 .empty { padding: 44px 18px; text-align: center; color: var(--muted); }
 .empty b { display: block; color: var(--text); font-size: 15px; margin-bottom: 4px; }
 
@@ -148,6 +151,10 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .run-head .actions { margin-left: auto; display: flex; gap: 8px; }
 .banner { padding: 11px 16px; border-radius: 11px; margin-bottom: 16px; border: 1px solid color-mix(in srgb, var(--c) 35%, transparent); background: color-mix(in srgb, var(--c) 10%, transparent); color: var(--text); }
 .banner b { color: var(--c); }
+.banner .why { margin-top: 4px; color: var(--text-2); font-size: 12.5px; }
+.tag { display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 6px; font-size: 11px; font-weight: 600; vertical-align: 1px; background: var(--surface-3); color: var(--text-2); }
+.tag.bad { background: color-mix(in srgb, var(--failed) 14%, transparent); color: var(--failed); }
+.undo-glyph { flex: none; }
 .run-grid { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
 .side { position: sticky; top: 72px; }
 
@@ -166,16 +173,67 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .dag .node.s-PENDING, .dag .node.s-SKIPPED, .dag .node.s-CANCELLED { opacity: .62; }
 .dag .node text { fill: var(--text); font: 600 12px var(--sans); }
 .dag .node text.sub { fill: var(--muted); font: 500 10.5px var(--sans); }
+/* A step that was undone keeps its place but is drawn in the undo colour, with its number in the order. */
+.dag .node[class*="u-"] { opacity: 1; }
+.dag .node[class*="u-"]:not(.sel) rect { stroke: color-mix(in srgb, var(--c) 70%, var(--border-strong)); }
+.dag .node.u-PENDING:not(.sel) > rect { stroke-dasharray: 4 3; }
+.dag .node.u-RUNNING > rect, .dag .node.u-RETRYING > rect { stroke-dasharray: 6 4; animation: march .9s linear infinite; }
+@keyframes march { to { stroke-dashoffset: -20; } }
+.dag .node .undo-mark rect { fill: color-mix(in srgb, var(--c, var(--undo)) 18%, var(--surface)); stroke: color-mix(in srgb, var(--c, var(--undo)) 55%, transparent); stroke-width: 1; }
+.dag .node .undo-mark path { stroke: var(--c, var(--undo)); }
+.dag .node .undo-mark text { fill: var(--c, var(--undo)); font: 700 11px var(--sans); font-variant-numeric: tabular-nums; }
+.dag .node .undo-mark.plain rect { fill: transparent; stroke: var(--border-strong); }
+.dag .node .undo-mark.plain path { stroke: var(--muted); }
+.dag .node:not([class*="s-"]) .undo-mark.plain rect { fill: color-mix(in srgb, var(--undo) 12%, transparent); stroke: color-mix(in srgb, var(--undo) 45%, transparent); }
+.dag .node:not([class*="s-"]) .undo-mark.plain path { stroke: var(--undo); }
+.undo-note { display: flex; gap: 10px; align-items: flex-start; padding: 12px 18px; border-top: 1px solid var(--border); color: var(--text-2); font-size: 12.5px; }
+.undo-note svg { color: var(--undo); margin-top: 2px; } .undo-note b { color: var(--text); font-weight: 600; }
+
+.ord { flex: none; display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; font: 700 10.5px var(--sans); font-variant-numeric: tabular-nums;
+  color: var(--c, var(--undo)); background: color-mix(in srgb, var(--c, var(--undo)) 16%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c, var(--undo)) 45%, transparent); }
+.ord.big { min-width: 26px; height: 26px; border-radius: 13px; font-size: 12.5px; position: relative; z-index: 1; background: color-mix(in srgb, var(--c, var(--undo)) 16%, var(--surface)); }
+.undo-meter { display: flex; align-items: center; gap: 10px; flex: none; color: var(--text-2); }
+.undo-meter .bar { width: 96px; } .undo-meter .bar i { background: var(--undo); } .undo-meter .bar.bad i { background: var(--undo); }
+.undo-meter .bar.bad { background: color-mix(in srgb, var(--failed) 28%, var(--surface-3)); }
+.undo-list { list-style: none; margin: 0; padding: 6px 0; }
+.undo-row { position: relative; display: flex; align-items: center; gap: 12px; padding: 9px 18px; cursor: pointer; min-width: 0; transition: background .12s; }
+.undo-row:hover, .undo-row.sel { background: var(--surface-2); }
+/* A line down the numbers ties the rows into one sequence. */
+.undo-row:not(:last-child)::after { content: ""; position: absolute; left: 30.5px; top: calc(50% + 13px); height: calc(100% - 26px); width: 1px; background: var(--border-strong); }
+.undo-row .grow { flex: 1; min-width: 0; }
+.undo-row .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.undo-row .t .kind { margin-left: 8px; font: 11px var(--mono); padding: 1px 6px; border-radius: 6px; background: var(--surface-3); color: var(--text-2); font-weight: 500; }
+.undo-row .s { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.undo-row.u-FAILED .s { color: var(--failed); }
+.undo-row .took { width: 54px; text-align: right; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.tries { display: flex; gap: 4px; flex: none; }
+.tries i { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); }
+.tries i.ok { background: var(--undo); } .tries i.bad { background: var(--failed); } .tries i.cut { background: transparent; box-shadow: inset 0 0 0 1.5px var(--idle); }
+.tries i.live { background: var(--undo); animation: blink 1.2s ease-in-out infinite; }
+.undo-box { margin-top: 16px; padding: 12px 12px 13px; border-radius: 11px; border: 1px solid color-mix(in srgb, var(--c, var(--undo)) 32%, var(--border)); background: color-mix(in srgb, var(--c, var(--undo)) 5%, transparent); }
+.undo-box .undo-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 12.5px; font-weight: 650; }
+.undo-box .undo-title > span:first-child { display: inline-flex; align-items: center; gap: 7px; }
+.undo-box .undo-title svg { color: var(--c, var(--undo)); }
+.undo-box p { margin: 0; font-size: 12.5px; } .undo-box .kv + p { margin-top: 10px; }
+.btn .undo-glyph { margin-right: -1px; }
 
 .gantt { padding: 12px 18px 14px; }
 .g-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 64px; align-items: center; gap: 12px; height: 28px; cursor: pointer; border-radius: 7px; padding: 0 6px; margin: 0 -6px; }
 .g-row:hover, .g-row.sel { background: var(--surface-2); }
 .g-row .name { font-size: 12.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 8px; align-items: center; }
+.g-row .name .id { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .g-row .d { font-size: 11.5px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 .track { position: relative; height: 12px; background: repeating-linear-gradient(90deg, transparent 0 calc(25% - 1px), var(--border) calc(25% - 1px) 25%); border-radius: 4px; }
 .track i { position: absolute; top: 1px; bottom: 1px; border-radius: 3px; background: var(--c, var(--idle)); min-width: 3px; }
 .track i.wait { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--c) 75%, transparent) 0 4px, color-mix(in srgb, var(--c) 28%, transparent) 4px 8px); }
 .track i.live { animation: blink 1.4s ease-in-out infinite; }
+/* An undo's attempt: the same bar, cut in at the corners and ringed in the undo colour, so a failed one is red inside the ring. */
+.track i.undo, .g-key i.undo { border-radius: 6px; box-shadow: inset 0 0 0 1.5px var(--undo); }
+.track i.undo.s-FAILED, .g-key i.undo.s-FAILED { background: color-mix(in srgb, var(--failed) 80%, transparent); }
+.track i.undo.s-CANCELLED { background: transparent; }
+.g-key { display: flex; gap: 16px; flex-wrap: wrap; padding: 10px 0 2px; color: var(--text-2); font-size: 11.5px; }
+.g-key span { display: inline-flex; align-items: center; gap: 6px; }
+.g-key i { width: 18px; height: 10px; border-radius: 3px; background: var(--c, var(--idle)); display: inline-block; }
 .g-axis { display: grid; grid-template-columns: 150px minmax(0, 1fr) 64px; gap: 12px; padding: 6px 0 0; color: var(--muted); font-size: 11px; }
 .g-axis div { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 
@@ -230,6 +288,13 @@ pre.json .k { color: var(--accent); } pre.json .s { color: var(--completed); } p
   .row { padding: 12px 14px; flex-wrap: wrap; }
   .run-head .actions { margin-left: 0; width: 100%; }
   .card-head, .card-body { padding-left: 14px; padding-right: 14px; }
+  .undo-row { padding: 9px 14px; gap: 10px; flex-wrap: wrap; }
+  .undo-row:not(:last-child)::after { left: 26.5px; }
+  .undo-row .grow { flex-basis: calc(100% - 40px); }
+  .undo-row .tries { margin-left: 36px; } .undo-row .took { margin-left: auto; width: auto; }
+  .undo-row .s { white-space: normal; }
+  .undo-note { padding: 12px 14px; }
+  .undo-meter .bar { width: 56px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media (max-width: 640px) { .g-axis div span:nth-child(even) { display: none; } }
