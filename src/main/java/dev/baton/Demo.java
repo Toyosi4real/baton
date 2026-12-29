@@ -63,7 +63,7 @@ final class Demo {
             wf = "uptime-probe";
             input.put("url", "http://127.0.0.1:" + port + "/api/meta");
           }
-          engine.start(wf, input, null);
+          try { engine.start(wf, input, null); } catch (Engine.Conflict paused) { /* the workflow is paused; try again next time round */ }
 
           // Approve or reject most waiting orders after a few seconds; leave some for whoever is watching.
           long now = System.currentTimeMillis();

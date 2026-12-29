@@ -262,4 +262,49 @@ class ApiTest {
       assertTrue(line != null && line.startsWith("data: {\"v\":") && !line.equals(first), line);
     }
   }
+
+  @Test void anAdministratorPausesAndSetsLimitsOverTheApi() throws Exception {
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}");
+    assertEquals(401, call("GET", "/api/admin", null, null).status());
+    assertEquals(401, call("POST", "/api/admin/engine/pause", null, "wrong").status());
+    assertFalse(get("/api/admin").body().get("engine").get("paused").asBoolean());
+
+    assertTrue(post("/api/admin/engine/pause", null).body().get("paused").asBoolean());
+    Res again = post("/api/admin/engine/pause", null);
+    assertEquals(409, again.status());
+    assertEquals("the engine is already paused", again.body().get("error").asText());
+    Res held = post("/api/workflows/w/runs", "{}");
+    assertEquals(201, held.status());
+    Thread.sleep(150);
+    assertEquals(0, get("/api/runs/" + held.body().get("id").asText()).body().get("steps_done").asInt());
+    assertTrue(get("/api/stats").body().get("paused").asBoolean());
+    assertFalse(post("/api/admin/engine/resume", null).body().get("paused").asBoolean());
+    awaitRun(held.body().get("id").asText(), "COMPLETED");
+
+    assertEquals(200, post("/api/admin/workflows/w/pause", null).status());
+    Res refused = post("/api/workflows/w/runs", "{}");
+    assertEquals(409, refused.status());
+    assertTrue(refused.body().get("error").asText().contains("the workflow 'w' is paused"), refused.body().toString());
+    assertEquals(404, post("/api/admin/workflows/nope/pause", null).status());
+    assertEquals(200, post("/api/admin/workflows/w/resume", null).status());
+    assertEquals(201, post("/api/workflows/w/runs", "{}").status());
+
+    assertEquals(16, get("/api/admin/limits").body().get("max_steps").asInt());
+    assertEquals(5, post("/api/admin/limits", "{\"max_steps\":5}").body().get("max_steps").asInt());
+    Res one = post("/api/admin/limits", "{\"workflow\":\"w\",\"max_steps\":2}");
+    assertEquals(2, one.body().get("workflows").get("w").get("max_steps").asInt());
+    assertEquals(400, post("/api/admin/limits", "{\"max_steps\":0}").status());
+    assertEquals(400, post("/api/admin/limits", "{\"max_steps\":\"many\"}").status());
+    assertEquals(400, post("/api/admin/limits", "{}").status());
+    assertEquals(404, post("/api/admin/limits", "{\"workflow\":\"nope\",\"max_steps\":2}").status());
+    assertEquals(16, post("/api/admin/limits", "{\"max_steps\":null}").body().get("max_steps").asInt());
+
+    JsonNode audit = get("/api/admin/audit?limit=3").body().get("audit");
+    assertEquals(3, audit.size());
+    assertEquals("limits.set", audit.get(0).get("action").asText());
+    assertEquals("the start-up key", audit.get(0).get("by").asText());
+    assertEquals(7, get("/api/admin").body().get("audit").size());
+    assertEquals(400, get("/api/admin/audit?limit=0").status());
+    assertEquals(404, post("/api/admin/nothing", null).status());
+  }
 }

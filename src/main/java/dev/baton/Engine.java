@@ -21,7 +21,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
@@ -141,7 +140,8 @@ public final class Engine implements AutoCloseable {
     t.setDaemon(true);
     return t;
   });
-  private final Semaphore slots;
+  private final Slots slots;
+  private final int workers;
   private final int retain;
   private final SecureRandom random = new SecureRandom();
   private final Object changeMonitor = new Object();
@@ -151,16 +151,26 @@ public final class Engine implements AutoCloseable {
   private int recoveredRuns, interruptedSteps;
   private boolean closed;
 
+  // What an administrator has set. Like everything else it changes only in apply(), from an event in the journal.
+  private boolean paused;
+  private long pausedAt;
+  private String pausedBy;
+  private final Map<String, ObjectNode> pausedWorkflows = new TreeMap<>();   // name -> when and by whom
+  private Integer maxSteps;                                                  // null: the number the engine was started with
+  private final Map<String, Integer> workflowLimits = new TreeMap<>();
+  private final ArrayDeque<ObjectNode> audit = new ArrayDeque<>();           // administrative actions, oldest first
+
   /**
    * @param dataDir where the journal lives, or null to keep everything in memory
-   * @param workers how many steps may run at the same moment
+   * @param workers how many steps may run at the same moment, unless a limit set later says otherwise
    * @param retain  how many finished runs to keep; older ones are forgotten
    * @param extra   step types beyond the built-in ones, by name
    */
   public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra) throws IOException {
     handlers.putAll(Steps.builtins());
     if (extra != null) handlers.putAll(extra);
-    this.slots = new Semaphore(Math.max(1, workers));
+    this.workers = Math.max(1, workers);
+    this.slots = new Slots(this.workers);
     this.retain = Math.max(1, retain);
     this.journal = dataDir == null ? Journal.memory()
         : Journal.open(dataDir.resolve("journal.log"), bytes -> { apply((ObjectNode) Json.parse(bytes)); liveEvents++; });
@@ -198,6 +208,9 @@ public final class Engine implements AutoCloseable {
       defEvents.add(e);
       return;
     }
+    if (t.equals("admin")) { applyAdmin(e); remember(e); return; }
+    if (t.equals("audit")) { remember(e); return; }
+    if (t.equals("settings")) { applySettings(e); return; }
     if (t.equals("run_started")) {
       TreeMap<Integer, Defs.Workflow> versions = workflows.get(e.get("workflow").asText());
       Defs.Workflow w = versions == null ? null : versions.get(e.get("version").asInt());
@@ -394,7 +407,7 @@ public final class Engine implements AutoCloseable {
   /** Starts every step that has become ready, and finishes the run when nothing is left. Caller holds the lock. */
   private void advance(Run run) {
     if (run.status != RunStatus.RUNNING) return;
-    boolean changed = true;
+    boolean changed = !paused;   // while the engine is paused no step starts; what is already running is still recorded below
     while (changed && run.status == RunStatus.RUNNING) {
       changed = false;
       if (run.steps.values().stream().anyMatch(s -> s.status == StepStatus.FAILED)) break;
@@ -475,20 +488,21 @@ public final class Engine implements AutoCloseable {
     e.set("params", params);
     emit(e);
     String runId = run.id;
-    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, s, attempt, params)));
+    String workflow = run.def.name();
+    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, workflow, s, attempt, params)));
   }
 
   /** How one attempt went: a result, or an error and whether trying again could help. */
   private record Outcome(JsonNode out, String err, boolean fatal) {}
 
-  /** Runs a handler under the concurrency limit and its time limit. Null if the thread was interrupted. */
-  private Outcome call(String type, Steps.Ctx ctx, long timeoutMs) {
+  /** Runs a handler under the concurrency limits and its time limit. Null if the thread was interrupted. */
+  private Outcome call(String workflow, String type, Steps.Ctx ctx, long timeoutMs) {
     Steps.Handler handler = handlers.get(type);
     JsonNode out = null;
     String err = null;
     boolean fatal = false, held = false;
     try {
-      slots.acquire();
+      slots.enter(workflow);
       held = true;
       if (timeoutMs > 0) {
         Future<JsonNode> inner = exec.submit(() -> handler.run(ctx));
@@ -520,14 +534,14 @@ public final class Engine implements AutoCloseable {
     } catch (Exception | LinkageError ex) {
       err = message(ex);
     } finally {
-      if (held) slots.release();
+      if (held) slots.leave(workflow);
     }
     return new Outcome(out, err, fatal);
   }
 
   /** Runs one attempt of a step on its own thread, then records how it went. */
-  private void execute(String runId, Defs.Step s, int attempt, JsonNode params) {
-    Outcome o = call(s.type(), new Steps.Ctx(runId, s.id(), attempt, params), s.timeoutMs());
+  private void execute(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
+    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, params), s.timeoutMs());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
     lock.lock();
@@ -595,6 +609,7 @@ public final class Engine implements AutoCloseable {
           return;
         }
         case PENDING -> {
+          if (paused) return;   // it starts when the engine is resumed
           Defs.Step s = run.def.step(id);
           dispatchUndo(run, s, u.attempt + 1, Template.resolve(s.undo().params(), context(run)));
           return;
@@ -610,13 +625,14 @@ public final class Engine implements AutoCloseable {
     e.set("params", params);
     emit(e);
     String runId = run.id;
-    inflight.put(runId + "/" + s.id() + "/undo", exec.submit(() -> executeUndo(runId, s, attempt, params)));
+    String workflow = run.def.name();
+    inflight.put(runId + "/" + s.id() + "/undo", exec.submit(() -> executeUndo(runId, workflow, s, attempt, params)));
   }
 
   /** Runs one attempt of a step's undo on its own thread, then records how it went. */
-  private void executeUndo(String runId, Defs.Step s, int attempt, JsonNode params) {
+  private void executeUndo(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
     Defs.Undo undo = s.undo();
-    Outcome o = call(undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true), undo.timeoutMs());
+    Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true), undo.timeoutMs());
     if (o == null) return;  // stopped, or the engine is closing; nothing is recorded, so a restart runs the undo again
 
     lock.lock();
@@ -659,6 +675,7 @@ public final class Engine implements AutoCloseable {
       if (u == null || u.status != UndoStatus.RETRYING) return;
       long now = now();
       if (u.wakeAt > now) { scheduleUndo(runId, stepId, u.wakeAt - now); return; }
+      if (paused) return;   // tried again when the engine is resumed
       Defs.Step s = run.def.step(stepId);
       dispatchUndo(run, s, u.attempt + 1, Template.resolve(s.undo().params(), context(run)));
     } catch (RuntimeException ex) {
@@ -703,7 +720,7 @@ public final class Engine implements AutoCloseable {
               .put("error", "no '" + st.signal + "' signal arrived within " + s.params().path("timeout_ms").asLong() + " ms").put("retry_at", 0));
         }
         advance(run);
-      } else if (st.status == StepStatus.RETRYING) {
+      } else if (st.status == StepStatus.RETRYING && !paused) {   // a paused engine tries again when it is resumed
         dispatch(run, s, st.attempt + 1, Template.resolve(s.params(), context(run)));
       }
     } catch (RuntimeException ex) {
@@ -791,6 +808,9 @@ public final class Engine implements AutoCloseable {
     try {
       List<byte[]> records = new ArrayList<>();
       for (ObjectNode e : defEvents) records.add(Json.bytes(e));
+      // Past actions are kept as a record only; what they set is written once, as it stands now.
+      for (ObjectNode e : audit) records.add(Json.bytes(e.deepCopy().put("t", "audit")));
+      records.add(Json.bytes(settings()));
       for (Run r : runs.values()) for (ObjectNode e : r.history) records.add(Json.bytes(e));
       journal.rewrite(records);
       liveEvents = records.size();
@@ -852,6 +872,8 @@ public final class Engine implements AutoCloseable {
         Run existing = runs.get(byKey.getOrDefault(workflow + "\n" + key, ""));
         if (existing != null) return new Started(summary(existing), false);
       }
+      if (pausedWorkflows.containsKey(workflow))
+        throw new Conflict("the workflow '" + workflow + "' is paused, so no new run of it was started; resume it to start runs again");
       Defs.Workflow def = versions.lastEntry().getValue();
       String id = newRunId();
       ObjectNode e = Json.obj().put("t", "run_started").put("run", id).put("workflow", def.name()).put("version", def.version());
@@ -997,6 +1019,241 @@ public final class Engine implements AutoCloseable {
     return out;
   }
 
+  // ---------------------------------------------------------------- administration
+
+  private static final int MAX_AUDIT = 2000;
+
+  /** Keeps an administrative action for the audit trail, and lets go of the oldest beyond the number kept. */
+  private void remember(ObjectNode e) {
+    audit.add(e);
+    while (audit.size() > MAX_AUDIT) { audit.pollFirst(); droppedEvents++; liveEvents--; }
+  }
+
+  /** What an administrative action changes. Like every other event it is applied live and again on replay. */
+  private void applyAdmin(ObjectNode e) {
+    JsonNode d = e.path("detail");
+    switch (e.path("action").asText()) {
+      case "engine.pause" -> { paused = true; pausedAt = e.path("ts").asLong(); pausedBy = e.path("by").asText(); }
+      case "engine.resume" -> { paused = false; pausedAt = 0; pausedBy = null; }
+      case "workflow.pause" -> pausedWorkflows.put(d.path("workflow").asText(), Json.obj().put("at", e.path("ts").asLong()).put("by", e.path("by").asText()));
+      case "workflow.resume" -> pausedWorkflows.remove(d.path("workflow").asText());
+      case "limits.set" -> {
+        Integer max = d.path("max_steps").isInt() ? d.get("max_steps").intValue() : null;
+        if (d.path("workflow").isTextual()) limitWorkflow(d.get("workflow").textValue(), max);
+        else limitAll(max);
+      }
+      default -> { }
+    }
+  }
+
+  private void limitAll(Integer max) {
+    maxSteps = max;
+    slots.limit(max == null ? workers : max);
+  }
+
+  private void limitWorkflow(String workflow, Integer max) {
+    if (max == null) workflowLimits.remove(workflow); else workflowLimits.put(workflow, max);
+    slots.limit(workflow, max == null ? Slots.UNLIMITED : max);
+  }
+
+  /** Everything an administrator has set, as one record: what compaction writes in place of the actions that set it. */
+  private ObjectNode settings() {
+    ObjectNode e = Json.obj().put("t", "settings").put("ts", now()).put("paused", paused);
+    if (paused) e.put("paused_at", pausedAt).put("paused_by", pausedBy);
+    ObjectNode pw = e.putObject("paused_workflows");
+    pausedWorkflows.forEach((name, v) -> pw.set(name, v));
+    if (maxSteps != null) e.put("max_steps", maxSteps);
+    ObjectNode wl = e.putObject("workflow_limits");
+    workflowLimits.forEach(wl::put);
+    return e;
+  }
+
+  private void applySettings(ObjectNode e) {
+    paused = e.path("paused").asBoolean(false);
+    pausedAt = e.path("paused_at").asLong(0);
+    pausedBy = e.path("paused_by").isTextual() ? e.get("paused_by").textValue() : null;
+    pausedWorkflows.clear();
+    e.path("paused_workflows").fields().forEachRemaining(en -> pausedWorkflows.put(en.getKey(), (ObjectNode) en.getValue()));
+    limitAll(e.path("max_steps").isInt() ? e.get("max_steps").intValue() : null);
+    for (String name : new ArrayList<>(workflowLimits.keySet())) limitWorkflow(name, null);
+    e.path("workflow_limits").fields().forEachRemaining(en -> limitWorkflow(en.getKey(), en.getValue().intValue()));
+  }
+
+  /** Records an administrative action, which also applies it. The caller holds the lock. */
+  private void admin(String action, String by, String text, ObjectNode detail) {
+    ObjectNode e = Json.obj().put("t", "admin").put("action", action).put("by", by == null || by.isBlank() ? "unknown" : by).put("text", text);
+    if (detail != null) e.set("detail", detail);
+    emit(e);
+  }
+
+  /**
+   * Stops the engine starting anything: no step, retry or undo begins until it is resumed. Steps that are
+   * running finish and are recorded, signals are kept, and new runs are accepted and wait. The pause is in
+   * the journal, so an engine that is stopped while paused is still paused when it starts again.
+   *
+   * @param by who asked, for the audit trail
+   */
+  public ObjectNode pauseEngine(String by) {
+    lock.lock();
+    try {
+      if (paused) throw new Conflict("the engine is already paused");
+      admin("engine.pause", by, "Paused the engine", null);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return Json.obj().put("paused", true);
+  }
+
+  /** Lets the engine start steps again, and starts everything that became ready while it was paused. */
+  public ObjectNode resumeEngine(String by) {
+    lock.lock();
+    try {
+      if (!paused) throw new Conflict("the engine is not paused");
+      admin("engine.resume", by, "Resumed the engine", null);
+      for (Run run : new ArrayList<>(runs.values())) {
+        if (run.status == RunStatus.RUNNING) {
+          // A retry whose time came during the pause was left alone; its timer is set again and fires at once.
+          run.steps.forEach((id, st) -> { if (st.status == StepStatus.RETRYING) schedule(run.id, id, st.wakeAt - now()); });
+          advance(run);
+        } else if (run.status == RunStatus.COMPENSATING) {
+          for (String id : run.undoOrder) if (run.steps.get(id).undo.status == UndoStatus.RETRYING) scheduleUndo(run.id, id, run.steps.get(id).undo.wakeAt - now());
+          advanceUndo(run);
+        }
+      }
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return Json.obj().put("paused", false);
+  }
+
+  /** Refuses new runs of one workflow until it is resumed. Runs of it that have started carry on. */
+  public ObjectNode pauseWorkflow(String name, String by) {
+    lock.lock();
+    try {
+      if (!workflows.containsKey(name)) throw new NotFound("there is no workflow called '" + name + "'");
+      if (pausedWorkflows.containsKey(name)) throw new Conflict("the workflow '" + name + "' is already paused");
+      admin("workflow.pause", by, "Paused the workflow '" + name + "'", Json.obj().put("workflow", name));
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return Json.obj().put("workflow", name).put("paused", true);
+  }
+
+  public ObjectNode resumeWorkflow(String name, String by) {
+    lock.lock();
+    try {
+      if (!workflows.containsKey(name)) throw new NotFound("there is no workflow called '" + name + "'");
+      if (!pausedWorkflows.containsKey(name)) throw new Conflict("the workflow '" + name + "' is not paused");
+      admin("workflow.resume", by, "Resumed the workflow '" + name + "'", Json.obj().put("workflow", name));
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return Json.obj().put("workflow", name).put("paused", false);
+  }
+
+  /**
+   * Sets how many steps may run at the same moment, from now on and after a restart.
+   *
+   * @param workflow the workflow the limit is for, or null for the limit across all of them
+   * @param max      1 to 10,000; or null to go back to no limit for a workflow, or to the number the engine was started with
+   */
+  public ObjectNode setLimit(String workflow, Integer max, String by) {
+    lock.lock();
+    try {
+      if (workflow != null && !workflows.containsKey(workflow)) throw new NotFound("there is no workflow called '" + workflow + "'");
+      if (max != null && (max < 1 || max > 10_000)) throw new IllegalArgumentException("'max_steps' must be a whole number from 1 to 10000, or null to remove the limit");
+      ObjectNode d = Json.obj();
+      if (workflow != null) d.put("workflow", workflow);
+      if (max != null) d.put("max_steps", max); else d.putNull("max_steps");
+      String text = workflow == null
+          ? (max == null ? "Set the limit on steps running at once back to the start-up value of " + workers : "Set the limit on steps running at once to " + max)
+          : (max == null ? "Removed the limit on steps of '" + workflow + "' running at once" : "Set the limit on steps of '" + workflow + "' running at once to " + max);
+      admin("limits.set", by, text, d);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return limits();
+  }
+
+  /** The limits and how much of each is in use at this moment. */
+  public ObjectNode limits() {
+    lock.lock();
+    try {
+      ObjectNode o = Json.obj().put("max_steps", slots.max()).put("default_max_steps", workers).put("overridden", maxSteps != null)
+          .put("running", slots.running()).put("queued", slots.queued());
+      ObjectNode per = o.putObject("workflows");
+      for (String name : workflows.keySet()) {
+        ObjectNode w = per.putObject(name);
+        if (workflowLimits.containsKey(name)) w.put("max_steps", workflowLimits.get(name)); else w.putNull("max_steps");
+        w.put("running", slots.running(name)).put("queued", slots.queued(name));
+      }
+      return o;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** The newest administrative actions first: when, who, and what was done. */
+  public ArrayNode audit(int limit) {
+    lock.lock();
+    try {
+      ArrayNode out = Json.arr();
+      var it = audit.descendingIterator();
+      while (it.hasNext() && out.size() < limit) {
+        ObjectNode e = it.next();
+        ObjectNode o = out.addObject().put("ts", e.path("ts").asLong()).put("by", e.path("by").asText()).put("action", e.path("action").asText())
+            .put("text", e.path("text").asText());
+        if (e.has("detail")) o.set("detail", e.get("detail").deepCopy());
+      }
+      return out;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Everything the Admin page shows. */
+  public ObjectNode admin() {
+    lock.lock();
+    try {
+      ObjectNode out = Json.obj().put("now", now());
+      ObjectNode eng = out.putObject("engine").put("paused", paused);
+      if (paused) eng.put("paused_at", pausedAt).put("paused_by", pausedBy);
+      ObjectNode lim = limits();
+      JsonNode per = lim.remove("workflows");
+      out.set("limits", lim);
+      Map<String, int[]> counts = new HashMap<>();   // in progress, failed, waiting for a signal
+      for (Run r : runs.values()) {
+        int[] c = counts.computeIfAbsent(r.def.name(), k -> new int[3]);
+        if (r.status == RunStatus.RUNNING || r.status == RunStatus.COMPENSATING) c[0]++;
+        if (r.status == RunStatus.FAILED) c[1]++;
+        if (waitingOnSignal(r)) c[2]++;
+      }
+      ArrayNode wfs = out.putArray("workflows");
+      for (String name : workflows.keySet()) {
+        ObjectNode w = wfs.addObject().put("name", name).put("paused", pausedWorkflows.containsKey(name));
+        if (pausedWorkflows.containsKey(name)) w.put("paused_at", pausedWorkflows.get(name).path("at").asLong()).put("paused_by", pausedWorkflows.get(name).path("by").asText());
+        w.setAll((ObjectNode) per.get(name));
+        int[] c = counts.getOrDefault(name, new int[3]);
+        w.put("active_runs", c[0]).put("failed_runs", c[1]).put("waiting_runs", c[2]);
+      }
+      out.set("audit", audit(100));
+      out.put("audit_total", audit.size());
+      return out;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Whether a run is in progress and held up only by a signal that has not come. */
+  private static boolean waitingOnSignal(Run r) {
+    return r.status == RunStatus.RUNNING && r.steps.values().stream().anyMatch(s -> s.status == StepStatus.WAITING && "signal".equals(s.waitKind));
+  }
+
   private static String said(RunStatus s) {
     return switch (s) {
       case COMPENSATING -> "is undoing its steps";
@@ -1088,8 +1345,7 @@ public final class Engine implements AutoCloseable {
         if (workflow != null && !workflow.isBlank() && !r.def.name().equals(workflow)) continue;
         if (q != null && !r.id.contains(q) && !(r.key != null && r.key.toLowerCase(Locale.ROOT).contains(q))
             && !(r.input != null && Json.text(r.input).toLowerCase(Locale.ROOT).contains(q))) continue;
-        boolean waiting = r.status == RunStatus.RUNNING
-            && r.steps.values().stream().anyMatch(s -> s.status == StepStatus.WAITING && "signal".equals(s.waitKind));
+        boolean waiting = waitingOnSignal(r);
         c.merge(r.status.name(), 1, Integer::sum);
         if (waiting) c.merge("WAITING", 1, Integer::sum);
         if (wanted != null && !(wanted.contains(r.status.name()) || (waiting && wanted.contains("WAITING")))) continue;
@@ -1108,6 +1364,7 @@ public final class Engine implements AutoCloseable {
     try {
       Run r = need(id);
       ObjectNode o = summary(r).put("now", now());
+      if (paused) o.put("engine_paused", true);
       o.put("compensation_mode", r.def.autoCompensate() ? "automatic" : "manual");
       // Whether asking for this run's steps to be undone would do anything: by cancelling it, or after it stopped.
       o.put("can_undo", (r.status == RunStatus.RUNNING || r.status == RunStatus.FAILED || r.status == RunStatus.CANCELLED) && !undoOrder(r).isEmpty());
@@ -1292,7 +1549,7 @@ public final class Engine implements AutoCloseable {
           if (en.getValue().undo != null) retries += Math.max(0, en.getValue().undo.attempts.size() - 1);
         }
       }
-      ObjectNode out = Json.obj().put("now", now).put("uptime_ms", now - openedAt);
+      ObjectNode out = Json.obj().put("now", now).put("uptime_ms", now - openedAt).put("paused", paused);
       out.putObject("totals").put("runs", all.size()).put("running", running).put("completed", done).put("failed", fail)
           .put("cancelled", cancelled).put("compensating", undoing).put("compensated", undone).put("compensation_failed", undoFailed).put("retries", retries)
           .put("p50_ms", percentile(durations, 0.5)).put("p95_ms", percentile(durations, 0.95));

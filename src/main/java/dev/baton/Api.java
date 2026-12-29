@@ -58,11 +58,13 @@ public final class Api implements AutoCloseable {
           json(x, 200, Json.obj().put("name", "baton").put("version", version).put("needs_key", key != null).put("demo", demo));
           return;
         }
-        if (key != null && !authorised(x)) {
+        String who = caller(x);
+        if (who == null) {
           json(x, 401, error("this server needs a key: send 'Authorization: Bearer <key>'"));
           return;
         }
-        route(x, path.substring(5).split("/"));
+        String[] p = path.substring(5).split("/");
+        if (p[0].equals("admin")) admin(x, p, who); else route(x, p);
       } catch (Engine.NotFound e) {
         json(x, 404, error(e.getMessage()));
       } catch (Engine.Conflict e) {
@@ -148,6 +150,44 @@ public final class Api implements AutoCloseable {
     json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
   }
 
+  /** The calls behind the console's Admin page. Each one that changes something is written to the audit trail with who made it. */
+  private void admin(HttpExchange x, String[] p, String who) throws IOException {
+    String m = x.getRequestMethod();
+    if (p.length == 1 && m.equals("GET")) { json(x, 200, engine.admin()); return; }
+    if (p.length == 2 && p[1].equals("audit") && m.equals("GET")) {
+      json(x, 200, Json.obj().set("audit", engine.audit(number(query(x), "limit", 100, 1, 2000))));
+      return;
+    }
+    if (p.length == 3 && p[1].equals("engine") && m.equals("POST")) {
+      if (p[2].equals("pause")) { json(x, 200, engine.pauseEngine(who)); return; }
+      if (p[2].equals("resume")) { json(x, 200, engine.resumeEngine(who)); return; }
+    }
+    if (p.length == 4 && p[1].equals("workflows") && m.equals("POST")) {
+      if (p[3].equals("pause")) { json(x, 200, engine.pauseWorkflow(p[2], who)); return; }
+      if (p[3].equals("resume")) { json(x, 200, engine.resumeWorkflow(p[2], who)); return; }
+    }
+    if (p.length == 2 && p[1].equals("limits")) {
+      if (m.equals("GET")) { json(x, 200, engine.limits()); return; }
+      if (m.equals("POST")) {
+        JsonNode b = body(x), max = b.get("max_steps"), wf = b.get("workflow");
+        if (!b.isObject() || max == null || !(max.isNull() || max.isInt()) || (wf != null && !wf.isNull() && !wf.isTextual()))
+          throw new IllegalArgumentException("send {\"max_steps\": 32} for the limit across all workflows, or {\"workflow\": \"name\", \"max_steps\": 4} for one; null removes a limit");
+        json(x, 200, engine.setLimit(wf == null || wf.isNull() ? null : wf.textValue(), max.isNull() ? null : max.intValue(), who));
+        return;
+      }
+    }
+    json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
+  }
+
+  private static int number(Map<String, String> q, String name, int otherwise, int min, int max) {
+    if (!q.containsKey(name)) return otherwise;
+    try {
+      int n = Integer.parseInt(q.get(name));
+      if (n >= min && n <= max) return n;
+    } catch (NumberFormatException e) { /* reported below */ }
+    throw new IllegalArgumentException("'" + name + "' must be a whole number from " + min + " to " + max);
+  }
+
   /** A stream that says "something changed" so the console can refresh; at most a few times a second. */
   private void events(HttpExchange x) throws IOException {
     x.getResponseHeaders().set("Content-Type", "text/event-stream");
@@ -168,10 +208,12 @@ public final class Api implements AutoCloseable {
     }
   }
 
-  private boolean authorised(HttpExchange x) {
+  /** Who is calling, as the audit trail will name them; null if a key is needed and the right one was not sent. */
+  private String caller(HttpExchange x) {
+    if (key == null) return "no key";
     String h = x.getRequestHeaders().getFirst("Authorization");
-    if (h == null || !h.startsWith("Bearer ")) return false;
-    return MessageDigest.isEqual(h.substring(7).getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+    if (h == null || !h.startsWith("Bearer ")) return null;
+    return MessageDigest.isEqual(h.substring(7).getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8)) ? "the start-up key" : null;
   }
 
   private static Map<String, String> query(HttpExchange x) {

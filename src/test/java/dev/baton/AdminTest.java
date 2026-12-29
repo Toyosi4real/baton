@@ -1,0 +1,405 @@
+package dev.baton;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** What an administrator can change while the engine runs, and that each change is still there after a restart. */
+class AdminTest {
+  @TempDir Path dir;
+
+  private static JsonNode await(Engine e, String id, String status) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (true) {
+      JsonNode r = e.run(id);
+      if (r.get("status").asText().equals(status)) return r;
+      if (System.currentTimeMillis() > deadline) fail("run stayed " + r.get("status").asText() + ", expected " + status + ": " + r);
+      Thread.sleep(10);
+    }
+  }
+
+  private static JsonNode step(JsonNode run, String id) {
+    for (JsonNode s : run.get("steps")) if (s.get("id").asText().equals(id)) return s;
+    throw new AssertionError("no step " + id);
+  }
+
+  private static JsonNode awaitStep(Engine e, String id, String step, String status) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (true) {
+      JsonNode s = step(e.run(id), step);
+      if (s.get("status").asText().equals(status)) return s;
+      if (System.currentTimeMillis() > deadline) fail("step " + step + " stayed " + s.get("status").asText() + ", expected " + status);
+      Thread.sleep(10);
+    }
+  }
+
+  private static String start(Engine e, String wf) { return e.start(wf, Json.obj(), null).run().get("id").asText(); }
+
+  private static JsonNode workflow(JsonNode admin, String name) {
+    for (JsonNode w : admin.get("workflows")) if (w.get("name").asText().equals(name)) return w;
+    throw new AssertionError("no workflow " + name);
+  }
+
+  private static List<String> actions(Engine e) {
+    List<String> out = new ArrayList<>();
+    e.audit(100).forEach(a -> out.add(a.get("action").asText()));
+    return out;
+  }
+
+  private static final String TWO_STEPS = "{\"name\":\"two\",\"steps\":[{\"id\":\"a\",\"type\":\"slow\"},{\"id\":\"b\",\"type\":\"count\",\"needs\":[\"a\"]}]}";
+
+  // ---------------------------------------------------------------- pausing the engine
+
+  @Test void aPausedEngineStartsNothingAndLetsRunningStepsFinish() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+    AtomicInteger counted = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of(
+        "slow", ctx -> { entered.countDown(); release.await(); return Json.obj().put("done", true); },
+        "count", ctx -> { counted.incrementAndGet(); return null; });
+    try (Engine e = new Engine(null, 8, 100, extra)) {
+      e.saveWorkflow(Json.parse(TWO_STEPS));
+      e.saveWorkflow(Json.parse("{\"name\":\"one\",\"steps\":[{\"id\":\"only\",\"type\":\"count\"}]}"));
+      String inFlight = start(e, "two");
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+      assertTrue(e.pauseEngine("tester").get("paused").asBoolean());
+      assertTrue(e.admin().get("engine").get("paused").asBoolean());
+      assertTrue(e.stats().get("paused").asBoolean());
+      assertThrows(Engine.Conflict.class, () -> e.pauseEngine("tester"));
+
+      // The step that was running finishes and is recorded; the step after it does not start.
+      release.countDown();
+      awaitStep(e, inFlight, "a", "COMPLETED");
+      // A run started during the pause is accepted and waits.
+      String queued = start(e, "one");
+      Thread.sleep(250);
+      assertEquals(0, counted.get(), "nothing may start while the engine is paused");
+      assertEquals("PENDING", step(e.run(inFlight), "b").get("status").asText());
+      assertEquals("PENDING", step(e.run(queued), "only").get("status").asText());
+      assertEquals("RUNNING", e.run(queued).get("status").asText());
+      assertTrue(e.run(queued).get("engine_paused").asBoolean());
+
+      assertFalse(e.resumeEngine("tester").get("paused").asBoolean());
+      await(e, inFlight, "COMPLETED");
+      await(e, queued, "COMPLETED");
+      assertEquals(2, counted.get());
+      assertThrows(Engine.Conflict.class, () -> e.resumeEngine("tester"));
+      assertEquals(List.of("engine.resume", "engine.pause"), actions(e));
+    }
+  }
+
+  @Test void aPauseSurvivesARestartAndNothingStartsUntilItIsResumed() throws Exception {
+    AtomicInteger counted = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of("count", ctx -> { counted.incrementAndGet(); return null; });
+    String id;
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"one\",\"steps\":[{\"id\":\"only\",\"type\":\"count\"}]}"));
+      e.pauseEngine("ada");
+      id = start(e, "one");
+    }
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      JsonNode eng = e.admin().get("engine");
+      assertTrue(eng.get("paused").asBoolean(), "the engine must still be paused after a restart");
+      assertEquals("ada", eng.get("paused_by").asText());
+      assertTrue(eng.get("paused_at").asLong() > 0);
+      String second = start(e, "one");
+      Thread.sleep(250);
+      assertEquals(0, counted.get(), "a paused engine must start nothing after a restart either");
+      assertEquals("PENDING", step(e.run(id), "only").get("status").asText());
+      e.resumeEngine("ada");
+      await(e, id, "COMPLETED");
+      await(e, second, "COMPLETED");
+      assertEquals(2, counted.get());
+    }
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      assertFalse(e.admin().get("engine").get("paused").asBoolean(), "the resume must be remembered too");
+      assertEquals(List.of("engine.resume", "engine.pause"), actions(e));
+      assertEquals("ada", e.audit(10).get(0).get("by").asText());
+      assertEquals("Resumed the engine", e.audit(10).get(0).get("text").asText());
+    }
+  }
+
+  @Test void aStepCutOffByAStopIsNotRunAgainWhileTheEngineIsPaused() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    AtomicInteger started = new AtomicInteger();
+    Map<String, Steps.Handler> hangs = Map.of("work", ctx -> { started.incrementAndGet(); entered.countDown(); Thread.sleep(60_000); return null; });
+    String id;
+    try (Engine e = new Engine(dir, 8, 100, hangs)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"s\",\"type\":\"work\"}]}"));
+      id = start(e, "w");
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      e.pauseEngine("ada");
+    }
+    Map<String, Steps.Handler> works = Map.of("work", ctx -> { started.incrementAndGet(); return null; });
+    try (Engine e = new Engine(dir, 8, 100, works)) {
+      Thread.sleep(250);
+      assertEquals(1, started.get(), "the interrupted step waits for the resume");
+      assertEquals("RETRYING", step(e.run(id), "s").get("status").asText());
+      e.resumeEngine("ada");
+      await(e, id, "COMPLETED");
+      assertEquals(2, started.get());
+    }
+  }
+
+  @Test void retriesAndUndosWaitForTheResume() throws Exception {
+    AtomicInteger tries = new AtomicInteger(), undone = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of(
+        "flaky", ctx -> { if (tries.incrementAndGet() == 1) throw new Exception("not yet"); return null; },
+        "ok", ctx -> null,
+        "undo", ctx -> { undone.incrementAndGet(); return null; },
+        "never", ctx -> { throw new Steps.Fatal("cannot be done"); });
+    try (Engine e = new Engine(null, 8, 100, extra)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"r\",\"steps\":[{\"id\":\"s\",\"type\":\"flaky\",\"retry\":{\"max_attempts\":3,\"backoff_ms\":150}}]}"));
+      String id = start(e, "r");
+      awaitStep(e, id, "s", "RETRYING");
+      e.pauseEngine("t");
+      Thread.sleep(400);   // well past the time of the next attempt
+      assertEquals(1, tries.get(), "a retry must not start while the engine is paused");
+      assertEquals("RETRYING", step(e.run(id), "s").get("status").asText());
+      e.resumeEngine("t");
+      await(e, id, "COMPLETED");
+      assertEquals(2, tries.get());
+
+      // A run that fails while the engine is paused is not undone until the resume.
+      CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+      e.close();
+      Map<String, Steps.Handler> more = new ConcurrentHashMap<>(extra);
+      more.put("gate", ctx -> { entered.countDown(); release.await(); throw new Steps.Fatal("refused"); });
+      try (Engine f = new Engine(null, 8, 100, more)) {
+        f.saveWorkflow(Json.parse("{\"name\":\"u\",\"steps\":[{\"id\":\"a\",\"type\":\"ok\",\"undo\":{\"type\":\"undo\"}},{\"id\":\"b\",\"type\":\"gate\",\"needs\":[\"a\"]}]}"));
+        String run = start(f, "u");
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        f.pauseEngine("t");
+        release.countDown();
+        await(f, run, "COMPENSATING");
+        Thread.sleep(250);
+        assertEquals(0, undone.get(), "an undo must not start while the engine is paused");
+        f.resumeEngine("t");
+        await(f, run, "COMPENSATED");
+        assertEquals(1, undone.get());
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- pausing one workflow
+
+  @Test void aPausedWorkflowRefusesNewRunsAndStaysPausedAfterARestart() throws Exception {
+    CountDownLatch release = new CountDownLatch(1);
+    Map<String, Steps.Handler> extra = Map.of("slow", ctx -> { release.await(); return null; }, "count", ctx -> null);
+    String inFlight;
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      e.saveWorkflow(Json.parse(TWO_STEPS));
+      e.saveWorkflow(Json.parse("{\"name\":\"other\",\"steps\":[{\"id\":\"only\",\"type\":\"count\"}]}"));
+      inFlight = start(e, "two");
+      String keyed = e.start("two", Json.obj(), "k1").run().get("id").asText();
+      e.pauseWorkflow("two", "ada");
+
+      Engine.Conflict refused = assertThrows(Engine.Conflict.class, () -> start(e, "two"));
+      assertTrue(refused.getMessage().contains("'two' is paused"), refused.getMessage());
+      assertEquals(keyed, e.start("two", Json.obj(), "k1").run().get("id").asText(), "a key that was already used still returns its run");
+      await(e, start(e, "other"), "COMPLETED");            // other workflows are not affected
+      assertTrue(workflow(e.admin(), "two").get("paused").asBoolean());
+      assertEquals("ada", workflow(e.admin(), "two").get("paused_by").asText());
+      assertFalse(workflow(e.admin(), "other").get("paused").asBoolean());
+      assertThrows(Engine.Conflict.class, () -> e.pauseWorkflow("two", "ada"));
+      assertThrows(Engine.NotFound.class, () -> e.pauseWorkflow("nope", "ada"));
+
+      release.countDown();
+      await(e, inFlight, "COMPLETED");                      // a run that had started carries on
+    }
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      assertTrue(workflow(e.admin(), "two").get("paused").asBoolean(), "the workflow must still be paused after a restart");
+      assertThrows(Engine.Conflict.class, () -> start(e, "two"));
+      e.resumeWorkflow("two", "ada");
+      await(e, start(e, "two"), "COMPLETED");
+      assertThrows(Engine.Conflict.class, () -> e.resumeWorkflow("two", "ada"));
+    }
+    try (Engine e = new Engine(dir, 8, 100, extra)) {
+      assertFalse(workflow(e.admin(), "two").get("paused").asBoolean());
+      assertEquals(List.of("workflow.resume", "workflow.pause"), actions(e));
+    }
+  }
+
+  // ---------------------------------------------------------------- limits
+
+  /** A step type that records how many of it ran at the same moment, overall and for each workflow. */
+  private static final class Tracker implements Steps.Handler {
+    final AtomicInteger now = new AtomicInteger(), peak = new AtomicInteger();
+    final Map<String, AtomicInteger> nowBy = new ConcurrentHashMap<>(), peakBy = new ConcurrentHashMap<>();
+
+    @Override public JsonNode run(Steps.Ctx ctx) throws Exception {
+      String wf = ctx.params().path("wf").asText();
+      peak.accumulateAndGet(now.incrementAndGet(), Math::max);
+      int mine = nowBy.computeIfAbsent(wf, k -> new AtomicInteger()).incrementAndGet();
+      peakBy.computeIfAbsent(wf, k -> new AtomicInteger()).accumulateAndGet(mine, Math::max);
+      try { Thread.sleep(25); } finally { now.decrementAndGet(); nowBy.get(wf).decrementAndGet(); }
+      return null;
+    }
+
+    void reset() { peak.set(0); peakBy.clear(); }
+  }
+
+  private static void saveTracked(Engine e, String name) {
+    e.saveWorkflow(Json.parse("{\"name\":\"" + name + "\",\"steps\":[{\"id\":\"s\",\"type\":\"tracked\",\"params\":{\"wf\":\"" + name + "\"}}]}"));
+  }
+
+  /** Starts runs from several threads at once and waits for all of them to complete. */
+  private static void flood(Engine e, int each, String... workflows) throws Exception {
+    List<String> ids = java.util.Collections.synchronizedList(new ArrayList<>());
+    List<Thread> starters = new ArrayList<>();
+    for (String wf : workflows)
+      for (int t = 0; t < 4; t++)
+        starters.add(Thread.ofVirtual().start(() -> { for (int i = 0; i < each / 4; i++) ids.add(e.startUnsynced(wf, Json.obj(), null).run().get("id").asText()); }));
+    for (Thread t : starters) t.join();
+    for (String id : ids) await(e, id, "COMPLETED");
+  }
+
+  @Test void limitsAreHonouredUnderConcurrencyAndChangeWithoutARestart() throws Exception {
+    Tracker tracked = new Tracker();
+    try (Engine e = new Engine(null, 6, 1000, Map.of("tracked", tracked))) {
+      saveTracked(e, "x");
+      saveTracked(e, "y");
+
+      flood(e, 40, "x", "y");
+      assertEquals(6, tracked.peak.get(), "the limit the engine was started with");
+
+      // Lower the overall limit while the engine runs.
+      tracked.reset();
+      assertEquals(3, e.setLimit(null, 3, "t").get("max_steps").asInt());
+      flood(e, 40, "x", "y");
+      assertEquals(3, tracked.peak.get());
+
+      // A limit for one workflow, under a higher overall limit.
+      tracked.reset();
+      e.setLimit(null, 8, "t");
+      e.setLimit("x", 2, "t");
+      flood(e, 60, "x", "y");
+      assertEquals(2, tracked.peakBy.get("x").get(), "workflow x may run two steps at once");
+      assertTrue(tracked.peakBy.get("y").get() > 2, "workflow y is held only by the overall limit, peak " + tracked.peakBy.get("y").get());
+      assertTrue(tracked.peak.get() <= 8, "peak " + tracked.peak.get());
+
+      // Removing the workflow's limit and going back to the start-up value both take effect at once.
+      tracked.reset();
+      e.setLimit("x", null, "t");
+      e.setLimit(null, null, "t");
+      flood(e, 40, "x");
+      assertEquals(6, tracked.peakBy.get("x").get());
+
+      JsonNode limits = e.limits();
+      assertEquals(6, limits.get("max_steps").asInt());
+      assertFalse(limits.get("overridden").asBoolean());
+      assertEquals(0, limits.get("running").asInt());
+      assertTrue(limits.get("workflows").get("x").get("max_steps").isNull());
+      assertThrows(IllegalArgumentException.class, () -> e.setLimit(null, 0, "t"));
+      assertThrows(IllegalArgumentException.class, () -> e.setLimit("x", 10_001, "t"));
+      assertThrows(Engine.NotFound.class, () -> e.setLimit("nope", 2, "t"));
+    }
+  }
+
+  @Test void loweringALimitLetsRunningStepsFinishAndShowsWhatIsInUse() throws Exception {
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicInteger entered = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of("hold", ctx -> { entered.incrementAndGet(); release.await(); return null; });
+    try (Engine e = new Engine(null, 4, 100, extra)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"h\",\"steps\":[{\"id\":\"s\",\"type\":\"hold\"}]}"));
+      List<String> ids = new ArrayList<>();
+      for (int i = 0; i < 6; i++) ids.add(start(e, "h"));
+      long deadline = System.currentTimeMillis() + 5000;
+      while (e.limits().get("queued").asInt() < 2 && System.currentTimeMillis() < deadline) Thread.sleep(10);
+      JsonNode limits = e.limits();
+      assertEquals(4, limits.get("running").asInt());
+      assertEquals(2, limits.get("queued").asInt());
+      assertEquals(4, limits.get("workflows").get("h").get("running").asInt());
+      assertEquals(4, workflow(e.admin(), "h").get("running").asInt());
+      assertEquals(6, workflow(e.admin(), "h").get("active_runs").asInt());
+
+      e.setLimit(null, 1, "t");        // four are running; none of them is stopped
+      Thread.sleep(100);
+      assertEquals(4, entered.get());
+      release.countDown();
+      for (String id : ids) await(e, id, "COMPLETED");
+      assertEquals(6, entered.get());
+    }
+  }
+
+  @Test void limitsSurviveARestart() throws Exception {
+    Tracker tracked = new Tracker();
+    try (Engine e = new Engine(dir, 16, 1000, Map.of("tracked", tracked))) {
+      saveTracked(e, "x");
+      saveTracked(e, "y");
+      e.setLimit(null, 5, "ada");
+      e.setLimit("x", 2, "ada");
+      e.setLimit("y", 3, "ada");
+      e.setLimit("y", null, "ada");
+    }
+    try (Engine e = new Engine(dir, 16, 1000, Map.of("tracked", tracked))) {
+      JsonNode limits = e.limits();
+      assertEquals(5, limits.get("max_steps").asInt());
+      assertEquals(16, limits.get("default_max_steps").asInt());
+      assertTrue(limits.get("overridden").asBoolean());
+      assertEquals(2, limits.get("workflows").get("x").get("max_steps").asInt());
+      assertTrue(limits.get("workflows").get("y").get("max_steps").isNull());
+      flood(e, 60, "x", "y");
+      assertEquals(2, tracked.peakBy.get("x").get(), "the workflow's limit must hold after a restart");
+      assertEquals(5, tracked.peak.get(), "the overall limit must hold after a restart");
+      assertEquals(4, actions(e).size());
+      assertEquals("Removed the limit on steps of 'y' running at once", e.audit(1).get(0).get("text").asText());
+    }
+  }
+
+  // ---------------------------------------------------------------- compaction keeps what was set
+
+  @Test void settingsAndTheAuditTrailSurviveCompactionAndARestart() throws Exception {
+    Map<String, Steps.Handler> extra = Map.of("tracked", new Tracker());
+    try (Engine e = new Engine(dir, 16, 1000, extra)) {
+      saveTracked(e, "x");
+      saveTracked(e, "y");
+      e.setLimit(null, 7, "ada");
+      e.setLimit("x", 2, "ada");
+      e.pauseWorkflow("y", "grace");
+      e.pauseEngine("grace");
+      e.compact();
+      e.setLimit("y", 4, "ada");       // written after the rewrite
+    }
+    try (Engine e = new Engine(dir, 16, 1000, extra)) {
+      JsonNode a = e.admin();
+      assertTrue(a.get("engine").get("paused").asBoolean());
+      assertEquals("grace", a.get("engine").get("paused_by").asText());
+      assertEquals(7, a.get("limits").get("max_steps").asInt());
+      assertEquals(2, workflow(a, "x").get("max_steps").asInt());
+      assertEquals(4, workflow(a, "y").get("max_steps").asInt());
+      assertTrue(workflow(a, "y").get("paused").asBoolean());
+      assertEquals(List.of("limits.set", "engine.pause", "workflow.pause", "limits.set", "limits.set"), actions(e));
+      assertEquals("grace", e.audit(100).get(1).get("by").asText());
+      e.compact();
+      e.compact();
+    }
+    try (Engine e = new Engine(dir, 16, 1000, extra)) {
+      assertEquals(5, actions(e).size(), "compacting twice must not lose or repeat an entry");
+      assertTrue(e.admin().get("engine").get("paused").asBoolean());
+      assertEquals(4, workflow(e.admin(), "y").get("max_steps").asInt());
+      e.resumeEngine("ada");
+      e.resumeWorkflow("y", "ada");
+      e.compact();
+    }
+    try (Engine e = new Engine(dir, 16, 1000, extra)) {
+      assertFalse(e.admin().get("engine").get("paused").asBoolean());
+      assertFalse(workflow(e.admin(), "y").get("paused").asBoolean());
+      assertEquals(7, e.admin().get("audit").size());
+    }
+  }
+}
