@@ -27,7 +27,8 @@ public final class Main {
         --host <addr>    address to bind (default 127.0.0.1)
         --data <dir>     where the journal is kept (default ./baton-data)
         --memory         keep everything in memory, write nothing
-        --key <secret>   require 'Authorization: Bearer <secret>' on the API
+        --key <secret>   require 'Authorization: Bearer <secret>' on the API;
+                         access keys made on the Admin page work as well
         --workers <n>    steps that may run at the same moment (default 64)
         --retain <n>     finished runs to keep (default 2000)
         --demo           add sample workflows and a stream of sample runs
@@ -190,7 +191,8 @@ public final class Main {
     System.out.println("loaded " + engine.openingReport());
     System.out.println("baton " + VERSION + " listening on http://" + host + ":" + api.port() + "  ("
         + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
-    if (key != null) System.out.println("the API requires the key given with --key");
+    if (key != null) System.out.println("the API requires the key given with --key" + (engine.hasKeys() ? ", or an access key" : ""));
+    else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");
     Thread demoThread = demo ? Demo.start(engine, api.port()) : null;
 
     Thread main = Thread.currentThread();

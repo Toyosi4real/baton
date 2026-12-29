@@ -5,12 +5,17 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -159,6 +164,10 @@ public final class Engine implements AutoCloseable {
   private Integer maxSteps;                                                  // null: the number the engine was started with
   private final Map<String, Integer> workflowLimits = new TreeMap<>();
   private final ArrayDeque<ObjectNode> audit = new ArrayDeque<>();           // administrative actions, oldest first
+  private final Map<String, AccessKey> keys = new LinkedHashMap<>();         // by id, oldest first
+  private volatile List<AccessKey> keyList = List.of();                      // the same keys, for checking a request without the lock
+  private int loadedWorkflows, loadedRuns;                                   // what the journal held when the engine opened
+  private boolean pausedAtOpen;
 
   /**
    * @param dataDir where the journal lives, or null to keep everything in memory
@@ -175,7 +184,15 @@ public final class Engine implements AutoCloseable {
     this.journal = dataDir == null ? Journal.memory()
         : Journal.open(dataDir.resolve("journal.log"), bytes -> { apply((ObjectNode) Json.parse(bytes)); liveEvents++; });
     lock.lock();
-    try { evict(); recover(); } finally { lock.unlock(); }
+    try {
+      evict();
+      loadedWorkflows = workflows.size();
+      loadedRuns = runs.size();
+      pausedAtOpen = paused;
+      recover();
+    } finally {
+      lock.unlock();
+    }
     timers.scheduleWithFixedDelay(this::flush, 20, 20, TimeUnit.MILLISECONDS);
   }
 
@@ -812,7 +829,7 @@ public final class Engine implements AutoCloseable {
       List<byte[]> records = new ArrayList<>();
       for (ObjectNode e : defEvents) records.add(Json.bytes(e));
       // Past actions are kept as a record only; what they set is written once, as it stands now.
-      for (ObjectNode e : audit) records.add(Json.bytes(e.deepCopy().put("t", "audit")));
+      for (ObjectNode e : audit) records.add(Json.bytes(e.deepCopy().put("t", "audit").without("hash")));
       records.add(Json.bytes(settings()));
       for (Run r : runs.values()) for (ObjectNode e : r.history) records.add(Json.bytes(e));
       journal.rewrite(records);
@@ -1053,6 +1070,12 @@ public final class Engine implements AutoCloseable {
         if (d.path("workflow").isTextual()) limitWorkflow(d.get("workflow").textValue(), max);
         else limitAll(max);
       }
+      case "key.create" -> {
+        keys.put(d.path("id").asText(), new AccessKey(d.path("id").asText(), d.path("name").asText(), d.path("prefix").asText(),
+            HexFormat.of().parseHex(e.path("hash").asText()), e.path("ts").asLong(), e.path("by").asText()));
+        keyList = List.copyOf(keys.values());
+      }
+      case "key.revoke" -> { keys.remove(d.path("id").asText()); keyList = List.copyOf(keys.values()); }
       // Finished runs that had ended by the moment given are forgotten, here and whenever the journal is read again.
       case "runs.purge" -> {
         long before = d.path("before").asLong();
@@ -1084,6 +1107,10 @@ public final class Engine implements AutoCloseable {
     if (maxSteps != null) e.put("max_steps", maxSteps);
     ObjectNode wl = e.putObject("workflow_limits");
     workflowLimits.forEach(wl::put);
+    ArrayNode ks = e.putArray("keys");
+    for (AccessKey k : keys.values())
+      ks.addObject().put("id", k.id()).put("name", k.name()).put("prefix", k.prefix()).put("hash", HexFormat.of().formatHex(k.hash()))
+          .put("created_at", k.createdAt()).put("created_by", k.createdBy());
     return e;
   }
 
@@ -1096,13 +1123,20 @@ public final class Engine implements AutoCloseable {
     limitAll(e.path("max_steps").isInt() ? e.get("max_steps").intValue() : null);
     for (String name : new ArrayList<>(workflowLimits.keySet())) limitWorkflow(name, null);
     e.path("workflow_limits").fields().forEachRemaining(en -> limitWorkflow(en.getKey(), en.getValue().intValue()));
+    keys.clear();
+    for (JsonNode k : e.path("keys"))
+      keys.put(k.path("id").asText(), new AccessKey(k.path("id").asText(), k.path("name").asText(), k.path("prefix").asText(),
+          HexFormat.of().parseHex(k.path("hash").asText()), k.path("created_at").asLong(), k.path("created_by").asText()));
+    keyList = List.copyOf(keys.values());
   }
 
   /** Records an administrative action, which also applies it. The caller holds the lock. */
-  private void admin(String action, String by, String text, ObjectNode detail) {
+  private void admin(String action, String by, String text, ObjectNode detail) { emit(adminEvent(action, by, text, detail)); }
+
+  private static ObjectNode adminEvent(String action, String by, String text, ObjectNode detail) {
     ObjectNode e = Json.obj().put("t", "admin").put("action", action).put("by", by == null || by.isBlank() ? "unknown" : by).put("text", text);
     if (detail != null) e.set("detail", detail);
-    emit(e);
+    return e;
   }
 
   /**
@@ -1215,6 +1249,88 @@ public final class Engine implements AutoCloseable {
     } finally {
       lock.unlock();
     }
+  }
+
+  // ---------------------------------------------------------------- access keys
+
+  /** A key for the API. Only the SHA-256 of the key is kept, in memory and in the journal; the key itself is shown once. */
+  private record AccessKey(String id, String name, String prefix, byte[] hash, long createdAt, String createdBy) {}
+
+  private static final int MAX_KEYS = 100;
+
+  private static byte[] sha256(String text) {
+    try { return MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)); }
+    catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+  }
+
+  /** Whether any access key exists. Once one does, the API asks every caller for a key. */
+  public boolean hasKeys() { return !keyList.isEmpty(); }
+
+  /**
+   * The name of the access key this is, or null if it is none of them. The hash of what was sent is compared
+   * with the hash of every key, each in constant time and without stopping at a match, so how long the answer
+   * takes says nothing about how close a guess was or which key it matched.
+   */
+  public String keyName(String presented) {
+    if (presented == null) return null;
+    byte[] hash = sha256(presented);
+    String name = null;
+    for (AccessKey k : keyList) if (MessageDigest.isEqual(hash, k.hash())) name = k.name();
+    return name;
+  }
+
+  /**
+   * Makes a new access key. The answer is the only place the key itself ever appears: 32 random bytes, of
+   * which the engine keeps the SHA-256.
+   */
+  public ObjectNode createKey(String name, String by) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      String n = name == null ? "" : name.strip();
+      if (n.isEmpty() || n.length() > 60) throw new IllegalArgumentException("give the key a 'name' of 1 to 60 characters, such as who or what will use it");
+      if (keys.values().stream().anyMatch(k -> k.name().equals(n))) throw new Conflict("there is already an access key called '" + n + "'");
+      if (keys.size() >= MAX_KEYS) throw new Conflict("there are already " + MAX_KEYS + " access keys; revoke one first");
+      byte[] secret = new byte[32], idBytes = new byte[4];
+      random.nextBytes(secret);
+      String key = "baton_" + Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
+      String id;
+      do { random.nextBytes(idBytes); id = "key_" + HexFormat.of().formatHex(idBytes); } while (keys.containsKey(id));
+      String prefix = key.substring(0, 11);
+      ObjectNode e = adminEvent("key.create", by, "Created the access key '" + n + "'", Json.obj().put("id", id).put("name", n).put("prefix", prefix));
+      e.put("hash", HexFormat.of().formatHex(sha256(key)));
+      emit(e);
+      out = keyJson(keys.get(id)).put("key", key);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  /** Stops an access key working, at once. When the last one is revoked the API no longer asks for a key. */
+  public ObjectNode revokeKey(String id, String by) {
+    lock.lock();
+    try {
+      AccessKey k = keys.get(id);
+      if (k == null) throw new NotFound("there is no access key '" + id + "'");
+      admin("key.revoke", by, "Revoked the access key '" + k.name() + "'", Json.obj().put("id", id).put("name", k.name()));
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return Json.obj().put("revoked", id).put("keys_left", keyList.size());
+  }
+
+  private static ObjectNode keyJson(AccessKey k) {
+    return Json.obj().put("id", k.id()).put("name", k.name()).put("prefix", k.prefix()).put("created_at", k.createdAt()).put("created_by", k.createdBy());
+  }
+
+  /** The access keys, oldest first: their names and how each begins, never the keys or their hashes. */
+  public ArrayNode keys() {
+    ArrayNode out = Json.arr();
+    for (AccessKey k : keyList) out.add(keyJson(k));
+    return out;
   }
 
   private static final long DAY_MS = 86_400_000L;
@@ -1400,6 +1516,17 @@ public final class Engine implements AutoCloseable {
         w.put("active_runs", c[0]).put("failed_runs", c[1]).put("waiting_runs", c[2]);
       }
       out.set("storage", storage());
+      out.set("keys", keys());
+      Runtime rt = Runtime.getRuntime();
+      out.putObject("status").put("started_at", openedAt).put("uptime_ms", now() - openedAt)
+          .put("java_version", Runtime.version().toString()).put("java_vendor", System.getProperty("java.vendor", ""))
+          .put("os", System.getProperty("os.name", "") + " " + System.getProperty("os.arch", "")).put("processors", rt.availableProcessors())
+          .put("pid", ProcessHandle.current().pid())
+          .put("step_threads", slots.running() + slots.queued()).put("step_threads_max", slots.max())
+          .put("jvm_threads", java.lang.management.ManagementFactory.getThreadMXBean().getThreadCount())
+          .put("heap_used_bytes", rt.totalMemory() - rt.freeMemory()).put("heap_max_bytes", rt.maxMemory());
+      out.putObject("recovery").put("workflows", loadedWorkflows).put("runs", loadedRuns).put("resumed_runs", recoveredRuns)
+          .put("restarted_steps", interruptedSteps).put("dropped_bytes", journal.droppedBytes()).put("paused", pausedAtOpen);
       out.set("audit", audit(100));
       out.put("audit_total", audit.size());
       return out;

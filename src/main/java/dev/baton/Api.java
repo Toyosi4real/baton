@@ -55,7 +55,7 @@ public final class Api implements AutoCloseable {
       try {
         if (!path.startsWith("/api/")) { serveFile(x, path); return; }
         if (path.equals("/api/meta")) {
-          json(x, 200, Json.obj().put("name", "baton").put("version", version).put("needs_key", key != null).put("demo", demo));
+          json(x, 200, Json.obj().put("name", "baton").put("version", version).put("needs_key", key != null || engine.hasKeys()).put("demo", demo));
           return;
         }
         String who = caller(x);
@@ -153,7 +153,23 @@ public final class Api implements AutoCloseable {
   /** The calls behind the console's Admin page. Each one that changes something is written to the audit trail with who made it. */
   private void admin(HttpExchange x, String[] p, String who) throws IOException {
     String m = x.getRequestMethod();
-    if (p.length == 1 && m.equals("GET")) { json(x, 200, engine.admin()); return; }
+    if (p.length == 1 && m.equals("GET")) {
+      ObjectNode a = engine.admin();
+      ((ObjectNode) a.get("status")).put("version", version).put("demo", demo);
+      a.putObject("access").put("key_required", key != null || engine.hasKeys()).put("start_up_key", key != null).put("you", who);
+      json(x, 200, a);
+      return;
+    }
+    if (p.length == 2 && p[1].equals("keys")) {
+      if (m.equals("GET")) { json(x, 200, Json.obj().put("key_required", key != null || engine.hasKeys()).set("keys", engine.keys())); return; }
+      if (m.equals("POST")) {
+        JsonNode b = body(x);
+        if (!b.isObject() || !b.path("name").isTextual()) throw new IllegalArgumentException("send {\"name\": \"...\"}: who or what the key is for");
+        json(x, 201, engine.createKey(b.get("name").textValue(), who));
+        return;
+      }
+    }
+    if (p.length == 3 && p[1].equals("keys") && m.equals("DELETE")) { json(x, 200, engine.revokeKey(p[2], who)); return; }
     if (p.length == 2 && p[1].equals("audit") && m.equals("GET")) {
       json(x, 200, Json.obj().set("audit", engine.audit(number(query(x), "limit", 100, 1, 2000))));
       return;
@@ -239,10 +255,14 @@ public final class Api implements AutoCloseable {
 
   /** Who is calling, as the audit trail will name them; null if a key is needed and the right one was not sent. */
   private String caller(HttpExchange x) {
-    if (key == null) return "no key";
+    if (key == null && !engine.hasKeys()) return "no key";
     String h = x.getRequestHeaders().getFirst("Authorization");
     if (h == null || !h.startsWith("Bearer ")) return null;
-    return MessageDigest.isEqual(h.substring(7).getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8)) ? "the start-up key" : null;
+    String sent = h.substring(7);
+    // Both checks are always made, so the time taken does not say which kind of key was nearly right.
+    boolean startUp = key != null & MessageDigest.isEqual(sent.getBytes(StandardCharsets.UTF_8), (key == null ? "" : key).getBytes(StandardCharsets.UTF_8));
+    String name = engine.keyName(sent);
+    return startUp ? "the start-up key" : name;
   }
 
   private static Map<String, String> query(HttpExchange x) {

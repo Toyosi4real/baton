@@ -560,4 +560,105 @@ class AdminTest {
       assertEquals(0, e.bulkPreview("cancel_waiting", "approve").get("count").asInt());
     }
   }
+
+  // ---------------------------------------------------------------- access keys
+
+  @Test void anAccessKeyIsShownOnceKeptOnlyAsAHashAndSurvivesARestart() throws Exception {
+    String first, second, secondId;
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertFalse(e.hasKeys());
+      assertEquals(null, e.keyName("anything"));
+      JsonNode made = e.createKey("  deploy pipeline ", "ada");
+      first = made.get("key").asText();
+      assertTrue(first.matches("baton_[A-Za-z0-9_-]{43}"), first);
+      assertEquals("deploy pipeline", made.get("name").asText());
+      assertEquals(first.substring(0, 11), made.get("prefix").asText());
+      JsonNode other = e.createKey("grafana", "ada");
+      second = other.get("key").asText();
+      secondId = other.get("id").asText();
+      assertFalse(first.equals(second));
+
+      assertTrue(e.hasKeys());
+      assertEquals("deploy pipeline", e.keyName(first));
+      assertEquals("grafana", e.keyName(second));
+      assertEquals(null, e.keyName(first.substring(0, first.length() - 1) + (first.endsWith("A") ? "B" : "A")));
+      assertEquals(null, e.keyName(""));
+      assertEquals(null, e.keyName(null));
+
+      // Nothing the engine says afterwards contains a key or its hash.
+      String listed = e.keys().toString() + e.admin().toString() + e.audit(100).toString();
+      assertFalse(listed.contains(first) || listed.contains(second));
+      assertFalse(listed.contains("hash"));
+      assertEquals(2, e.keys().size());
+      assertEquals("ada", e.keys().get(0).get("created_by").asText());
+
+      assertThrows(Engine.Conflict.class, () -> e.createKey("grafana", "ada"));
+      assertThrows(IllegalArgumentException.class, () -> e.createKey("  ", "ada"));
+      assertThrows(IllegalArgumentException.class, () -> e.createKey("x".repeat(61), "ada"));
+      assertThrows(Engine.NotFound.class, () -> e.revokeKey("key_nope", "ada"));
+    }
+    // The journal holds the hashes and not the keys.
+    String journal = new String(java.nio.file.Files.readAllBytes(dir.resolve("journal.log")), java.nio.charset.StandardCharsets.ISO_8859_1);
+    assertFalse(journal.contains(first) || journal.contains(second), "a key must never be written to disk");
+    assertFalse(journal.contains(first.substring(6)), "nor any part that would give it away");
+    assertTrue(journal.contains("\"hash\":\""));
+
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertTrue(e.hasKeys(), "keys must survive a restart");
+      assertEquals("deploy pipeline", e.keyName(first));
+      assertEquals("grafana", e.keyName(second));
+      assertEquals(1, e.revokeKey(secondId, "grace").get("keys_left").asInt());
+      assertEquals(null, e.keyName(second), "a revoked key stops working at once");
+      assertEquals("deploy pipeline", e.keyName(first));
+      e.compact();
+    }
+    journal = new String(java.nio.file.Files.readAllBytes(dir.resolve("journal.log")), java.nio.charset.StandardCharsets.ISO_8859_1);
+    assertEquals(1, journal.split("\"hash\":\"", -1).length - 1, "after a rewrite only the key that still works has its hash on disk");
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertEquals("deploy pipeline", e.keyName(first), "keys must survive compaction and a restart");
+      assertEquals(null, e.keyName(second), "a revoked key must stay revoked");
+      assertEquals(1, e.keys().size());
+      assertEquals(List.of("key.revoke", "key.create", "key.create"), actions(e));
+      assertEquals("Revoked the access key 'grafana'", e.audit(1).get(0).get("text").asText());
+      assertEquals("grace", e.audit(1).get(0).get("by").asText());
+      e.revokeKey(e.keys().get(0).get("id").asText(), "grace");
+      assertFalse(e.hasKeys());
+    }
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertFalse(e.hasKeys());
+      assertEquals(null, e.keyName(first));
+    }
+  }
+
+  // ---------------------------------------------------------------- status
+
+  @Test void theStatusSaysWhatIsRunningAndWhatTheLastStartFound() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    Map<String, Steps.Handler> hangs = Map.of("work", ctx -> { entered.countDown(); Thread.sleep(60_000); return null; });
+    try (Engine e = new Engine(dir, 8, 100, hangs)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"s\",\"type\":\"work\"}]}"));
+      start(e, "w");
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      JsonNode st = e.admin().get("status");
+      assertEquals(Runtime.version().toString(), st.get("java_version").asText());
+      assertEquals(1, st.get("step_threads").asInt());
+      assertEquals(8, st.get("step_threads_max").asInt());
+      assertTrue(st.get("jvm_threads").asInt() > 0 && st.get("processors").asInt() > 0 && st.get("heap_max_bytes").asLong() > 0);
+      assertTrue(st.get("uptime_ms").asLong() >= 0 && st.get("started_at").asLong() <= System.currentTimeMillis());
+      assertEquals(ProcessHandle.current().pid(), st.get("pid").asLong());
+      JsonNode rec = e.admin().get("recovery");
+      assertEquals(0, rec.get("runs").asInt());
+      assertEquals(0, rec.get("resumed_runs").asInt());
+      e.pauseEngine("ada");
+    }
+    try (Engine e = new Engine(dir, 8, 100, Map.of("work", ctx -> null))) {
+      JsonNode rec = e.admin().get("recovery");
+      assertEquals(1, rec.get("workflows").asInt());
+      assertEquals(1, rec.get("runs").asInt());
+      assertEquals(1, rec.get("resumed_runs").asInt());
+      assertEquals(1, rec.get("restarted_steps").asInt());
+      assertEquals(0, rec.get("dropped_bytes").asInt());
+      assertTrue(rec.get("paused").asBoolean());
+    }
+  }
 }

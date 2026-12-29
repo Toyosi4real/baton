@@ -342,4 +342,23 @@ class ApiTest {
     assertEquals(0, admin.get("storage").get("runs").asInt());
     assertEquals("runs.purge", admin.get("audit").get(0).get("action").asText());
   }
+
+  @Test void anAccessKeyWorksBesideTheStartUpKey() throws Exception {
+    Res made = post("/api/admin/keys", "{\"name\":\"ci\"}");
+    assertEquals(201, made.status());
+    String key = made.body().get("key").asText();
+    assertEquals(200, call("GET", "/api/runs", null, key).status());
+    assertEquals(200, get("/api/runs").status(), "the key the server was started with still works");
+    assertEquals(401, call("GET", "/api/runs", null, null).status());
+    assertEquals(401, call("GET", "/api/runs", null, key + "x").status());
+    JsonNode admin = call("GET", "/api/admin", null, key).body();
+    assertEquals("ci", admin.get("access").get("you").asText());
+    assertTrue(admin.get("access").get("start_up_key").asBoolean());
+    assertEquals("test", admin.get("status").get("version").asText());
+    assertEquals("the start-up key", admin.get("audit").get(0).get("by").asText());
+    assertEquals(200, call("DELETE", "/api/admin/keys/" + made.body().get("id").asText(), null, key).status());
+    assertEquals(401, call("GET", "/api/runs", null, key).status(), "a revoked key is refused at once");
+    assertEquals("ci", get("/api/admin/audit").body().get("audit").get(0).get("by").asText());
+    assertTrue(call("GET", "/api/meta", null, null).body().get("needs_key").asBoolean());
+  }
 }
