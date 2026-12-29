@@ -1385,10 +1385,20 @@ public final class Engine implements AutoCloseable {
    * Deletes the finished runs that ended more than this many days ago, whatever way they ended. Runs in
    * progress are never touched. The journal is rewritten without them straight away.
    */
-  public ObjectNode purge(int days, String by) {
+  public ObjectNode purge(int days, String by) { return purge(days, null, by); }
+
+  /**
+   * As {@link #purge(int, String)}, deleting only runs that had ended by the moment a preview was taken, so
+   * that what is deleted is what was counted and not also the runs that finished while someone was reading the number.
+   *
+   * @param asOf the 'before' a preview for the same number of days returned, or null for now
+   */
+  public ObjectNode purge(int days, Long asOf, String by) {
     lock.lock();
     try {
-      return purgeBefore(cutoff(days), days, by, true);
+      long before = cutoff(days);
+      if (asOf != null && (asOf <= 0 || asOf > before)) throw new IllegalArgumentException("'before' must be the value a preview for the same 'days' returned");
+      return purgeBefore(asOf != null ? asOf : before, days, by, true);
     } finally {
       lock.unlock();
     }

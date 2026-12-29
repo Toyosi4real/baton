@@ -21,6 +21,8 @@ function fill(el, attrs, kids) {
 const h = (tag, attrs, ...kids) => fill(document.createElement(tag), attrs, kids);
 const s = (tag, attrs, ...kids) => fill(document.createElementNS(SVG_NS, tag), attrs, kids);
 const $ = (sel) => document.querySelector(sel);
+/** Replaces what an element holds, taking lists and leaving out what is absent, as h() does. */
+const put = (el, ...kids) => { el.replaceChildren(); return fill(el, {}, kids); };
 
 function dur(ms) {
   if (ms == null || ms < 0) return '-';
@@ -52,6 +54,9 @@ const list = (ids) => ids.join(', then ');
 /** The curved arrow that marks an undo, drawn 12 units square. */
 const undoGlyph = (size) => s('svg', { class: 'undo-glyph', viewBox: '0 0 12 12', width: size, height: size, 'aria-hidden': 'true' }, undoIcon({ stroke: 'currentColor' }));
 const undoIcon = (attrs = {}) => s('path', { d: 'M4.2 2.2 1.6 4.8l2.6 2.6M1.9 4.8h5.2a3.1 3.1 0 0 1 0 6.2H4.6', fill: 'none', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', ...attrs });
+
+/** Said wherever work is being held back because an administrator paused the engine. */
+const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}, 'The engine is paused. '), `Nothing new starts until it is resumed. ${rest} `, h('a', { class: 'inline', href: '#/admin' }, 'Open Admin'));
 
 /** Shows a run as waiting when it is only held up by a signal. */
 const shown = (run) => (run.status === 'RUNNING' && run.waiting_for ? 'WAITING' : run.status);
@@ -246,6 +251,7 @@ const Overview = {
   mount(main) {
     main.replaceChildren(
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Overview'), h('p', {}, 'What the engine is doing now, and what needs a person.'))),
+      h('div', { id: 'paused-note' }),
       h('div', { class: 'tiles', id: 'tiles' }),
       h('div', { class: 'grid cols-2' },
         h('div', { class: 'stack' },
@@ -263,6 +269,7 @@ const Overview = {
   async update() {
     const d = await api('/stats');
     const t = d.totals, undone = t.compensated || 0, stuck = t.compensation_failed || 0, finished = t.completed + t.failed + undone + stuck;
+    $('#paused-note').replaceChildren(d.paused ? pausedBanner('New runs are accepted and wait; steps that were running finish.') : '');
     const tile = (k, v, unit, status) => h('div', { class: 'tile' }, h('div', { class: 'k' }, status && h('span', { class: `dot s-${status}` }), k), h('div', { class: 'v' }, v, unit && h('small', {}, unit)));
     $('#tiles').replaceChildren(
       tile('Running now', num(t.running + (t.compensating || 0)), null, 'RUNNING'),
@@ -536,7 +543,7 @@ const RunPage = {
 
     const hadFocus = this.form && this.form.el.contains(document.activeElement) ? document.activeElement : null;
     const scroll = root.querySelector('.history') ? root.querySelector('.history').scrollTop : 0;
-    root.replaceChildren(head, banner || '', h('div', { class: 'run-grid' }, left, side));
+    root.replaceChildren(head, r.engine_paused && inProgress(r) ? pausedBanner('This run then carries on from where it is.') : '', banner || '', h('div', { class: 'run-grid' }, left, side));
     if (scroll) root.querySelector('.history').scrollTop = scroll;
     if (hadFocus && hadFocus.isConnected) hadFocus.focus();
   },
@@ -729,6 +736,299 @@ const Editor = {
   },
 };
 
+// ---------------------------------------------------------------- admin
+
+const bytes = (n) => (n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(n >= 104857600 ? 0 : 1)} MB`);
+const plural = (n, one) => `${num(n)} ${one}${n === 1 ? '' : 's'}`;
+
+/**
+ * A dialog drawn in the page. With `confirm` it has a button that does `run`; an error from `run` is shown
+ * in the dialog, which stays open. Without it the dialog only says something and closes.
+ */
+function ask({ title, body, confirm, danger, run, cancel }) {
+  const msg = h('div', {});
+  const ok = confirm && h('button', { class: `btn ${danger ? 'danger solid' : 'primary'}`, type: 'submit' }, confirm);
+  const dlg = h('dialog', { class: 'modal', 'aria-labelledby': 'modal-title' });
+  const no = h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, cancel || (confirm ? 'Cancel' : 'Close'));
+  dlg.append(h('form', { method: 'dialog', novalidate: '', onsubmit: async (e) => {
+    e.preventDefault();
+    if (!run) { dlg.close(); return; }
+    ok.disabled = true;
+    try { await run(); dlg.close(); refresh(0); }
+    catch (err) {
+      ok.disabled = false;
+      if (err.message === 'key needed') { dlg.close(); return; }
+      msg.replaceChildren(h('div', { class: 'err', role: 'alert' }, err.message));
+      const field = dlg.querySelector('input');
+      if (field) field.focus();
+    }
+  } }, h('h2', { id: 'modal-title' }, title), body, msg, h('div', { class: 'actions' }, no, ok)));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+  return dlg;
+}
+
+const Admin = {
+  data: null, tick: null, bulkWf: '',
+  mount(main) {
+    this.data = null;
+    const card = (title, sub, ...rest) => h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, title), sub), rest);
+    main.replaceChildren(
+      h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Admin'), h('p', {}, 'Controls that change how the engine behaves. Each change is written to the journal before it takes effect, so it is still in force after a restart, and each is listed in the audit trail.'))),
+      h('div', { id: 'admin-note' }),
+      h('div', { class: 'grid cols-2' },
+        h('div', { class: 'stack' },
+          card('Engine', h('span', { id: 'engine-pill' }), h('div', { class: 'card-body', id: 'engine-body' }, h('div', { class: 'empty' }, 'Loading…'))),
+          card('Limits and workflows', h('span', { class: 'sub' }, 'Steps running at the same moment'), h('div', { class: 'list', id: 'limits' })),
+          card('Bulk actions', h('span', { class: 'sub' }, 'Every run of one workflow that is in one state'),
+            h('div', { class: 'card-body admin-form' },
+              h('label', { class: 'field' }, 'Workflow', h('select', { id: 'bulk-wf', onchange: (e) => { this.bulkWf = e.target.value; this.drawBulk(); } })),
+              h('div', { id: 'bulk-body' }))),
+          card('Audit trail', h('span', { class: 'sub', id: 'audit-count' }), h('div', { class: 'list audit', id: 'audit' }))),
+        h('div', { class: 'stack' },
+          card('Status', h('span', { class: 'sub', id: 'status-sub' }), h('div', { class: 'card-body', id: 'status' })),
+          card('Journal and storage', h('span', { class: 'sub', id: 'storage-sub' }),
+            h('div', { class: 'card-body' },
+              h('div', { id: 'storage' }),
+              h('div', { class: 'section-label' }, 'Retention'),
+              h('form', { class: 'inline-form', onsubmit: (e) => { e.preventDefault(); this.retention(); } },
+                h('span', {}, 'Delete finished runs older than'),
+                h('input', { type: 'number', id: 'ret-days', min: 0, max: 3650, value: '30', 'aria-label': 'Days' }),
+                h('span', {}, 'days'),
+                h('button', { class: 'btn', type: 'submit' }, 'Preview…')),
+              h('p', { class: 'hint' }, 'You are shown how many runs that is before anything is deleted. 0 days means every finished run. Runs in progress are never deleted.'))),
+          card('Access keys', h('span', { id: 'key-state' }),
+            h('div', { class: 'list', id: 'keys' }),
+            h('form', { class: 'card-body admin-form key-form', onsubmit: (e) => { e.preventDefault(); this.createKey(); } },
+              h('label', { class: 'field' }, 'New key', h('input', { type: 'text', id: 'key-name', maxlength: 60, placeholder: 'Who or what will use it, e.g. deploy pipeline', autocomplete: 'off' })),
+              h('button', { class: 'btn primary', type: 'submit' }, 'Create key'))))));
+    clearInterval(this.tick);
+    this.tick = setInterval(() => refresh(600), 2000);
+  },
+  unmount() { clearInterval(this.tick); },
+  fail(e) { const n = $('#admin-note'); if (n) n.replaceChildren(h('div', { class: 'err', style: 'margin-bottom:16px' }, `The engine could not be reached: ${e.message}`)); },
+
+  async update() {
+    const d = await api('/admin');
+    this.data = d;
+    $('#admin-note').replaceChildren();
+    this.drawEngine(d);
+    this.drawLimits(d);
+    this.drawBulk();
+    this.drawAudit(d);
+    this.drawStatus(d);
+    this.drawStorage(d);
+    this.drawKeys(d);
+  },
+
+  drawEngine(d) {
+    const e = d.engine;
+    $('#engine-pill').replaceChildren(pill(e.paused ? 'WAITING' : 'COMPLETED', e.paused ? 'Paused' : 'Running'));
+    $('#engine-body').replaceChildren(h('div', { class: 'ctl' },
+      h('p', {}, e.paused
+        ? `Paused ${ago(e.paused_at, d.now)} by ${e.paused_by}. Nothing new starts: no step, retry or undo. Steps that were running finish, and new runs are accepted and wait.`
+        : 'Steps start as soon as they are ready. Pausing lets the steps that are running finish and starts nothing new until you resume; runs are kept, not lost.'),
+      e.paused
+        ? h('button', { class: 'btn primary', type: 'button', 'data-focus': 'engine-toggle', onclick: () => act(() => api('/admin/engine/resume', { method: 'POST' }), 'Engine resumed') }, 'Resume engine')
+        : h('button', { class: 'btn', type: 'button', 'data-focus': 'engine-toggle', onclick: () => ask({
+          title: 'Pause the engine?',
+          body: h('p', {}, `No step, retry or undo will start until someone resumes it, on every workflow. ${d.limits.running ? `${plural(d.limits.running, 'step')} running now will finish.` : 'No step is running right now.'} The pause survives a restart.`),
+          confirm: 'Pause engine',
+          run: async () => { await api('/admin/engine/pause', { method: 'POST' }); toast('Engine paused'); } }) }, 'Pause engine…')));
+  },
+
+  drawLimits(d) {
+    const l = d.limits;
+    const usage = (running, queued, max) => `${num(running)} running${queued ? ` · ${num(queued)} waiting for a slot` : ''} · ${max == null ? 'no limit of its own' : `limit ${num(max)}`}`;
+    const meter = (running, max) => h('div', { class: `bar meter${max != null && running >= max ? ' full' : ''}`, title: max == null ? 'No limit' : `${running} of ${max}` }, h('i', { style: `width:${max == null ? 0 : Math.min(100, running / max * 100)}%` }));
+    put($('#limits'),
+      h('div', { class: 'row' },
+        h('div', { class: 'grow' }, h('div', { class: 't' }, 'All workflows'), h('div', { class: 's' }, `${usage(l.running, l.queued, l.max_steps)}${l.overridden ? ` · started with ${num(l.default_max_steps)}` : ''}`)),
+        meter(l.running, l.max_steps),
+        h('div', { class: 'actions' }, h('button', { class: 'btn small', type: 'button', 'data-focus': 'limit-all', onclick: () => this.limit(null) }, 'Change limit'))),
+      d.workflows.map((w) => h('div', { class: 'row' },
+        h('div', { class: 'grow' },
+          h('div', { class: 't' }, h('a', { href: `#/workflows/${w.name}` }, w.name), w.paused && h('span', { class: 'tag warn' }, 'Paused')),
+          h('div', { class: 's', title: w.paused ? `Paused ${new Date(w.paused_at).toLocaleString()} by ${w.paused_by}` : null }, `${usage(w.running, w.queued, w.max_steps)} · ${plural(w.active_runs, 'run')} in progress${w.paused ? ' · new runs are refused' : ''}`)),
+        meter(w.running, w.max_steps),
+        h('div', { class: 'actions' },
+          h('button', { class: 'btn small', type: 'button', 'data-focus': `limit-${w.name}`, onclick: () => this.limit(w) }, w.max_steps == null ? 'Set limit' : 'Change limit'),
+          w.paused
+            ? h('button', { class: 'btn small primary', type: 'button', 'data-focus': `pause-${w.name}`, onclick: () => act(() => api(`/admin/workflows/${encodeURIComponent(w.name)}/resume`, { method: 'POST' }), `${w.name} resumed`) }, 'Resume')
+            : h('button', { class: 'btn small', type: 'button', 'data-focus': `pause-${w.name}`, onclick: () => ask({
+              title: `Pause ${w.name}?`,
+              body: h('p', {}, `New runs of ${w.name} will be refused with an error that says it is paused, until someone resumes it. ${w.active_runs ? `${plural(w.active_runs, 'run')} already in progress will carry on.` : ''} The pause survives a restart.`),
+              confirm: 'Pause workflow',
+              run: async () => { await api(`/admin/workflows/${encodeURIComponent(w.name)}/pause`, { method: 'POST' }); toast(`${w.name} paused`); } }) }, 'Pause…')))),
+      !d.workflows.length && h('div', { class: 'empty' }, 'No workflows yet.'));
+  },
+
+  /** Asks for a new limit: for one workflow, or with none given for all of them together. */
+  limit(w) {
+    const l = this.data.limits, cur = w ? w.max_steps : l.max_steps;
+    const input = h('input', { type: 'number', min: 1, max: 10000, value: cur == null ? '' : String(cur), placeholder: w ? 'No limit' : `${l.default_max_steps} (start-up value)`, 'aria-label': 'Most steps at once' });
+    ask({
+      title: w ? `Limit for ${w.name}` : 'Limit for all workflows',
+      body: [
+        h('p', {}, w ? `The most steps of ${w.name} that may run at the same moment. ${w.running} running now.` : `The most steps that may run at the same moment, across every workflow. ${l.running} running now.`),
+        h('label', { class: 'field' }, 'Most steps at once', input),
+        h('p', { class: 'hint' }, `It takes effect at once, with no restart. Lowering it stops nothing: steps already running finish, and the rest wait their turn. ${w ? 'Leave it empty for no limit of its own.' : `Leave it empty to go back to the ${l.default_max_steps} the engine was started with.`}`)],
+      confirm: 'Save limit',
+      run: async () => {
+        const text = input.value.trim();
+        let max = null;
+        if (text !== '') {
+          max = Number(text);
+          if (!Number.isInteger(max) || max < 1 || max > 10000) throw new Error('Enter a whole number from 1 to 10,000, or leave it empty.');
+        }
+        await api('/admin/limits', { method: 'POST', body: w ? { workflow: w.name, max_steps: max } : { max_steps: max } });
+        toast(max == null ? (w ? `Limit removed for ${w.name}` : `Limit back to ${l.default_max_steps}`) : `Limit set to ${max}${w ? ` for ${w.name}` : ''}`);
+      } });
+    input.focus();
+    input.select();
+  },
+
+  drawBulk() {
+    const d = this.data, sel = $('#bulk-wf');
+    if (!d || !sel) return;
+    const names = d.workflows.map((w) => w.name);
+    if (!names.includes(this.bulkWf)) this.bulkWf = names[0] || '';
+    if ([...sel.options].map((o) => o.value).join('\n') !== names.join('\n')) sel.replaceChildren(...names.map((n) => h('option', { value: n }, n)));
+    if (sel.value !== this.bulkWf) sel.value = this.bulkWf;
+    const w = d.workflows.find((x) => x.name === this.bulkWf);
+    $('#bulk-body').replaceChildren(w
+      ? h('div', { class: 'bulk' },
+        h('div', { class: 'bulk-row' }, h('div', {}, h('b', {}, plural(w.failed_runs, 'failed run')), h('span', {}, 'Each continues from the step that failed; completed steps are not run again.')),
+          h('button', { class: 'btn', type: 'button', 'data-focus': 'bulk-retry', onclick: () => this.bulk('retry_failed') }, 'Retry failed…')),
+        h('div', { class: 'bulk-row' }, h('div', {}, h('b', {}, plural(w.waiting_runs, 'waiting run')), h('span', {}, 'Runs held up by a signal that has not come. Cancelling undoes their completed steps if the workflow undoes automatically.')),
+          h('button', { class: 'btn danger', type: 'button', 'data-focus': 'bulk-cancel', onclick: () => this.bulk('cancel_waiting') }, 'Cancel waiting…')))
+      : h('div', { class: 'muted' }, 'Save a workflow first.'));
+  },
+
+  /** Counts what the action would touch, shows the count, and only acts when that is confirmed. */
+  async bulk(action) {
+    const wf = this.bulkWf, retry = action === 'retry_failed';
+    let n;
+    try { n = (await api(`/admin/bulk?action=${action}&workflow=${encodeURIComponent(wf)}`)).count; }
+    catch (e) { if (e.message !== 'key needed') toast(e.message, true); return; }
+    if (!n) { ask({ title: retry ? 'No failed runs' : 'No waiting runs', body: h('p', {}, `No run of ${wf} is ${retry ? 'failed' : 'waiting for a signal'} right now, so there is nothing to do.`) }); return; }
+    ask({
+      title: retry ? `Retry ${plural(n, 'failed run')}?` : `Cancel ${plural(n, 'waiting run')}?`,
+      body: h('p', {}, retry
+        ? `${plural(n, 'run')} of ${wf} failed and will each be continued from the step that failed.`
+        : `${plural(n, 'run')} of ${wf} ${n === 1 ? 'is' : 'are'} waiting for a signal and will be cancelled. A cancelled run cannot be continued.`),
+      confirm: retry ? `Retry ${plural(n, 'run')}` : `Cancel ${plural(n, 'run')}`, danger: !retry, cancel: retry ? 'Cancel' : n === 1 ? 'Keep it' : 'Keep them',
+      run: async () => {
+        const r = await api('/admin/bulk', { method: 'POST', body: { action, workflow: wf } });
+        toast(`${retry ? 'Retried' : 'Cancelled'} ${plural(r.affected, 'run')} of ${wf}`);
+      } });
+  },
+
+  drawAudit(d) {
+    $('#audit-count').textContent = d.audit_total ? `${plural(d.audit_total, 'action')}, newest first` : '';
+    put($('#audit'), (d.audit.length ? d.audit.map((a) => h('div', { class: 'row' },
+      h('span', { class: `dot ${/pause|revoke|purge|cancel/.test(a.action) ? 's-WAITING' : 's-RUNNING'}` }),
+      h('div', { class: 'grow' }, h('div', { class: 't', title: a.text }, a.text), h('div', { class: 's' }, `by ${a.by}`)),
+      h('span', { class: 'when', title: new Date(a.ts).toLocaleString() }, ago(a.ts, d.now))))
+      : [h('div', { class: 'empty' }, h('b', {}, 'Nothing yet'), 'Every change made on this page is listed here, with who made it.')]),
+      d.audit_total > d.audit.length && h('div', { class: 'row muted' }, `Showing the newest ${d.audit.length}. GET /api/admin/audit?limit= returns more.`));
+  },
+
+  drawStatus(d) {
+    const s = d.status, r = d.recovery;
+    $('#status-sub').textContent = s.demo ? 'Sample data is on' : '';
+    const found = `${plural(r.workflows, 'workflow')} and ${plural(r.runs, 'run')} in the journal`
+      + (r.resumed_runs ? `; resumed ${r.resumed_runs} in progress${r.restarted_steps ? `, restarting ${plural(r.restarted_steps, 'step')} that had been cut off` : ''}` : '; nothing was in progress')
+      + (r.dropped_bytes ? `; dropped ${bytes(r.dropped_bytes)} of an unfinished write` : '')
+      + (r.paused ? '; the engine was paused, and stayed paused' : '');
+    $('#status').replaceChildren(h('dl', { class: 'kv wide' },
+      h('dt', {}, 'Version'), h('dd', {}, `Baton ${s.version}`),
+      h('dt', {}, 'Up for'), h('dd', {}, `${dur(s.uptime_ms)}, since ${new Date(s.started_at).toLocaleString()}`),
+      h('dt', {}, 'Java'), h('dd', {}, `${s.java_version}${s.java_vendor ? ` (${s.java_vendor})` : ''}`),
+      h('dt', {}, 'Machine'), h('dd', {}, `${s.os}, ${plural(s.processors, 'processor')}, process ${s.pid}`),
+      h('dt', {}, 'Worker threads'), h('dd', {}, `${num(s.step_threads)} in use of up to ${num(s.step_threads_max)} running at once. Each step has a virtual thread of its own; the process has ${num(s.jvm_threads)} ordinary threads.`),
+      h('dt', {}, 'Memory'), h('dd', {}, `${bytes(s.heap_used_bytes)} in use of at most ${bytes(s.heap_max_bytes)}`),
+      h('dt', {}, 'Last start found'), h('dd', {}, found)));
+  },
+
+  drawStorage(d) {
+    const st = d.storage;
+    $('#storage-sub').textContent = st.on_disk ? '' : 'In memory: nothing is written';
+    put($('#storage'),
+      h('dl', { class: 'kv wide' },
+        h('dt', {}, 'Journal size'), h('dd', {}, st.on_disk ? bytes(st.journal_bytes) : 'No file'),
+        h('dt', {}, 'Events'), h('dd', {}, `${num(st.events)} remembered${st.forgotten_events ? `, and ${num(st.forgotten_events)} from forgotten runs still in the file` : ''}`),
+        h('dt', {}, 'Oldest record'), h('dd', {}, st.oldest_ts ? `${new Date(st.oldest_ts).toLocaleString()} (${ago(st.oldest_ts, d.now)})` : 'None yet'),
+        h('dt', {}, 'Runs'), h('dd', {}, `${num(st.runs)} remembered, ${num(st.finished_runs)} of them finished. The last ${num(st.retained_runs_limit)} finished runs are kept.`),
+        st.on_disk && [h('dt', {}, 'File'), h('dd', { class: 'mono' }, st.path)]),
+      h('div', { class: 'ctl', style: 'margin-top:14px' },
+        h('p', {}, 'Compacting rewrites the journal without the events of runs that have been forgotten. It happens by itself when they are more than half the file.'),
+        h('button', { class: 'btn', type: 'button', 'data-focus': 'compact', disabled: !st.on_disk, onclick: () => act(async () => {
+          const r = await api('/admin/compact', { method: 'POST' });
+          toast(`Journal compacted: ${bytes(r.before_bytes)} to ${bytes(r.after_bytes)}`);
+        }) }, 'Compact now')));
+  },
+
+  async retention() {
+    const text = $('#ret-days').value.trim(), days = Number(text);
+    if (text === '' || !Number.isInteger(days) || days < 0 || days > 3650) { toast('Enter a whole number of days from 0 to 3650.', true); return; }
+    let p;
+    try { p = await api(`/admin/retention?days=${days}`); }
+    catch (e) { if (e.message !== 'key needed') toast(e.message, true); return; }
+    if (!p.count) { ask({ title: 'Nothing to delete', body: h('p', {}, `None of the ${plural(p.finished, 'finished run')} ${days === 0 ? 'is left' : `ended more than ${plural(days, 'day')} ago`}.`) }); return; }
+    ask({
+      title: `Delete ${plural(p.count, 'run')}?`,
+      body: h('p', {}, `${days === 0 ? (p.count === 1 ? 'The one finished run' : `All ${num(p.count)} finished runs`) : `${num(p.count)} of the ${plural(p.finished, 'finished run')} ended more than ${plural(days, 'day')} ago and`} will be deleted, with ${p.count === 1 ? 'its' : 'their'} steps, outputs and history. This cannot be undone. Runs in progress, and runs that finish from now on, are not touched.`),
+      confirm: `Delete ${plural(p.count, 'run')}`, danger: true,
+      run: async () => { const r = await api('/admin/retention', { method: 'POST', body: { days, before: p.before } }); toast(`Deleted ${plural(r.deleted, 'finished run')}`); } });
+  },
+
+  drawKeys(d) {
+    const a = d.access;
+    $('#key-state').replaceChildren(h('span', { class: `badge${a.key_required ? ' accent' : ''}` }, a.key_required ? 'Key required' : 'Open'));
+    $('#keys').replaceChildren(...(d.keys.length ? d.keys.map((k) => h('div', { class: 'row' },
+      h('div', { class: 'grow' }, h('div', { class: 't' }, k.name, a.you === k.name && h('span', { class: 'tag' }, 'This console')),
+        h('div', { class: 's' }, h('span', { class: 'mono' }, `${k.prefix}…`), ` · made ${ago(k.created_at, d.now)} by ${k.created_by}`)),
+      h('div', { class: 'actions' }, h('button', { class: 'btn small danger', type: 'button', 'data-focus': `revoke-${k.id}`, onclick: () => this.revoke(k) }, 'Revoke…'))))
+      : [h('div', { class: 'empty small' }, h('b', {}, a.start_up_key ? 'No access keys' : 'The API is open'),
+        a.start_up_key ? 'The API asks for the key the server was started with. Keys made here work beside it, one for each person or system.'
+          : 'Anyone who can reach this address can use the API and this console. Create a key and every call will need one.')]));
+  },
+
+  async createKey() {
+    const input = $('#key-name'), name = input.value.trim(), d = this.data;
+    if (!name) { toast('Give the key a name first: who or what will use it.', true); input.focus(); return; }
+    let made;
+    try { made = await api('/admin/keys', { method: 'POST', body: { name } }); }
+    catch (e) { if (e.message !== 'key needed') toast(e.message, true); return; }
+    input.value = '';
+    // The first key closes the API, this console included, so the console starts using it straight away.
+    const first = d && !d.access.key_required;
+    if (first) { state.key = made.key; sessionStorage.setItem('baton-key', made.key); }
+    const copy = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+      try { await navigator.clipboard.writeText(made.key); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select it and copy'; }
+    } }, 'Copy');
+    ask({
+      title: `Key for ${made.name}`,
+      body: [
+        h('p', {}, 'Copy it now. It is not stored anywhere and cannot be shown again; only its fingerprint is kept.'),
+        h('div', { class: 'secret' }, h('code', { id: 'new-key' }, made.key), copy),
+        h('p', { class: 'hint' }, `Send it as "Authorization: Bearer ${made.prefix}…".${first ? ' From now on every call to the API needs a key. This console has signed in with this one for this tab.' : ''}`)],
+      cancel: 'Done' });
+    refresh(0);
+  },
+
+  revoke(k) {
+    const d = this.data, last = d.keys.length === 1, mine = d.access.you === k.name;
+    ask({
+      title: `Revoke ${k.name}?`,
+      body: h('p', {}, `Anything using this key is refused from the next call on. This cannot be undone; make a new key instead.${mine && !last ? ' This console is signed in with it, so you will be asked for another key.' : ''}${last ? (d.access.start_up_key ? ' It is the last access key; the key the server was started with still works.' : ' It is the last key, so the API will be open to anyone who can reach it.') : ''}`),
+      confirm: 'Revoke key', danger: true,
+      run: async () => { await api(`/admin/keys/${encodeURIComponent(k.id)}`, { method: 'DELETE' }); toast(`${k.name} revoked`); } });
+  },
+};
+
 // ---------------------------------------------------------------- shell
 
 function showGate(wrong) {
@@ -736,7 +1036,7 @@ function showGate(wrong) {
   const input = h('input', { type: 'password', placeholder: 'Key', autocomplete: 'off', 'aria-label': 'Key' });
   const go = (e) => { e.preventDefault(); state.key = input.value; sessionStorage.setItem('baton-key', state.key); route(); };
   $('#main').replaceChildren(h('form', { class: 'card gate', onsubmit: go },
-    h('h1', {}, 'This engine needs a key'), h('p', { class: 'muted', style: 'margin:0' }, 'Enter the value the server was started with (--key). It is kept for this browser tab only.'),
+    h('h1', {}, 'This engine needs a key'), h('p', { class: 'muted', style: 'margin:0' }, 'Enter an access key made on the Admin page, or the value the server was started with (--key). It is kept for this browser tab only.'),
     wrong && state.key ? h('div', { class: 'err' }, 'That key was not accepted.') : null, input, h('button', { class: 'btn primary', type: 'submit' }, 'Continue')));
   input.focus();
 }
@@ -748,9 +1048,10 @@ function route() {
   let page = Overview, arg;
   if (parts[0] === 'runs') { page = parts[1] ? RunPage : Runs; arg = parts[1]; }
   else if (parts[0] === 'workflows') { page = parts[1] === 'new' ? Editor : parts[1] ? WorkflowPage : Workflows; arg = parts[1]; }
+  else if (parts[0] === 'admin') page = Admin;
   if (state.page && state.page.unmount) state.page.unmount();
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.r === (parts[0] || 'overview')));
-  document.title = `${parts[0] === 'runs' ? (arg || 'Runs') : parts[0] === 'workflows' ? (arg && arg !== 'new' ? arg : 'Workflows') : 'Overview'} · Baton`;
+  document.title = `${parts[0] === 'runs' ? (arg || 'Runs') : parts[0] === 'workflows' ? (arg && arg !== 'new' ? arg : 'Workflows') : parts[0] === 'admin' ? 'Admin' : 'Overview'} · Baton`;
   if (tipEl) tipEl.hidden = true;
   state.page = page;
   page.mount($('#main'), params, arg);

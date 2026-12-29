@@ -460,6 +460,22 @@ class AdminTest {
     }
   }
 
+  @Test void deletingAfterAPreviewRemovesWhatWasCountedAndNotWhatFinishedSince() throws Exception {
+    try (Engine e = new Engine(null, 8, 1000, null)) {
+      e.saveWorkflow(Json.parse(ECHO));
+      for (int i = 0; i < 4; i++) await(e, start(e, "w"), "COMPLETED");
+      JsonNode preview = e.purgePreview(0);
+      assertEquals(4, preview.get("count").asInt());
+      Thread.sleep(5);
+      String later = start(e, "w");
+      await(e, later, "COMPLETED");
+      assertThrows(IllegalArgumentException.class, () -> e.purge(0, System.currentTimeMillis() + 60_000, "ada"));
+      assertEquals(4, e.purge(0, preview.get("before").asLong(), "ada").get("deleted").asInt());
+      assertEquals("COMPLETED", e.run(later).get("status").asText());
+      assertEquals(1, e.listRuns(null, null, null, 500).get("total").asInt());
+    }
+  }
+
   @Test void compactingOnRequestShrinksTheJournalAndIsRecorded() throws Exception {
     try (Engine e = new Engine(dir, 8, 3, null)) {
       e.saveWorkflow(Json.parse(ECHO));

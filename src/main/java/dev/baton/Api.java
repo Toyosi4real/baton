@@ -202,8 +202,10 @@ public final class Api implements AutoCloseable {
       }
       if (m.equals("POST")) {
         JsonNode b = body(x);
-        if (!b.isObject() || !b.path("days").isInt()) throw new IllegalArgumentException("send {\"days\": 30} to delete finished runs older than 30 days");
-        json(x, 200, engine.purge(b.get("days").intValue(), who));
+        JsonNode asOf = b.get("before");
+        if (!b.isObject() || !b.path("days").isInt() || (asOf != null && !asOf.isNull() && !asOf.isIntegralNumber()))
+          throw new IllegalArgumentException("send {\"days\": 30} to delete finished runs older than 30 days; add the \"before\" a preview returned to delete exactly what it counted");
+        json(x, 200, engine.purge(b.get("days").intValue(), asOf == null || asOf.isNull() ? null : asOf.longValue(), who));
         return;
       }
     }
@@ -241,7 +243,8 @@ public final class Api implements AutoCloseable {
     OutputStream out = x.getResponseBody();
     long seen = -1;
     try {
-      while (!stopping) {
+      // A stream opened with a key ends when that key is revoked, like any other use of it.
+      while (!stopping && caller(x) != null) {
         long v = engine.awaitChange(seen, 15_000);
         out.write((v == seen ? ": keep-alive\n\n" : "data: {\"v\":" + v + "}\n\n").getBytes(StandardCharsets.UTF_8));
         out.flush();

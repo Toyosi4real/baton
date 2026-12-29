@@ -91,4 +91,20 @@ class AccessKeyApiTest {
       assertEquals(4, call("GET", "/api/admin/audit", null, null).body().get("audit").size());
     }
   }
+
+  @Test void anEventStreamOpenedWithAKeyEndsWhenTheKeyIsRevoked() throws Exception {
+    try (Engine engine = new Engine(null, 8, 100, null); Api api = new Api(engine, "127.0.0.1", 0, null, false, "test")) {
+      base = "http://127.0.0.1:" + api.port();
+      JsonNode watcher = call("POST", "/api/admin/keys", "{\"name\":\"watcher\"}", null).body();
+      String admin = call("POST", "/api/admin/keys", "{\"name\":\"admin\"}", watcher.get("key").asText()).body().get("key").asText();
+      HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/events")).header("Authorization", "Bearer " + watcher.get("key").asText()).build();
+      HttpResponse<java.io.InputStream> stream = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
+      assertEquals(200, stream.statusCode());
+      assertEquals(200, call("DELETE", "/api/admin/keys/" + watcher.get("id").asText(), null, admin).status());
+      java.util.concurrent.CompletableFuture<Integer> rest = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+        try (java.io.InputStream in = stream.body()) { return in.readAllBytes().length; } catch (java.io.IOException e) { return -1; }
+      });
+      assertTrue(rest.get(5, java.util.concurrent.TimeUnit.SECONDS) > 0, "the stream should say something changed and then end");
+    }
+  }
 }
