@@ -25,6 +25,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
 - **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, or a step reads the output of a step that is not certain to have finished first.
 - **Console.** Live overview, searchable run list, and for each run a step graph, a timeline of every attempt, the event history, and each step's parameters and output. When a run is undone, the graph numbers the steps in the order they were undone and the page lists every undo and each of its attempts. Approve, reject, cancel, retry, undo and resume from the page. Light and dark, and usable on a phone.
+- **Admin.** Pause and resume the whole engine or one workflow, change how many steps may run at once (overall and per workflow) without a restart, delete old finished runs, compact the journal, retry every failed run or cancel every waiting run of a workflow, and create and revoke API keys. Everything set here survives a restart, and every action is kept in an audit trail. See [Admin](#admin).
 
 ![One run: step graph, a timeline of each attempt including retries, and the event history](docs/run.png)
 
@@ -144,6 +145,37 @@ A run started with a key keeps that key after it is undone, so a new run needs a
 
 `--demo` includes this as `order-checkout`: about a quarter of its runs cannot get a courier and are undone, some after a refund that needs a few attempts, and a few get stuck on the refund until someone resumes them.
 
+## Admin
+
+The console's Admin page, and the `/api/admin` calls behind it, change how a running engine behaves. Nothing here needs a restart, and everything here survives one.
+
+**Pausing**
+
+- **The engine.** While it is paused nothing new starts: no step, no retry, no undo. Steps that are already running finish and their results are recorded. Signals are still accepted, timers still run out, and new runs are still accepted; they wait. Resuming starts everything that became ready in the meantime. An engine stopped while paused is still paused when it starts again, and the steps that were cut off by the stop wait for the resume too.
+- **One workflow.** New runs of a paused workflow are refused with `409` and a message that says it is paused. Runs of it that had already started carry on, and so do other workflows. A start that repeats a key already used still returns its run.
+
+**Limits**
+
+`--workers` is the number of steps that may run at the same moment when the engine starts. The Admin page can change that number, and give any workflow a smaller number of its own, while the engine runs. Raising a limit lets waiting steps in at once. Lowering one stops nothing: the steps already running finish, and the rest wait until the number running has dropped below it. The page shows, for the engine and for each workflow, how many steps are running and how many are waiting for a place.
+
+**Journal and storage**
+
+The page shows the size of the journal, how many events it holds, and the oldest record. *Compact now* rewrites the journal without the events of runs that have been forgotten, which otherwise happens by itself once they are more than half the file. *Retention* deletes finished runs older than a number of days: it first shows how many runs that is, and deletes exactly those when confirmed, not the ones that finished while the number was on the screen. Runs in progress are never deleted.
+
+**Bulk actions**
+
+For one workflow: retry every failed run from the step that failed, or cancel every run that is waiting for a signal. Each shows how many runs it would touch and asks before doing anything.
+
+**Access keys**
+
+A key is made on the Admin page with a name saying who or what it is for. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call to the API needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up keeps working beside these, which is also the way back in if every key has been lost.
+
+**Status and audit trail**
+
+Status shows the version, how long the engine has been up, the Java version, the machine, how many steps are running out of how many may, memory, and what the last start found in the journal: how many runs it resumed and how many steps it had to restart. The audit trail lists every action taken on this page or through `/api/admin`, newest first, with the time and the name of the key that made it. The newest 2,000 are kept.
+
+**How it stays set.** A pause, a limit, a key and a deletion are events in the same journal as everything else, written before they take effect and applied by the same code when the journal is read again. When the journal is compacted, the settings are written once as they stand and the actions that led to them are kept as the audit trail.
+
 ## Your own step types
 
 Your own step types are Java lambdas, registered when the engine is created:
@@ -182,7 +214,31 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `GET /api/events` | Server-sent stream that says when something changed |
 | `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
-Errors are `{"error": "..."}` with 400, 401, 404, 409, 413 or 500. With `--key`, every call except `/api/meta` needs `Authorization: Bearer <key>`.
+Errors are `{"error": "..."}` with 400, 401, 404, 409, 413 or 500. With `--key`, or once an access key has been created, every call except `/api/meta` needs `Authorization: Bearer <key>`.
+
+The calls behind the Admin page:
+
+```bash
+curl -X POST localhost:7800/api/admin/engine/pause
+curl localhost:7800/api/admin/limits -d '{"workflow": "order-checkout", "max_steps": 4}'
+curl 'localhost:7800/api/admin/retention?days=30'
+curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline"}'
+```
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/admin` | Everything the Admin page shows: pause state, limits and what is in use, storage, keys, status, the newest 100 audit entries |
+| `POST /api/admin/engine/pause` `…/resume` | Pause or resume the whole engine. 409 if it is already in that state |
+| `POST /api/admin/workflows/{name}/pause` `…/resume` | Refuse new runs of one workflow, or accept them again |
+| `GET` `POST /api/admin/limits` | Limits and current use. `{"max_steps": 32}` sets the limit for all workflows, `{"workflow": "name", "max_steps": 4}` for one. `null` removes a workflow's limit, or goes back to the start-up value |
+| `POST /api/admin/compact` | Rewrite the journal now. Answers with its size before and after |
+| `GET /api/admin/retention?days=N` | How many finished runs are older than N days, and the moment (`before`) the count was taken. 0 means every finished run |
+| `POST /api/admin/retention` | `{"days": N}` deletes them. Add the `before` from the count to delete exactly what was counted |
+| `GET /api/admin/bulk?action=&workflow=` | How many runs `retry_failed` or `cancel_waiting` would act on |
+| `POST /api/admin/bulk` | `{"action": "retry_failed", "workflow": "name"}`, or `cancel_waiting`. Answers with how many runs it acted on |
+| `GET` `POST /api/admin/keys` | List keys (name, first characters, when and by whom; never the key). `{"name": "..."}` creates one and answers with the key, once |
+| `DELETE /api/admin/keys/{id}` | Revoke a key |
+| `GET /api/admin/audit?limit=` | The audit trail, newest first, up to 2,000 entries |
 
 ## What "durable" means here
 
@@ -195,6 +251,8 @@ The journal is a file of records, each `[length][crc32][payload]`. A record cut 
 The same holds while a run is being undone. A restart in the middle carries on with the undo it had reached: undos whose result is in the journal are not run again, the one that was cut off is, and the ones not yet started still happen, in the order first recorded.
 
 Finished runs beyond `--retain` are forgotten, oldest first, and the journal is rewritten without them once they make up more than half of it.
+
+What an administrator sets is durable in the same way. Each action is one `admin` event, written before it takes effect. Deleting old runs is one too, so the runs stay deleted even if the process stops before the journal has been rewritten without them.
 
 ## Measured
 
@@ -213,16 +271,19 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-73 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+94 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
+
+Every Admin control has tests, and each is checked across a restart by closing the engine and opening a new one on the same folder: a paused engine is still paused and starts nothing, not even the step the stop cut off, until it is resumed; a paused workflow still refuses runs; limits still hold; keys still work and revoked ones still do not; deleted runs do not come back; and the audit trail is intact, also after the journal has been compacted. Limits are tested under load, with runs started from several threads at once and the number of steps running at the same moment recorded, overall and per workflow, before and after each change. The key tests read the journal file and check that no key is in it.
 
 ## Layout
 
 ```
 src/main/java/dev/baton/
-  Engine.java     runs, events, scheduling, recovery, views
+  Engine.java     runs, events, scheduling, recovery, administration, views
   Journal.java    checksummed append-only log
+  Slots.java      limits on steps running at once
   Defs.java       reading and validating workflow definitions
   Expr.java       the condition language
   Template.java   {{placeholders}}
@@ -241,7 +302,9 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - Workflows are fixed graphs: no loops, and no fan-out over a list whose length is only known at run time.
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
 - An `http` step can call any address the server can reach, including internal ones. Only let trusted people save workflows.
-- The key is one shared secret sent in clear text; put TLS in front for anything beyond a private network.
+- Keys are sent in clear text; put TLS in front for anything beyond a private network. Every key can do everything, the Admin page included; there are no roles.
+- Until a key exists (or `--key` is given), anyone who can reach the port can use the API, and can create the first key. The server listens on 127.0.0.1 unless told otherwise.
+- Pausing a workflow refuses new runs of it; it does not hold back the runs already started. Pausing the engine does.
 
 ## Licence
 
