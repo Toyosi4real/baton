@@ -1,0 +1,33 @@
+{
+  "name": "order-checkout",
+  "description": "Reserve stock, charge the card, then book a courier. If the courier cannot be booked, the points are taken back, the card refunded and the stock released.",
+  "example_input": {"order_id": "C2087", "total": 129.9, "items": 2, "warehouse": "Leeds", "courier_failure_rate": 1, "refund_outage_attempts": 1},
+  "steps": [
+    {"id": "reserve-stock", "type": "simulate",
+     "retry": {"max_attempts": 3, "backoff_ms": 500},
+     "params": {"latency_ms": [150, 600], "fail_rate": 0.05, "error": "warehouse API timed out",
+                "output": {"reservation": "rsv_{{input.order_id}}", "warehouse": "{{input.warehouse}}", "items": "{{input.items}}"}},
+     "undo": {"type": "simulate",
+              "retry": {"max_attempts": 3, "backoff_ms": 600},
+              "params": {"latency_ms": [150, 500],
+                         "output": {"released": "{{steps.reserve-stock.output.reservation}}", "items": "{{steps.reserve-stock.output.items}}"}}}},
+    {"id": "charge-card", "type": "simulate", "needs": ["reserve-stock"], "timeout_ms": 5000,
+     "retry": {"max_attempts": 4, "backoff_ms": 800, "multiplier": 2},
+     "params": {"latency_ms": [300, 1000], "fail_rate": 0.15, "error": "payment provider returned 503",
+                "output": {"charge_id": "ch_{{input.order_id}}", "amount": "{{input.total}}"}},
+     "undo": {"type": "simulate", "timeout_ms": 5000,
+              "retry": {"max_attempts": 3, "backoff_ms": 900, "multiplier": 2},
+              "params": {"latency_ms": [300, 900], "fail_first": "{{input.refund_outage_attempts}}", "error": "refund API returned 502",
+                         "output": {"refunded": "{{steps.charge-card.output.amount}}", "charge_id": "{{steps.charge-card.output.charge_id}}"}}}},
+    {"id": "award-points", "type": "simulate", "needs": ["charge-card"],
+     "params": {"latency_ms": [80, 250], "output": {"points": "{{input.items}}", "ledger": "pts_{{input.order_id}}"}},
+     "undo": {"type": "simulate",
+              "params": {"latency_ms": [80, 250], "output": {"revoked": "{{steps.award-points.output.ledger}}"}}}},
+    {"id": "book-courier", "type": "simulate", "needs": ["charge-card"],
+     "retry": {"max_attempts": 2, "backoff_ms": 700},
+     "params": {"latency_ms": [500, 1300], "fail_rate": "{{input.courier_failure_rate}}", "error": "no courier covers this postcode",
+                "output": {"tracking": "TRK-{{input.order_id}}", "from": "{{steps.reserve-stock.output.warehouse}}"}}},
+    {"id": "send-confirmation", "type": "simulate", "needs": ["book-courier", "award-points"],
+     "params": {"latency_ms": [100, 300], "output": {"sent": true, "tracking": "{{steps.book-courier.output.tracking}}"}}}
+  ]
+}

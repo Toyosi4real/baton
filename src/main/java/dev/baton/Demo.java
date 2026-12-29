@@ -12,7 +12,7 @@ import java.util.concurrent.ThreadLocalRandom;
 final class Demo {
   private Demo() {}
 
-  static final List<String> WORKFLOWS = List.of("order-fulfilment", "document-ingest", "trial-reminder", "uptime-probe");
+  static final List<String> WORKFLOWS = List.of("order-fulfilment", "order-checkout", "document-ingest", "trial-reminder", "uptime-probe");
 
   static void install(Engine engine) throws IOException {
     for (String name : WORKFLOWS) {
@@ -29,7 +29,7 @@ final class Demo {
       "pricing-2027.xlsx", "security-policy.pdf", "release-notes-9.2.md", "customer-interview-33.txt"};
   private static final String[] PLANS = {"starter", "team", "business"};
 
-  /** Starts a run every second or two and plays the part of the person who approves large orders. */
+  /** Starts a run every second or two and plays the part of the person who approves large orders and restarts stuck undos. */
   static Thread start(Engine engine, int port) {
     Thread t = new Thread(() -> {
       ThreadLocalRandom rnd = ThreadLocalRandom.current();
@@ -40,7 +40,15 @@ final class Demo {
           ObjectNode input = Json.obj();
           int pick = rnd.nextInt(100);
           String wf;
-          if (pick < 45) {
+          if (pick < 22) {
+            // Some checkouts cannot get a courier, so what they did is undone; now and then the refund is down too.
+            wf = "order-checkout";
+            boolean noCourier = rnd.nextInt(100) < 28;
+            input.put("order_id", "C" + (++n)).put("total", Math.round((15 + rnd.nextDouble() * 300) * 100) / 100.0)
+                .put("items", 1 + rnd.nextInt(4)).put("warehouse", WAREHOUSES[rnd.nextInt(WAREHOUSES.length)])
+                .put("courier_failure_rate", noCourier ? 1 : 0.03)
+                .put("refund_outage_attempts", rnd.nextInt(100) < 12 ? 4 : rnd.nextInt(100) < 40 ? 1 : 0);
+          } else if (pick < 50) {
             wf = "order-fulfilment";
             int items = 1 + rnd.nextInt(6);
             input.put("order_id", "A" + (++n)).put("total", Math.round((20 + rnd.nextDouble() * rnd.nextDouble() * 900) * 100) / 100.0)
@@ -60,6 +68,12 @@ final class Demo {
           // Approve or reject most waiting orders after a few seconds; leave some for whoever is watching.
           long now = System.currentTimeMillis();
           int left = 0;
+          // Carry on most undoings that got stuck, as the person on call would; leave some for whoever is watching.
+          for (JsonNode r : engine.listRuns("COMPENSATION_FAILED", "order-checkout", null, 50).get("runs")) {
+            String id = r.get("id").asText();
+            if (Math.floorMod(id.hashCode(), 3) == 0 || now - r.get("ended_at").asLong() < 20_000) continue;
+            try { engine.retry(id); } catch (Engine.Conflict | Engine.NotFound gone) { /* someone else did */ }
+          }
           for (JsonNode w : engine.waiting()) {
             if (!w.get("signal").asText().equals("approve")) continue;
             long age = now - w.get("since").asLong();

@@ -132,6 +132,57 @@ class ApiTest {
     assertEquals(413, post("/api/workflows", "{\"name\":\"" + "x".repeat(1_100_000) + "\"}").status());
   }
 
+  @Test void undoingARunOverHttp() throws Exception {
+    String def = """
+        {"name":"booking","steps":[
+          {"id":"hold","type":"transform","params":{"output":{"ref":"H-{{input.n}}"}},
+           "undo":{"type":"transform","params":{"output":{"released":"{{steps.hold.output.ref}}"}}}},
+          {"id":"ask","type":"wait","needs":["hold"],"params":{"signal":"go"}},
+          {"id":"pay","type":"simulate","needs":["ask"],"params":{"fatal":true,"error":"card declined"}}]}""";
+    Res saved = post("/api/workflows", def);
+    assertEquals(201, saved.status());
+    assertEquals("automatic", saved.body().get("compensation").asText());
+    assertEquals("transform", saved.body().get("steps").get(0).get("undo").get("type").asText());
+    assertEquals(400, post("/api/workflows/validate", def.replace("steps.hold.output.ref", "steps.pay.output.ref")).status());
+
+    // A failure undoes what was done.
+    String failed = post("/api/workflows/booking/runs", "{\"input\":{\"n\":1}}").body().get("id").asText();
+    assertEquals(200, post("/api/runs/" + failed + "/signal", "{\"name\":\"go\"}").status());
+    JsonNode r = awaitRun(failed, "COMPENSATED");
+    assertEquals("step 'pay' failed: card declined", r.get("error").asText());
+    assertEquals("H-1", r.get("steps").get(0).get("undo_state").get("output").get("released").asText());
+    assertEquals("COMPLETED", r.get("undo_progress").get(0).asText());
+    assertTrue(r.get("undo_progress").get(1).isNull());
+    assertEquals(409, post("/api/runs/" + failed + "/retry", null).status());
+    assertEquals(409, post("/api/runs/" + failed + "/compensate", null).status());
+    assertEquals(409, post("/api/runs/" + failed + "/cancel", null).status());
+
+    // A cancel can leave things as they are, and the undo can be asked for afterwards.
+    String kept = post("/api/workflows/booking/runs", "{\"input\":{\"n\":2}}").body().get("id").asText();
+    assertEquals(409, post("/api/runs/" + kept + "/compensate", null).status());
+    assertEquals(400, post("/api/runs/" + kept + "/cancel", "{\"undo\":\"no\"}").status());
+    assertEquals(400, post("/api/runs/" + kept + "/cancel", "[]").status());
+    Res cancelled = post("/api/runs/" + kept + "/cancel", "{\"undo\":false}");
+    assertEquals("CANCELLED", cancelled.body().get("status").asText());
+    assertTrue(get("/api/runs/" + kept).body().get("can_undo").asBoolean());
+    assertEquals(200, post("/api/runs/" + kept + "/compensate", null).status());
+    r = awaitRun(kept, "COMPENSATED");
+    assertEquals("CANCELLED", r.get("compensation").get("reason").asText());
+
+    // With nothing sent, a cancel undoes.
+    String dropped = post("/api/workflows/booking/runs", "{\"input\":{\"n\":3}}").body().get("id").asText();
+    assertEquals(200, post("/api/runs/" + dropped + "/cancel", null).status());
+    awaitRun(dropped, "COMPENSATED");
+
+    JsonNode list = get("/api/runs?status=compensated").body();
+    assertEquals(3, list.get("runs").size());
+    assertEquals(3, list.get("counts").get("COMPENSATED").asInt());
+    assertEquals(3, get("/api/runs?status=running,compensated").body().get("runs").size());
+    assertEquals(0, get("/api/runs?status=compensation_failed").body().get("runs").size());
+    assertEquals(400, get("/api/runs?status=compensated,sideways").status());
+    assertEquals(3, get("/api/stats").body().get("totals").get("compensated").asInt());
+  }
+
   @Test void aBodyThatIsNotJsonIsRefusedWithWhereItWentWrong() throws Exception {
     String cut = post("/api/workflows", "{\"name\":\"w\",\n \"steps\":[1,").body().get("error").asText();
     assertTrue(cut.startsWith("not valid JSON: ") && cut.endsWith("(line 2, column 13)"), cut);

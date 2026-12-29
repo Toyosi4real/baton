@@ -31,10 +31,22 @@ public final class Defs {
     }
   }
 
-  public record Step(String id, String type, List<String> needs, JsonNode params, Retry retry, long timeoutMs,
-                     String when, Expr.Node cond) {}
+  /** How to reverse a step that completed, should the run later fail or be cancelled. */
+  public record Undo(String type, JsonNode params, Retry retry, long timeoutMs) {}
 
-  public record Workflow(String name, int version, String description, List<Step> steps, ObjectNode raw) {
+  public record Step(String id, String type, List<String> needs, JsonNode params, Retry retry, long timeoutMs,
+                     String when, Expr.Node cond, Undo undo) {}
+
+  /**
+   * @param autoCompensate whether a run that fails or is cancelled undoes its completed steps by itself,
+   *                       rather than stopping and leaving that to a person
+   */
+  public record Workflow(String name, int version, String description, List<Step> steps, ObjectNode raw, boolean autoCompensate) {
+    public boolean hasUndo() {
+      for (Step s : steps) if (s.undo() != null) return true;
+      return false;
+    }
+
     public Step step(String id) {
       for (Step s : steps) if (s.id().equals(id)) return s;
       return null;
@@ -119,7 +131,10 @@ public final class Defs {
       } else if (s.has("when") && !s.get("when").isNull() && !s.get("when").isTextual()) {
         throw new Invalid("step '" + id + "': 'when' must be text such as \"input.total > 400\"");
       }
-      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id), timeout, when, cond));
+      // A definition saved before steps could be undone may hold anything under "undo"; it was ignored then and still is.
+      Undo undo = null;
+      try { undo = undo(s.get("undo"), id, type, handlers, checkParams); } catch (Invalid e) { if (checkParams) throw e; }
+      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id), timeout, when, cond, undo));
     }
 
     for (Step s : byId.values())
@@ -168,8 +183,65 @@ public final class Defs {
       }
     }
 
+    // An undo runs after its step completed, so it can read that step and whatever was certain to finish before it.
+    for (Step s : byId.values()) {
+      if (s.undo() == null || !checkParams) continue;
+      List<List<String>> refs = new ArrayList<>();
+      Template.refs(s.undo().params(), refs);
+      Set<String> anc = ancestors(s.id(), byId, before);
+      for (List<String> r : refs) {
+        String shown = String.join(".", r);
+        String who = "the undo of step '" + s.id() + "'";
+        switch (r.get(0)) {
+          case "input", "run" -> { }
+          case "steps" -> {
+            if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
+              throw new Invalid(who + " reads '" + shown + "'; use steps.ID.output or steps.ID.status");
+            if (!byId.containsKey(r.get(1))) throw new Invalid(who + " reads '" + shown + "', but there is no step '" + r.get(1) + "'");
+            if (!r.get(1).equals(s.id()) && !anc.contains(r.get(1)))
+              throw new Invalid(who + " reads '" + shown + "', but '" + r.get(1) + "' is not certain to have finished before '" + s.id()
+                  + "'; an undo can read its own step and the steps that one needs");
+          }
+          default -> throw new Invalid(who + " reads '" + shown + "'; a path starts with input, steps or run");
+        }
+      }
+    }
+
+    boolean auto = true;
+    JsonNode mode = j.get("compensation");
+    if (mode != null && !mode.isNull()) {
+      if (checkParams && (!mode.isTextual() || !(mode.textValue().equals("automatic") || mode.textValue().equals("manual"))))
+        throw new Invalid("'compensation' must be \"automatic\" or \"manual\"");
+      auto = !mode.asText().equals("manual");
+      if (checkParams && byId.values().stream().noneMatch(s -> s.undo() != null))
+        throw new Invalid("'compensation' is set, but no step has an 'undo'");
+    }
+
     String description = j.path("description").isTextual() ? j.get("description").textValue() : "";
-    return new Workflow(name, version, description, List.copyOf(byId.values()), (ObjectNode) j.deepCopy());
+    return new Workflow(name, version, description, List.copyOf(byId.values()), (ObjectNode) j.deepCopy(), auto);
+  }
+
+  private static Undo undo(JsonNode u, String id, String stepType, Map<String, Steps.Handler> handlers, boolean checkParams) {
+    if (u == null || u.isNull()) return null;
+    String who = "step '" + id + "': ";
+    if (!u.isObject()) throw new Invalid(who + "'undo' must be an object with a 'type' and 'params', like a step");
+    if (stepType.equals("sleep")) throw new Invalid(who + "a sleep step changes nothing, so it cannot have an 'undo'");
+    if (stepType.equals("wait")) throw new Invalid(who + "a wait step changes nothing, so it cannot have an 'undo'; put the undo on the step that acts on the signal");
+    for (String field : List.of("needs", "when", "undo", "id"))
+      if (u.has(field)) throw new Invalid(who + "an undo cannot have '" + field + "'; it runs only when its step completed and the run is being undone");
+    String type = u.path("type").asText("");
+    if (type.isBlank()) throw new Invalid(who + "the undo needs a 'type' such as http or transform");
+    if (Steps.NATIVE.contains(type)) throw new Invalid(who + "an undo cannot be a " + type + "; it has to do something, such as an http call");
+    if (!handlers.containsKey(type))
+      throw new Invalid(who + "the undo has unknown type '" + type + "'; known types: " + String.join(", ", handlers.keySet().stream().sorted().toList()));
+    JsonNode params = u.get("params");
+    if (params == null || params.isNull()) params = Json.obj();
+    if (!params.isObject()) throw new Invalid(who + "the undo's 'params' must be an object");
+    if (checkParams) {
+      try { handlers.get(type).validate(params); }
+      catch (IllegalArgumentException e) { throw new Invalid(who + "undo: " + e.getMessage()); }
+    }
+    return new Undo(type, params, retry(u.get("retry"), id), longField(u, "timeout_ms", 0, 0, MAX_WAIT_MS, id));
   }
 
   private static Set<String> ancestors(String id, Map<String, Step> byId, Map<String, Set<String>> memo) {

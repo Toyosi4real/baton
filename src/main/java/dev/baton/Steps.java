@@ -26,9 +26,14 @@ public final class Steps {
   }
 
   /** What a handler is given: the step's parameters with placeholders already filled in. */
-  public record Ctx(String runId, String stepId, int attempt, JsonNode params) {
-    /** The same for every attempt of this step in this run, so the receiver can ignore repeats. */
-    public String idempotencyKey() { return runId + "/" + stepId; }
+  public record Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo) {
+    public Ctx(String runId, String stepId, int attempt, JsonNode params) { this(runId, stepId, attempt, params, false); }
+
+    /**
+     * The same for every attempt of this step in this run, so the receiver can ignore repeats.
+     * A step's undo has a key of its own, different from the step's.
+     */
+    public String idempotencyKey() { return runId + "/" + stepId + (undo ? "/undo" : ""); }
   }
 
   public interface Handler {

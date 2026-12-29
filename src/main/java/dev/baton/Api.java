@@ -115,8 +115,9 @@ public final class Api implements AutoCloseable {
         String status = q.get("status");
         if (status != null && !status.isBlank()) {
           status = status.toUpperCase(Locale.ROOT);
-          if (!java.util.Set.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED").contains(status))
-            throw new IllegalArgumentException("'status' must be running, waiting, completed, failed or cancelled");
+          for (String one : status.split(",", -1))
+            if (!java.util.Set.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED", "COMPENSATING", "COMPENSATED", "COMPENSATION_FAILED").contains(one))
+              throw new IllegalArgumentException("'status' must be running, waiting, completed, failed, cancelled, compensating, compensated or compensation_failed, or several of them separated by commas");
         }
         json(x, 200, engine.listRuns(status, q.get("workflow"), q.get("q"), limit));
         return;
@@ -124,7 +125,15 @@ public final class Api implements AutoCloseable {
       if (p.length == 2 && m.equals("GET")) { json(x, 200, engine.run(p[1])); return; }
       if (p.length == 3 && m.equals("POST")) {
         switch (p[2]) {
-          case "cancel" -> { json(x, 200, engine.cancel(p[1])); return; }
+          case "cancel" -> {
+            JsonNode b = optionalBody(x);
+            JsonNode undo = b.isObject() ? b.get("undo") : null;
+            if (!b.isObject() || (undo != null && !undo.isNull() && !undo.isBoolean()))
+              throw new IllegalArgumentException("send nothing, or {\"undo\": true} or {\"undo\": false}");
+            json(x, 200, engine.cancel(p[1], undo == null || undo.isNull() ? null : undo.booleanValue()));
+            return;
+          }
+          case "compensate" -> { json(x, 200, engine.compensate(p[1])); return; }
           case "retry" -> { json(x, 200, engine.retry(p[1])); return; }
           case "signal" -> {
             JsonNode b = body(x);

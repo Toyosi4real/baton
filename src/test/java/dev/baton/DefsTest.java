@@ -135,4 +135,72 @@ class DefsTest {
     assertTrue(out.get("gone").isNull());
     assertEquals(7, out.get("plain").asInt());
   }
+
+  @Test void readsAnUndo() {
+    Defs.Workflow w = parse("""
+        {"name":"w","steps":[
+          {"id":"a","type":"simulate"},
+          {"id":"b","type":"simulate","needs":["a"],
+           "undo":{"type":"http","retry":{"max_attempts":5,"backoff_ms":100},"timeout_ms":900,
+                   "params":{"method":"POST","url":"https://pay.example/refunds",
+                             "body":{"charge":"{{steps.b.output.id}}","order":"{{steps.a.output.order}}","who":"{{input.who}}","run":"{{run.id}}"}}}}]}""");
+    assertTrue(w.hasUndo());
+    assertTrue(w.autoCompensate());
+    assertEquals(null, w.step("a").undo());
+    assertEquals("http", w.step("b").undo().type());
+    assertEquals(5, w.step("b").undo().retry().maxAttempts());
+    assertEquals(900, w.step("b").undo().timeoutMs());
+    assertEquals(1, parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\"}}]}").step("a").undo().retry().maxAttempts());
+    assertFalse(parse("{\"name\":\"w\",\"compensation\":\"manual\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\"}}]}").autoCompensate());
+    assertFalse(parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}").hasUndo());
+  }
+
+  @Test void aDefinitionSavedBeforeUndoExistedStillLoads() {
+    // Unknown fields were accepted and ignored, so a journal may hold workflows with anything under these names.
+    String old = "{\"name\":\"w\",\"compensation\":7,\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":\"call support\"},"
+        + "{\"id\":\"b\",\"type\":\"sleep\",\"params\":{\"duration_ms\":5},\"undo\":{\"type\":\"transform\"}}]}";
+    assertTrue(reason(old).contains("'undo' must be an object"));
+    Defs.Workflow w = Defs.parse(Json.parse(old), 1, Steps.builtins(), false);
+    assertEquals(null, w.step("a").undo());
+    assertEquals(null, w.step("b").undo());
+    assertFalse(w.hasUndo());
+  }
+
+  @Test void refusesAnUndoThatCouldNotWork() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":%s}]}";
+    assertTrue(reason(one.formatted("\"refund\"")).contains("'undo' must be an object"));
+    assertTrue(reason(one.formatted("{}")).contains("the undo needs a 'type'"));
+    assertTrue(reason(one.formatted("{\"type\":\"teleport\"}")).contains("the undo has unknown type 'teleport'"));
+    assertTrue(reason(one.formatted("{\"type\":\"sleep\",\"params\":{\"duration_ms\":5}}")).contains("an undo cannot be a sleep"));
+    assertTrue(reason(one.formatted("{\"type\":\"wait\",\"params\":{\"signal\":\"x\"}}")).contains("an undo cannot be a wait"));
+    assertTrue(reason(one.formatted("{\"type\":\"http\"}")).contains("undo: an http step needs params.url"));
+    assertTrue(reason(one.formatted("{\"type\":\"transform\",\"params\":[]}")).contains("the undo's 'params' must be an object"));
+    assertTrue(reason(one.formatted("{\"type\":\"transform\",\"needs\":[\"a\"]}")).contains("an undo cannot have 'needs'"));
+    assertTrue(reason(one.formatted("{\"type\":\"transform\",\"when\":\"input.x == 1\"}")).contains("an undo cannot have 'when'"));
+    assertTrue(reason(one.formatted("{\"type\":\"transform\",\"undo\":{\"type\":\"transform\"}}")).contains("an undo cannot have 'undo'"));
+    assertTrue(reason(one.formatted("{\"type\":\"transform\",\"retry\":{\"max_attempts\":0}}")).contains("max_attempts"));
+    assertTrue(reason(one.formatted("{\"type\":\"transform\",\"timeout_ms\":-1}")).contains("timeout_ms"));
+
+    // Steps that change nothing have nothing to undo.
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\",\"params\":{\"duration_ms\":5},\"undo\":{\"type\":\"transform\"}}]}")
+        .contains("a sleep step changes nothing"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"},\"undo\":{\"type\":\"transform\"}}]}")
+        .contains("a wait step changes nothing"));
+
+    // An undo can read its own step and the steps certain to have finished before it, and nothing else.
+    String two = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"{{%s}}\"}}},"
+        + "{\"id\":\"b\",\"type\":\"simulate\",\"needs\":[\"a\"]},{\"id\":\"side\",\"type\":\"simulate\"}]}";
+    parse(two.formatted("steps.a.output.id"));
+    parse(two.formatted("steps.a.status"));
+    parse(two.formatted("input.order"));
+    assertTrue(reason(two.formatted("steps.b.output.id")).contains("the undo of step 'a' reads 'steps.b.output.id', but 'b' is not certain to have finished before 'a'"));
+    assertTrue(reason(two.formatted("steps.side.output")).contains("'side' is not certain to have finished before 'a'"));
+    assertTrue(reason(two.formatted("steps.ghost.output")).contains("there is no step 'ghost'"));
+    assertTrue(reason(two.formatted("steps.a.result")).contains("use steps.ID.output or steps.ID.status"));
+    assertTrue(reason(two.formatted("secrets.key")).contains("a path starts with input, steps or run"));
+
+    assertTrue(reason("{\"name\":\"w\",\"compensation\":\"sometimes\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\"}}]}")
+        .contains("\"automatic\" or \"manual\""));
+    assertTrue(reason("{\"name\":\"w\",\"compensation\":\"manual\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}").contains("no step has an 'undo'"));
+  }
 }
