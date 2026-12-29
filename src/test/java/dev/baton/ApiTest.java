@@ -307,4 +307,39 @@ class ApiTest {
     assertEquals(400, get("/api/admin/audit?limit=0").status());
     assertEquals(404, post("/api/admin/nothing", null).status());
   }
+
+  @Test void anAdministratorDeletesOldRunsAndActsOnManyOverTheApi() throws Exception {
+    post("/api/workflows", "{\"name\":\"ask\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}");
+    post("/api/workflows", "{\"name\":\"bad\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"params\":{\"fatal\":true}}]}");
+    String w1 = post("/api/workflows/ask/runs", "{}").body().get("id").asText(), w2 = post("/api/workflows/ask/runs", "{}").body().get("id").asText();
+    String f1 = post("/api/workflows/bad/runs", "{}").body().get("id").asText();
+    awaitRun(f1, "FAILED");
+
+    assertEquals(2, get("/api/admin/bulk?action=cancel_waiting&workflow=ask").body().get("count").asInt());
+    assertEquals(1, get("/api/admin/bulk?action=retry_failed&workflow=bad").body().get("count").asInt());
+    assertEquals(400, get("/api/admin/bulk?action=explode&workflow=bad").status());
+    assertEquals(404, get("/api/admin/bulk?action=retry_failed&workflow=nope").status());
+    assertEquals(400, post("/api/admin/bulk", "{\"action\":\"retry_failed\"}").status());
+    assertEquals(2, post("/api/admin/bulk", "{\"action\":\"cancel_waiting\",\"workflow\":\"ask\"}").body().get("affected").asInt());
+    assertEquals("CANCELLED", get("/api/runs/" + w1).body().get("status").asText());
+    assertEquals("CANCELLED", get("/api/runs/" + w2).body().get("status").asText());
+    assertEquals(1, post("/api/admin/bulk", "{\"action\":\"retry_failed\",\"workflow\":\"bad\"}").body().get("affected").asInt());
+    awaitRun(f1, "FAILED");
+
+    assertEquals(400, get("/api/admin/retention").status());
+    assertEquals(400, get("/api/admin/retention?days=soon").status());
+    assertEquals(0, get("/api/admin/retention?days=30").body().get("count").asInt());
+    assertEquals(3, get("/api/admin/retention?days=0").body().get("count").asInt());
+    assertEquals(400, post("/api/admin/retention", "{}").status());
+    assertEquals(3, post("/api/admin/retention", "{\"days\":0}").body().get("deleted").asInt());
+    assertEquals(0, get("/api/runs").body().get("total").asInt());
+    assertEquals(404, get("/api/runs/" + f1).status());
+
+    Res compact = post("/api/admin/compact", null);
+    assertEquals(409, compact.status());
+    assertTrue(compact.body().get("error").asText().contains("in memory"));
+    JsonNode admin = get("/api/admin").body();
+    assertEquals(0, admin.get("storage").get("runs").asInt());
+    assertEquals("runs.purge", admin.get("audit").get(0).get("action").asText());
+  }
 }

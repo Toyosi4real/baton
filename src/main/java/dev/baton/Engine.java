@@ -783,13 +783,16 @@ public final class Engine implements AutoCloseable {
 
   /** Forgets the oldest finished runs beyond the number to keep. Caller holds the lock. */
   private void evict() {
-    while (finished.size() > retain) {
-      Run r = runs.remove(finished.pollFirst());
-      if (r == null) continue;
-      if (r.key != null) byKey.remove(r.def.name() + "\n" + r.key, r.id);
-      droppedEvents += r.history.size();
-      liveEvents -= r.history.size();
-    }
+    while (finished.size() > retain) forget(finished.pollFirst());
+  }
+
+  /** Lets go of a run. Its events stay in the journal file until the next rewrite. */
+  private void forget(String id) {
+    Run r = runs.remove(id);
+    if (r == null) return;
+    if (r.key != null) byKey.remove(r.def.name() + "\n" + r.key, r.id);
+    droppedEvents += r.history.size();
+    liveEvents -= r.history.size();
   }
 
   private void flush() {
@@ -938,30 +941,34 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try {
       Run run = need(runId);
-      if (run.status == RunStatus.COMPENSATING) {
-        stopInflight(run);
-        for (String id : run.undoOrder) {
-          UndoState u = run.steps.get(id).undo;
-          if (u.status == UndoStatus.RUNNING || u.status == UndoStatus.RETRYING)
-            emit(ev("undo_failed", run).put("step", id).put("attempt", u.attempt)
-                .put("error", "stopped before it finished").put("interrupted", true).put("retry_at", 0));
-        }
-        emit(ev("run_finished", run).put("status", "COMPENSATION_FAILED").put("error", "the undoing was stopped before it finished"));
-        evict();
-      } else if (run.status != RunStatus.RUNNING) {
-        throw new Conflict("this run has already " + (run.status == RunStatus.CANCELLED ? "been cancelled" : "finished"));
-      } else {
-        stopInflight(run);
-        List<String> order = (undo != null ? undo : run.def.autoCompensate()) ? undoOrder(run) : List.of();
-        if (!order.isEmpty()) compensate(run, "CANCELLED", null, order);
-        else { emit(ev("run_finished", run).put("status", "CANCELLED")); evict(); }
-      }
+      cancel(run, undo);
       out = summary(run);
     } finally {
       lock.unlock();
     }
     sync();
     return out;
+  }
+
+  private void cancel(Run run, Boolean undo) {
+    if (run.status == RunStatus.COMPENSATING) {
+      stopInflight(run);
+      for (String id : run.undoOrder) {
+        UndoState u = run.steps.get(id).undo;
+        if (u.status == UndoStatus.RUNNING || u.status == UndoStatus.RETRYING)
+          emit(ev("undo_failed", run).put("step", id).put("attempt", u.attempt)
+              .put("error", "stopped before it finished").put("interrupted", true).put("retry_at", 0));
+      }
+      emit(ev("run_finished", run).put("status", "COMPENSATION_FAILED").put("error", "the undoing was stopped before it finished"));
+      evict();
+    } else if (run.status != RunStatus.RUNNING) {
+      throw new Conflict("this run has already " + (run.status == RunStatus.CANCELLED ? "been cancelled" : "finished"));
+    } else {
+      stopInflight(run);
+      List<String> order = (undo != null ? undo : run.def.autoCompensate()) ? undoOrder(run) : List.of();
+      if (!order.isEmpty()) compensate(run, "CANCELLED", null, order);
+      else { emit(ev("run_finished", run).put("status", "CANCELLED")); evict(); }
+    }
   }
 
   /**
@@ -974,23 +981,27 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try {
       Run run = need(runId);
-      if (run.status == RunStatus.COMPENSATION_FAILED) {
-        emit(ev("compensation_resumed", run));
-        advanceUndo(run);
-      } else if (run.status == RunStatus.COMPENSATED) {
-        throw new Conflict("this run's completed steps have been undone, so there is nothing to continue from; start a new run");
-      } else if (run.status != RunStatus.FAILED) {
-        throw new Conflict("only a failed run can be retried; this one " + said(run.status));
-      } else {
-        emit(ev("run_retried", run));
-        advance(run);
-      }
+      retry(run);
       out = summary(run);
     } finally {
       lock.unlock();
     }
     sync();
     return out;
+  }
+
+  private void retry(Run run) {
+    if (run.status == RunStatus.COMPENSATION_FAILED) {
+      emit(ev("compensation_resumed", run));
+      advanceUndo(run);
+    } else if (run.status == RunStatus.COMPENSATED) {
+      throw new Conflict("this run's completed steps have been undone, so there is nothing to continue from; start a new run");
+    } else if (run.status != RunStatus.FAILED) {
+      throw new Conflict("only a failed run can be retried; this one " + said(run.status));
+    } else {
+      emit(ev("run_retried", run));
+      advance(run);
+    }
   }
 
   /**
@@ -1041,6 +1052,14 @@ public final class Engine implements AutoCloseable {
         Integer max = d.path("max_steps").isInt() ? d.get("max_steps").intValue() : null;
         if (d.path("workflow").isTextual()) limitWorkflow(d.get("workflow").textValue(), max);
         else limitAll(max);
+      }
+      // Finished runs that had ended by the moment given are forgotten, here and whenever the journal is read again.
+      case "runs.purge" -> {
+        long before = d.path("before").asLong();
+        for (String id : new ArrayList<>(finished)) {
+          Run r = runs.get(id);
+          if (r != null && r.endedAt <= before) { finished.remove(id); forget(id); }
+        }
       }
       default -> { }
     }
@@ -1198,6 +1217,145 @@ public final class Engine implements AutoCloseable {
     }
   }
 
+  private static final long DAY_MS = 86_400_000L;
+
+  private static String size(long bytes) {
+    return bytes < 1024 ? bytes + " bytes" : bytes < 1 << 20 ? String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0) : String.format(Locale.ROOT, "%.1f MB", bytes / 1048576.0);
+  }
+
+  private static String count(int n, String one) { return n + " " + one + (n == 1 ? "" : "s"); }
+
+  /** Rewrites the journal now, without the events of runs that have been forgotten, and says how much smaller it became. */
+  public ObjectNode compactNow(String by) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      if (!journal.onDisk()) throw new Conflict("this engine keeps everything in memory, so there is no journal to compact");
+      long before = journal.size();
+      compact();
+      long after = journal.size();
+      out = Json.obj().put("before_bytes", before).put("after_bytes", after);
+      admin("journal.compact", by, "Compacted the journal: " + size(before) + " to " + size(after), out.deepCopy());
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  private long cutoff(int days) {
+    if (days < 0 || days > 3650) throw new IllegalArgumentException("'days' must be a whole number from 0 to 3650; 0 means every finished run");
+    return now() - days * DAY_MS;
+  }
+
+  private int finishedBefore(long before) {
+    int n = 0;
+    for (String id : finished) { Run r = runs.get(id); if (r != null && r.endedAt <= before) n++; }
+    return n;
+  }
+
+  /** How many finished runs deleting those older than this many days would remove. Changes nothing. */
+  public ObjectNode purgePreview(int days) {
+    lock.lock();
+    try {
+      long before = cutoff(days);
+      return Json.obj().put("days", days).put("before", before).put("count", finishedBefore(before)).put("finished", finished.size());
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Deletes the finished runs that ended more than this many days ago, whatever way they ended. Runs in
+   * progress are never touched. The journal is rewritten without them straight away.
+   */
+  public ObjectNode purge(int days, String by) {
+    lock.lock();
+    try {
+      return purgeBefore(cutoff(days), days, by, true);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** As {@link #purge}, with the moment given directly, and the choice of leaving the journal as it is. */
+  ObjectNode purgeBefore(long before, int days, String by, boolean rewrite) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      int n = finishedBefore(before);
+      out = Json.obj().put("days", days).put("before", before).put("deleted", n);
+      if (n > 0) {
+        admin("runs.purge", by, "Deleted " + count(n, "finished run") + (days == 0 ? "" : " older than " + count(days, "day")), out.deepCopy());
+        if (rewrite && journal.onDisk()) compact();
+      }
+      out.put("finished", finished.size());
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  /** The runs of a workflow that a bulk action would act on, oldest first. */
+  private List<Run> bulkTargets(String action, String workflow) {
+    if (workflow == null || !workflows.containsKey(workflow)) throw new NotFound("there is no workflow called '" + workflow + "'");
+    if (!"retry_failed".equals(action) && !"cancel_waiting".equals(action))
+      throw new IllegalArgumentException("'action' must be retry_failed or cancel_waiting");
+    List<Run> out = new ArrayList<>();
+    for (Run r : runs.values()) {
+      if (!r.def.name().equals(workflow)) continue;
+      if (action.equals("retry_failed") ? r.status == RunStatus.FAILED : waitingOnSignal(r)) out.add(r);
+    }
+    return out;
+  }
+
+  /** How many runs a bulk action would act on. Changes nothing. */
+  public ObjectNode bulkPreview(String action, String workflow) {
+    lock.lock();
+    try {
+      return Json.obj().put("action", action).put("workflow", workflow).put("count", bulkTargets(action, workflow).size());
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Acts on every run of a workflow that is in one state. retry_failed continues each failed run from the step
+   * that failed; cancel_waiting cancels each run that is waiting for a signal, undoing its completed steps if
+   * the workflow undoes automatically.
+   */
+  public ObjectNode bulk(String action, String workflow, String by) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      List<Run> targets = bulkTargets(action, workflow);
+      boolean retrying = action.equals("retry_failed");
+      for (Run r : targets) { if (retrying) retry(r); else cancel(r, null); }
+      out = Json.obj().put("action", action).put("workflow", workflow).put("affected", targets.size());
+      if (!targets.isEmpty())
+        admin(retrying ? "runs.retry_failed" : "runs.cancel_waiting", by,
+            (retrying ? "Retried " + count(targets.size(), "failed run") : "Cancelled " + count(targets.size(), "waiting run")) + " of '" + workflow + "'", out.deepCopy());
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
+  }
+
+  /** The journal and what it holds. The caller holds the lock. */
+  private ObjectNode storage() {
+    long oldest = Long.MAX_VALUE;
+    if (!defEvents.isEmpty()) oldest = Math.min(oldest, defEvents.get(0).path("ts").asLong());
+    if (!audit.isEmpty()) oldest = Math.min(oldest, audit.peekFirst().path("ts").asLong());
+    for (Run r : runs.values()) { oldest = Math.min(oldest, r.startedAt); break; }
+    ObjectNode o = Json.obj().put("on_disk", journal.onDisk()).put("journal_bytes", journal.size()).put("events", liveEvents)
+        .put("forgotten_events", droppedEvents).put("oldest_ts", oldest == Long.MAX_VALUE ? 0 : oldest)
+        .put("runs", runs.size()).put("finished_runs", finished.size()).put("retained_runs_limit", retain);
+    if (journal.onDisk()) o.put("path", journal.location());
+    return o;
+  }
+
   /** The newest administrative actions first: when, who, and what was done. */
   public ArrayNode audit(int limit) {
     lock.lock();
@@ -1241,6 +1399,7 @@ public final class Engine implements AutoCloseable {
         int[] c = counts.getOrDefault(name, new int[3]);
         w.put("active_runs", c[0]).put("failed_runs", c[1]).put("waiting_runs", c[2]);
       }
+      out.set("storage", storage());
       out.set("audit", audit(100));
       out.put("audit_total", audit.size());
       return out;

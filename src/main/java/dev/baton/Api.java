@@ -176,6 +176,35 @@ public final class Api implements AutoCloseable {
         return;
       }
     }
+    if (p.length == 2 && p[1].equals("compact") && m.equals("POST")) { json(x, 200, engine.compactNow(who)); return; }
+    if (p.length == 2 && p[1].equals("retention")) {
+      if (m.equals("GET")) {
+        Map<String, String> q = query(x);
+        if (!q.containsKey("days")) throw new IllegalArgumentException("say how old with ?days=, for example ?days=30");
+        json(x, 200, engine.purgePreview(number(q, "days", 0, 0, 3650)));
+        return;
+      }
+      if (m.equals("POST")) {
+        JsonNode b = body(x);
+        if (!b.isObject() || !b.path("days").isInt()) throw new IllegalArgumentException("send {\"days\": 30} to delete finished runs older than 30 days");
+        json(x, 200, engine.purge(b.get("days").intValue(), who));
+        return;
+      }
+    }
+    if (p.length == 2 && p[1].equals("bulk")) {
+      if (m.equals("GET")) {
+        Map<String, String> q = query(x);
+        json(x, 200, engine.bulkPreview(q.get("action"), q.get("workflow")));
+        return;
+      }
+      if (m.equals("POST")) {
+        JsonNode b = body(x);
+        if (!b.isObject() || !b.path("action").isTextual() || !b.path("workflow").isTextual())
+          throw new IllegalArgumentException("send {\"action\": \"retry_failed\" or \"cancel_waiting\", \"workflow\": \"name\"}");
+        json(x, 200, engine.bulk(b.get("action").textValue(), b.get("workflow").textValue(), who));
+        return;
+      }
+    }
     json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
   }
 

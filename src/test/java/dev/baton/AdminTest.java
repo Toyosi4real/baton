@@ -402,4 +402,162 @@ class AdminTest {
       assertEquals(7, e.admin().get("audit").size());
     }
   }
+
+  // ---------------------------------------------------------------- journal and storage
+
+  private static final String ECHO = "{\"name\":\"w\",\"steps\":[{\"id\":\"s\",\"type\":\"transform\",\"params\":{\"output\":\"{{input.i}}\"}}]}";
+  private static final String HELD = "{\"name\":\"held\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}";
+
+  @Test void finishedRunsOlderThanAMomentAreCountedThenDeletedAndStayDeleted() throws Exception {
+    String waiting, kept = null;
+    long mark;
+    try (Engine e = new Engine(dir, 8, 1000, null)) {
+      e.saveWorkflow(Json.parse(ECHO));
+      e.saveWorkflow(Json.parse(HELD));
+      waiting = start(e, "held");
+      for (int i = 0; i < 5; i++) await(e, e.start("w", Json.obj().put("i", i), "old-" + i).run().get("id").asText(), "COMPLETED");
+      Thread.sleep(30);
+      mark = System.currentTimeMillis();
+      Thread.sleep(30);
+      for (int i = 0; i < 3; i++) { kept = start(e, "w"); await(e, kept, "COMPLETED"); }
+
+      assertEquals(8, e.purgePreview(0).get("count").asInt(), "every finished run, and not the one in progress");
+      assertEquals(0, e.purgePreview(1).get("count").asInt(), "nothing here is a day old");
+      assertEquals(9, e.listRuns(null, null, null, 500).get("total").asInt(), "a preview deletes nothing");
+      assertEquals(0, e.purge(1, "ada").get("deleted").asInt());
+      assertTrue(actions(e).isEmpty(), "deleting nothing is not an action");
+      assertThrows(IllegalArgumentException.class, () -> e.purgePreview(-1));
+
+      JsonNode done = e.purgeBefore(mark, 0, "ada", false);     // the journal is left as it is, so the restart has to replay the deletion
+      assertEquals(5, done.get("deleted").asInt());
+      assertEquals(3, done.get("finished").asInt());
+      assertEquals(4, e.listRuns(null, null, null, 500).get("total").asInt());
+      assertTrue(e.start("w", Json.obj(), "old-0").created(), "the key of a deleted run is free again");
+      await(e, e.start("w", Json.obj(), "old-0").run().get("id").asText(), "COMPLETED");
+    }
+    long before;
+    try (Engine e = new Engine(dir, 8, 1000, null)) {
+      JsonNode list = e.listRuns(null, null, null, 500);
+      assertEquals(5, list.get("total").asInt(), "deleted runs must not come back after a restart");
+      assertEquals(4, list.get("counts").get("COMPLETED").asInt());
+      assertEquals("RUNNING", e.run(waiting).get("status").asText());
+      assertEquals("COMPLETED", e.run(kept).get("status").asText());
+      assertEquals(List.of("runs.purge"), actions(e));
+      assertEquals("Deleted 5 finished runs", e.audit(1).get(0).get("text").asText());
+
+      e.sync();
+      before = java.nio.file.Files.size(dir.resolve("journal.log"));
+      assertEquals(4, e.purge(0, "grace").get("deleted").asInt());   // this one rewrites the journal
+      assertTrue(java.nio.file.Files.size(dir.resolve("journal.log")) < before, "the journal should shrink");
+    }
+    try (Engine e = new Engine(dir, 8, 1000, null)) {
+      assertEquals(1, e.listRuns(null, null, null, 500).get("total").asInt());
+      assertEquals("RUNNING", e.run(waiting).get("status").asText());
+      assertEquals(List.of("runs.purge", "runs.purge"), actions(e));
+      assertEquals("grace", e.audit(1).get(0).get("by").asText());
+      e.signal(waiting, "go", null);
+      await(e, waiting, "COMPLETED");
+    }
+  }
+
+  @Test void compactingOnRequestShrinksTheJournalAndIsRecorded() throws Exception {
+    try (Engine e = new Engine(dir, 8, 3, null)) {
+      e.saveWorkflow(Json.parse(ECHO));
+      for (int i = 0; i < 30; i++) await(e, start(e, "w"), "COMPLETED");
+      e.sync();
+      JsonNode st = e.admin().get("storage");
+      assertTrue(st.get("on_disk").asBoolean());
+      assertTrue(st.get("path").asText().endsWith("journal.log"));
+      assertEquals(java.nio.file.Files.size(dir.resolve("journal.log")), st.get("journal_bytes").asLong());
+      assertEquals(3, st.get("finished_runs").asInt());
+      assertTrue(st.get("forgotten_events").asInt() > 0);
+      assertTrue(st.get("oldest_ts").asLong() > 0 && st.get("oldest_ts").asLong() <= System.currentTimeMillis());
+
+      JsonNode done = e.compactNow("ada");
+      assertTrue(done.get("after_bytes").asLong() < done.get("before_bytes").asLong() / 3, done.toString());
+      assertEquals(0, e.admin().get("storage").get("forgotten_events").asInt());
+      assertEquals(1 + 3 * 4 + 1 + 1, e.admin().get("storage").get("events").asInt(), "the workflow, three runs of four events, the settings and this action");
+      assertTrue(e.audit(1).get(0).get("text").asText().startsWith("Compacted the journal: "));
+    }
+    try (Engine e = new Engine(dir, 8, 3, null)) {
+      assertEquals(List.of("journal.compact"), actions(e));
+      assertEquals(3, e.listRuns(null, null, null, 500).get("total").asInt());
+    }
+    try (Engine e = new Engine(null, 8, 3, null)) {
+      Engine.Conflict c = assertThrows(Engine.Conflict.class, () -> e.compactNow("ada"));
+      assertTrue(c.getMessage().contains("in memory"));
+      assertFalse(e.admin().get("storage").get("on_disk").asBoolean());
+    }
+  }
+
+  // ---------------------------------------------------------------- many runs at once
+
+  @Test void allFailedRunsOfAWorkflowAreRetriedTogether() throws Exception {
+    java.util.concurrent.atomic.AtomicBoolean down = new java.util.concurrent.atomic.AtomicBoolean(true);
+    AtomicInteger firstRan = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of(
+        "first", ctx -> { firstRan.incrementAndGet(); return null; },
+        "shaky", ctx -> { if (down.get()) throw new Steps.Fatal("the service is down"); return null; });
+    String def = "{\"name\":\"%s\",\"steps\":[{\"id\":\"a\",\"type\":\"first\"},{\"id\":\"b\",\"type\":\"shaky\",\"needs\":[\"a\"]}]}";
+    List<String> mine = new ArrayList<>();
+    String other;
+    try (Engine e = new Engine(dir, 8, 1000, extra)) {
+      e.saveWorkflow(Json.parse(def.formatted("pay")));
+      e.saveWorkflow(Json.parse(def.formatted("ship")));
+      for (int i = 0; i < 4; i++) mine.add(start(e, "pay"));
+      other = start(e, "ship");
+      for (String id : mine) await(e, id, "FAILED");
+      await(e, other, "FAILED");
+
+      assertEquals(4, e.bulkPreview("retry_failed", "pay").get("count").asInt());
+      assertEquals(0, e.bulkPreview("cancel_waiting", "pay").get("count").asInt());
+      assertEquals("FAILED", e.run(mine.get(0)).get("status").asText(), "a preview retries nothing");
+      assertThrows(Engine.NotFound.class, () -> e.bulkPreview("retry_failed", "nope"));
+      assertThrows(IllegalArgumentException.class, () -> e.bulkPreview("delete_everything", "pay"));
+      assertThrows(IllegalArgumentException.class, () -> e.bulk(null, "pay", "ada"));
+
+      down.set(false);
+      assertEquals(4, e.bulk("retry_failed", "pay", "ada").get("affected").asInt());
+      for (String id : mine) await(e, id, "COMPLETED");
+      assertEquals(5, firstRan.get(), "steps that had completed are not run again");
+      assertEquals("FAILED", e.run(other).get("status").asText(), "another workflow's runs are left alone");
+      assertEquals(0, e.bulk("retry_failed", "pay", "ada").get("affected").asInt());
+      assertEquals(List.of("runs.retry_failed"), actions(e));
+    }
+    try (Engine e = new Engine(dir, 8, 1000, extra)) {
+      for (String id : mine) assertEquals("COMPLETED", e.run(id).get("status").asText());
+      assertEquals("Retried 4 failed runs of 'pay'", e.audit(1).get(0).get("text").asText());
+      assertEquals("ada", e.audit(1).get(0).get("by").asText());
+    }
+  }
+
+  @Test void allWaitingRunsOfAWorkflowAreCancelledTogether() throws Exception {
+    AtomicInteger undone = new AtomicInteger();
+    Map<String, Steps.Handler> extra = Map.of("ok", ctx -> null, "undo", ctx -> { undone.incrementAndGet(); return null; });
+    try (Engine e = new Engine(dir, 8, 1000, extra)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"approve\",\"steps\":[{\"id\":\"reserve\",\"type\":\"ok\",\"undo\":{\"type\":\"undo\"}},"
+          + "{\"id\":\"ask\",\"type\":\"wait\",\"needs\":[\"reserve\"],\"params\":{\"signal\":\"go\"}}]}"));
+      e.saveWorkflow(Json.parse(HELD));
+      e.saveWorkflow(Json.parse("{\"name\":\"nap\",\"steps\":[{\"id\":\"z\",\"type\":\"sleep\",\"params\":{\"duration_ms\":60000}}]}"));
+      List<String> mine = new ArrayList<>();
+      for (int i = 0; i < 3; i++) mine.add(start(e, "approve"));
+      String other = start(e, "held"), sleeping = start(e, "nap");
+      for (String id : mine) awaitStep(e, id, "ask", "WAITING");
+
+      assertEquals(3, e.bulkPreview("cancel_waiting", "approve").get("count").asInt());
+      assertEquals(0, e.bulkPreview("cancel_waiting", "nap").get("count").asInt(), "a run that is sleeping is not waiting on anyone");
+      assertEquals(3, e.bulk("cancel_waiting", "approve", "grace").get("affected").asInt());
+      for (String id : mine) await(e, id, "COMPENSATED");        // cancelled, and what each had done was undone
+      assertEquals(3, undone.get());
+      assertEquals("RUNNING", e.run(other).get("status").asText());
+      assertEquals("RUNNING", e.run(sleeping).get("status").asText());
+      assertEquals(1, e.bulk("cancel_waiting", "held", "grace").get("affected").asInt());
+      assertEquals("CANCELLED", e.run(other).get("status").asText());
+      assertEquals("Cancelled 1 waiting run of 'held'", e.audit(1).get(0).get("text").asText());
+    }
+    try (Engine e = new Engine(dir, 8, 1000, extra)) {
+      assertEquals(List.of("runs.cancel_waiting", "runs.cancel_waiting"), actions(e));
+      assertEquals(0, e.bulkPreview("cancel_waiting", "approve").get("count").asInt());
+    }
+  }
 }

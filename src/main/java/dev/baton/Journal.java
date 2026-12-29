@@ -98,6 +98,11 @@ final class Journal implements AutoCloseable {
     return buf;
   }
 
+  /** Whether there is a file at all. */
+  boolean onDisk() { return path != null; }
+
+  String location() { return path == null ? null : path.toAbsolutePath().normalize().toString(); }
+
   /** Bytes thrown away when the file was opened because a write had not finished. */
   long droppedBytes() { return droppedBytes; }
 
