@@ -324,6 +324,67 @@ class EngineTest {
     }
   }
 
+  private static final String BOUNDED = """
+      {"name":"bounded","timeout_ms":%d,"compensation":"%s","steps":[
+        {"id":"charge","type":"transform","undo":{"type":"transform","params":{"output":"refunded"}}},
+        {"id":"ask","type":"wait","needs":["charge"],"params":{"signal":"approve"}},
+        {"id":"slow","type":"simulate","needs":["charge"],"params":{"latency_ms":60000}}]}""";
+
+  @Test void aRunThatTakesTooLongIsFailedAndCanBeRetriedWithItsTimeAfresh() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse(BOUNDED.formatted(300, "manual")));
+      String id = start(e, "bounded", "{}");
+      assertEquals(e.run(id).get("started_at").asLong() + 300, e.run(id).get("deadline").asLong());
+      JsonNode r = await(e, id, "FAILED");
+      assertEquals("the run took longer than the 300 ms it may", r.get("error").asText());
+      assertTrue(r.get("duration_ms").asLong() >= 300 && r.get("duration_ms").asLong() < 2000, r.get("duration_ms").asText());
+      assertEquals("CANCELLED", step(r, "ask").get("status").asText());
+      assertEquals("CANCELLED", step(r, "slow").get("status").asText());
+      assertEquals("COMPLETED", step(r, "charge").get("status").asText());
+      long until = System.currentTimeMillis() + 2000;
+      while (e.limits().get("running").asInt() > 0) { if (System.currentTimeMillis() > until) fail("the slow step was not interrupted"); Thread.sleep(5); }
+
+      e.retry(id);
+      assertTrue(e.run(id).get("deadline").asLong() > System.currentTimeMillis());
+      assertEquals("WAITING", step(e.run(id), "ask").get("status").asText());
+      assertEquals("the run took longer than the 300 ms it may", await(e, id, "FAILED").get("error").asText());
+
+      e.saveWorkflow(Json.parse(BOUNDED.formatted(300, "automatic")));
+      r = await(e, start(e, "bounded", "{}"), "COMPENSATED");
+      assertEquals("the run took longer than the 300 ms it may", r.get("error").asText());
+      assertEquals("refunded", step(r, "charge").get("undo_state").get("output").asText());
+    }
+  }
+
+  @Test void aRunsTimeLimitCountsWhileTheEngineIsStopped() throws Exception {
+    String late, inTime;
+    try (Engine e = new Engine(dir, 4, 100, null)) {
+      e.saveWorkflow(Json.parse(BOUNDED.formatted(400, "manual")));
+      late = start(e, "bounded", "{}");
+      e.saveWorkflow(Json.parse(BOUNDED.formatted(1500, "manual")));
+      inTime = start(e, "bounded", "{}");
+      awaitStep(e, late, "ask", "WAITING");
+      awaitStep(e, inTime, "ask", "WAITING");
+    }
+    Thread.sleep(450);
+    try (Engine e = new Engine(dir, 4, 100, null)) {
+      JsonNode r = e.run(late);
+      assertEquals("FAILED", r.get("status").asText());
+      assertEquals(1, step(r, "slow").get("attempts").size(), "a run that was out of time was started on again");
+      assertEquals("RUNNING", e.run(inTime).get("status").asText());
+      r = await(e, inTime, "FAILED");
+      assertTrue(r.get("duration_ms").asLong() >= 1500 && r.get("duration_ms").asLong() < 3000, r.get("duration_ms").asText());
+    }
+  }
+
+  @Test void aRunThatFinishesInTimeLeavesNoTimerBehind() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"quick\",\"timeout_ms\":86400000,\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}"));
+      for (int i = 0; i < 50; i++) await(e, start(e, "quick", "{}"), "COMPLETED");
+      assertTrue(e.timersSet() < 5, e.timersSet() + " timers are still set");
+    }
+  }
+
   @Test void aSignalsPayloadIsHeldToTheLimitOnAStepsOutput() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));

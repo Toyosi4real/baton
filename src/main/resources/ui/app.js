@@ -470,6 +470,7 @@ const RunPage = {
         h('span', { title: new Date(r.started_at).toLocaleString() }, 'Started ', h('b', {}, at(r.started_at))),
         h('span', {}, inProgress(r) ? 'Running for ' : 'Took ', h('b', {}, dur(r.duration_ms))),
         h('span', {}, h('b', {}, `${r.steps_done}/${r.steps_total}`), ' steps'),
+        r.deadline && h('span', { title: `The workflow gives a run ${dur(r.timeout_ms)}` }, 'Must finish in ', h('b', {}, dur(Math.max(0, r.deadline - r.now)))),
         r.key && h('span', {}, 'Key ', h('b', { class: 'mono' }, r.key))),
       h('div', { class: 'actions' },
         r.status === 'FAILED' && h('button', { class: 'btn primary', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry from failed step'),
@@ -697,7 +698,7 @@ const WorkflowPage = {
       old && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${w.version}. `), `New runs start on version ${w.latest_version}; runs that began on this one finish on it. `, h('a', { class: 'inline', href: `#/workflows/${w.name}` }, 'See the newest')),
       h('div', { class: 'run-grid' },
         h('div', { class: 'stack' },
-          h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Steps'), h('span', { class: 'sub' }, `${w.steps.length} steps, left to right`)), dag(w.steps),
+          h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Steps'), h('span', { class: 'sub' }, `${plural(w.steps.length, 'step')}, left to right${w.timeout_ms ? ` · a run may take ${dur(w.timeout_ms)}` : ''}`)), dag(w.steps),
             w.compensation && h('div', { class: 'undo-note' }, undoGlyph(14),
               h('span', {}, h('b', {}, `${undoable.length} of ${w.steps.length} steps can be undone. `), w.compensation === 'manual'
                 ? 'A run that fails or is cancelled stops as it is; a person then retries it or asks for its completed steps to be undone.'

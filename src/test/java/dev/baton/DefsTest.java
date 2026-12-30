@@ -89,6 +89,15 @@ class DefsTest {
     assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(), false).steps().size());
   }
 
+  @Test void aWorkflowMayLimitHowLongARunTakes() {
+    String one = "{\"name\":\"w\",\"timeout_ms\":%s,\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}";
+    assertEquals(60_000, parse(one.formatted("60000")).timeoutMs());
+    assertEquals(0, parse(one.formatted("null")).timeoutMs());
+    for (String bad : new String[] {"0", "-1", "1.5", "\"60000\"", "99999999999999"})
+      assertTrue(reason(one.formatted(bad)).startsWith("the workflow's 'timeout_ms' must be a whole number of milliseconds from 1 to"), bad);
+    assertEquals(0, Defs.parse(Json.parse(one.formatted("\"soon\"")), 1, Steps.builtins(), false).timeoutMs());
+  }
+
   @Test void refusesAnHttpHeaderThatCouldNotBeSent() {
     String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://x.test/\",\"headers\":{%s}}}]}";
     assertTrue(reason(one.formatted("\"Host\":\"y.test\"")).contains("the header 'Host' cannot be set on an http step: it is worked out from the call itself"));

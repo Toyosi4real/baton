@@ -40,8 +40,9 @@ public final class Defs {
   /**
    * @param autoCompensate whether a run that fails or is cancelled undoes its completed steps by itself,
    *                       rather than stopping and leaving that to a person
+   * @param timeoutMs      how long a whole run may take before it is failed; 0 for as long as it needs
    */
-  public record Workflow(String name, int version, String description, List<Step> steps, ObjectNode raw, boolean autoCompensate) {
+  public record Workflow(String name, int version, String description, List<Step> steps, ObjectNode raw, boolean autoCompensate, long timeoutMs) {
     public boolean hasUndo() {
       for (Step s : steps) if (s.undo() != null) return true;
       return false;
@@ -232,8 +233,17 @@ public final class Defs {
         throw new Invalid("'compensation' is set, but no step has an 'undo'");
     }
 
+    JsonNode limit = j.get("timeout_ms");
+    long timeout = 0;
+    if (limit != null && !limit.isNull()) {
+      boolean ok = limit.isIntegralNumber() && limit.asLong() >= 1 && limit.asLong() <= MAX_WAIT_MS;
+      // Saved while the engine did not read it, it was ignored then, and an odd value must not stop the journal being read.
+      if (!ok && checkParams) throw new Invalid("the workflow's 'timeout_ms' must be a whole number of milliseconds from 1 to " + MAX_WAIT_MS + " (366 days); leave it out for no limit");
+      if (ok) timeout = limit.asLong();
+    }
+
     String description = j.path("description").isTextual() ? j.get("description").textValue() : "";
-    return new Workflow(name, version, description, List.copyOf(byId.values()), (ObjectNode) j.deepCopy(), auto);
+    return new Workflow(name, version, description, List.copyOf(byId.values()), (ObjectNode) j.deepCopy(), auto, timeout);
   }
 
   private static void wellFormed(JsonNode params, String who) {
@@ -283,7 +293,7 @@ public final class Defs {
     return out;
   }
 
-  private static final List<String> WORKFLOW_FIELDS = List.of("name", "description", "steps", "compensation", "example_input");
+  private static final List<String> WORKFLOW_FIELDS = List.of("name", "description", "steps", "timeout_ms", "compensation", "example_input");
   private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo");
   private static final List<String> UNDO_FIELDS = List.of("type", "params", "retry", "timeout_ms");
   private static final List<String> RETRY_FIELDS = List.of("max_attempts", "backoff_ms", "multiplier", "max_backoff_ms");
