@@ -190,15 +190,17 @@ public final class Main {
       System.err.println("baton: cannot open " + data.toAbsolutePath() + ": " + e.getMessage());
       return 1;
     }
-    Api api;
+    Api api = null;
     try {
-      if (demo) Demo.install(engine);
       api = new Api(engine, host, port, key, demo, VERSION);
+      // After the port is known: one sample calls this server, and its example has to name the port it is really on.
+      if (demo) Demo.install(engine, api.port());
     } catch (BindException e) {
       engine.close();
       System.err.println("baton: cannot listen on " + host + ":" + port + " (is something else using it?)");
       return 1;
     } catch (IOException | RuntimeException e) {
+      if (api != null) api.close();
       engine.close();
       System.err.println("baton: cannot start: " + e.getMessage());
       return 1;
@@ -210,12 +212,13 @@ public final class Main {
     else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");
     String exposed = exposure(host, key != null || engine.hasKeys());
     if (exposed != null) System.err.println("baton: warning: " + exposed);
+    Api serving = api;
     Thread demoThread = demo ? Demo.start(engine, api.port()) : null;
 
     Thread main = Thread.currentThread();
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
       if (demoThread != null) demoThread.interrupt();
-      api.close();
+      serving.close();
       engine.close();
       System.out.println("stopped cleanly");
       main.interrupt();

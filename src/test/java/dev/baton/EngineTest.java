@@ -602,4 +602,26 @@ class EngineTest {
       awaitStep(e, id, "trial-period", "WAITING");
     }
   }
+
+  @Test void theSampleThatCallsThisServerNamesThePortItIsReallyOn() throws Exception {
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      Demo.install(e, 9123);
+      assertEquals("http://127.0.0.1:9123/api/meta", e.workflow("uptime-probe").get("example_input").get("url").asText());
+      Demo.install(e, 9123);
+      assertEquals(1, e.workflow("uptime-probe").get("version").asInt(), "the same port again changes nothing");
+    }
+    // Started again on another port: the example follows, as a new version, and the other samples are left alone.
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      Demo.install(e, 9200);
+      assertEquals("http://127.0.0.1:9200/api/meta", e.workflow("uptime-probe").get("example_input").get("url").asText());
+      assertEquals(2, e.workflow("uptime-probe").get("version").asInt());
+      assertEquals(1, e.workflow("order-checkout").get("version").asInt());
+      // Someone pointed the example somewhere else: that is theirs now, and stays.
+      ObjectNode edited = (ObjectNode) e.workflow("uptime-probe").get("definition");
+      ((ObjectNode) edited.get("example_input")).put("url", "https://status.example/health");
+      e.saveWorkflow(edited);
+      Demo.install(e, 9300);
+      assertEquals("https://status.example/health", e.workflow("uptime-probe").get("example_input").get("url").asText());
+    }
+  }
 }

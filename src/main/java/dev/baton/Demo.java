@@ -14,12 +14,28 @@ final class Demo {
 
   static final List<String> WORKFLOWS = List.of("order-fulfilment", "order-checkout", "document-ingest", "trial-reminder", "uptime-probe");
 
-  static void install(Engine engine) throws IOException {
+  private static final int DEFAULT_PORT = 7800;
+
+  static void install(Engine engine) throws IOException { install(engine, DEFAULT_PORT); }
+
+  /**
+   * @param port the port this server listens on. The uptime-probe sample calls the server itself, and the
+   *             example input the console offers for it would otherwise call whatever is on the default port
+   */
+  static void install(Engine engine, int port) throws IOException {
     for (String name : WORKFLOWS) {
-      if (engine.hasWorkflow(name)) continue;
       try (InputStream in = Demo.class.getResourceAsStream("/demo/" + name + ".json")) {
         if (in == null) throw new IOException("missing sample workflow " + name);
-        engine.saveWorkflow(Json.parse(new String(in.readAllBytes(), StandardCharsets.UTF_8)));
+        JsonNode def = Json.parse(new String(in.readAllBytes(), StandardCharsets.UTF_8).replace("127.0.0.1:" + DEFAULT_PORT + "/", "127.0.0.1:" + port + "/"));
+        if (!engine.hasWorkflow(name)) { engine.saveWorkflow(def); continue; }
+        // Installed on an earlier start, on another port: its example is brought up to date. Nothing else is touched,
+        // so a sample someone has edited stays as they left it.
+        JsonNode had = engine.workflow(name).get("definition");
+        JsonNode url = had.path("example_input").path("url"), now = def.path("example_input").path("url");
+        if (name.equals("uptime-probe") && url.isTextual() && url.textValue().matches("http://127\\.0\\.0\\.1:\\d+/api/meta") && !url.equals(now)) {
+          ((ObjectNode) had.get("example_input")).set("url", now);
+          engine.saveWorkflow(had);
+        }
       }
     }
   }
