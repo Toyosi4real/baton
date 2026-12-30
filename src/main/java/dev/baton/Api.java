@@ -91,10 +91,15 @@ public final class Api implements AutoCloseable {
   }
 
   private void route(HttpExchange x, String[] p) throws IOException {
-    String m = x.getRequestMethod();
+    // HEAD is GET without the body, which send() leaves out; a monitor that probes with it should not be told 404.
+    String m = x.getRequestMethod().equals("HEAD") ? "GET" : x.getRequestMethod();
     Map<String, String> q = query(x);
     if (p.length == 1 && p[0].equals("stats") && m.equals("GET")) { json(x, 200, engine.stats()); return; }
-    if (p.length == 1 && p[0].equals("events") && m.equals("GET")) { events(x); return; }
+    if (p.length == 1 && p[0].equals("events") && m.equals("GET")) {
+      if (x.getRequestMethod().equals("HEAD")) { x.getResponseHeaders().set("Content-Type", "text/event-stream"); x.sendResponseHeaders(200, -1); return; }
+      events(x);
+      return;
+    }
     if (p[0].equals("workflows")) {
       if (p.length == 1 && m.equals("GET")) { json(x, 200, engine.workflows()); return; }
       if (p.length == 1 && m.equals("POST")) { json(x, 201, engine.saveWorkflow(body(x))); return; }
@@ -158,7 +163,7 @@ public final class Api implements AutoCloseable {
 
   /** The calls behind the console's Admin page. Each one that changes something is written to the audit trail with who made it. */
   private void admin(HttpExchange x, String[] p, String who) throws IOException {
-    String m = x.getRequestMethod();
+    String m = x.getRequestMethod().equals("HEAD") ? "GET" : x.getRequestMethod();
     if (p.length == 1 && m.equals("GET")) {
       ObjectNode a = engine.admin();
       ((ObjectNode) a.get("status")).put("version", version).put("demo", demo);

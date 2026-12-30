@@ -126,6 +126,23 @@ class ApiTest {
     assertEquals(401, call("HEAD", "/api/runs", null, null).status());
   }
 
+  @Test void aHeadRequestToTheApiIsAnsweredLikeAGetWithoutTheBody() throws Exception {
+    for (String path : new String[] {"/api/runs", "/api/stats", "/api/workflows", "/api/admin", "/api/admin/limits", "/api/meta"}) {
+      HttpRequest head = HttpRequest.newBuilder(URI.create(base + path)).header("Authorization", "Bearer s3cret").method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
+      HttpResponse<String> r = http.send(head, HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, r.statusCode(), path);
+      assertEquals("", r.body());
+      assertTrue(r.headers().firstValueAsLong("content-length").orElse(-1) > 0, path);
+    }
+    assertEquals(404, call("HEAD", "/api/runs/run_none", null, "s3cret").status());
+    // The event stream never ends, so asking only for its headers must not open one.
+    HttpRequest stream = HttpRequest.newBuilder(URI.create(base + "/api/events")).header("Authorization", "Bearer s3cret")
+        .timeout(java.time.Duration.ofSeconds(5)).method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
+    HttpResponse<String> s = http.send(stream, HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, s.statusCode());
+    assertEquals("text/event-stream", s.headers().firstValue("content-type").orElse(""));
+  }
+
   @Test void aWorkflowFromSaveToFinish() throws Exception {
     Res bad = post("/api/workflows", "{\"name\":\"x\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"needs\":[\"b\"]}]}");
     assertEquals(400, bad.status());
