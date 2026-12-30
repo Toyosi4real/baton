@@ -72,6 +72,9 @@ class ApiTest {
     assertTrue(meta.body().get("needs_key").asBoolean());
     assertEquals(401, call("GET", "/api/runs", null, null).status());
     assertEquals(401, call("GET", "/api/runs", null, "wrong").status());
+    // A client is told which kind of credential is wanted, as HTTP asks of every 401.
+    HttpResponse<String> refused = http.send(HttpRequest.newBuilder(URI.create(base + "/api/runs")).build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals("Bearer realm=\"baton\"", refused.headers().firstValue("www-authenticate").orElse(""));
     assertEquals(200, get("/api/runs").status());
   }
 

@@ -61,6 +61,7 @@ public final class Api implements AutoCloseable {
         }
         String who = caller(x);
         if (who == null) {
+          x.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"baton\"");
           json(x, 401, error("this server needs a key: send 'Authorization: Bearer <key>'"));
           return;
         }
