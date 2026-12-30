@@ -136,7 +136,7 @@ public final class Api implements AutoCloseable {
             if (!java.util.Set.of("RUNNING", "WAITING", "COMPLETED", "FAILED", "CANCELLED", "COMPENSATING", "COMPENSATED", "COMPENSATION_FAILED").contains(one))
               throw new IllegalArgumentException("'status' must be running, waiting, completed, failed, cancelled, compensating, compensated or compensation_failed, or several of them separated by commas");
         }
-        json(x, 200, engine.listRuns(status, q.get("workflow"), q.get("q"), limit));
+        json(x, 200, engine.listRuns(status, q.get("workflow"), q.get("q"), limit, number(q, "offset", 0, 0, 10_000_000)));
         return;
       }
       if (p.length == 2 && m.equals("GET")) { json(x, 200, engine.run(p[1])); return; }

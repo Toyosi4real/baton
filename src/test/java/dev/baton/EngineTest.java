@@ -538,6 +538,12 @@ class EngineTest {
       assertEquals(a, e.listRuns(null, null, "northwind", 10).get("runs").get(0).get("id").asText());
       assertEquals(2, e.listRuns(null, null, null, 1).get("matched").asInt());
       assertEquals(1, e.listRuns(null, null, null, 1).get("runs").size());
+      // A page at a time, newest first: the second page of one is the older run, and past the end there is nothing.
+      assertEquals(b, e.listRuns(null, null, null, 1, 0).get("runs").get(0).get("id").asText());
+      assertEquals(a, e.listRuns(null, null, null, 1, 1).get("runs").get(0).get("id").asText());
+      assertEquals(2, e.listRuns(null, null, null, 1, 1).get("matched").asInt());
+      assertEquals(0, e.listRuns(null, null, null, 1, 2).get("runs").size());
+      assertEquals(0, e.listRuns("FAILED", null, null, 10, 1).get("runs").size());
       JsonNode stats = e.stats();
       assertEquals(1, stats.get("totals").get("completed").asInt());
       assertEquals(1, stats.get("totals").get("failed").asInt());

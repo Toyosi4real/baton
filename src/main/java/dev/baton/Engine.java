@@ -1630,7 +1630,12 @@ public final class Engine implements AutoCloseable {
   }
 
   /** @param status one status, or several separated by commas; WAITING means running and held up by a signal */
-  public ObjectNode listRuns(String status, String workflow, String query, int limit) {
+  public ObjectNode listRuns(String status, String workflow, String query, int limit) { return listRuns(status, workflow, query, limit, 0); }
+
+  /**
+   * @param offset how many of the newest matching runs to pass over first, to read the list a page at a time
+   */
+  public ObjectNode listRuns(String status, String workflow, String query, int limit, int offset) {
     lock.lock();
     try {
       ObjectNode out = Json.obj().put("now", now());
@@ -1651,10 +1656,11 @@ public final class Engine implements AutoCloseable {
         c.merge(r.status.name(), 1, Integer::sum);
         if (waiting) c.merge("WAITING", 1, Integer::sum);
         if (wanted != null && !(wanted.contains(r.status.name()) || (waiting && wanted.contains("WAITING")))) continue;
-        if (matched++ < limit) list.add(summary(r));
+        if (matched >= offset && list.size() < limit) list.add(summary(r));
+        matched++;
       }
       c.forEach(counts::put);
-      out.put("matched", matched).put("total", all.size());
+      out.put("matched", matched).put("offset", offset).put("total", all.size());
       return out;
     } finally {
       lock.unlock();

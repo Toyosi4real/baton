@@ -337,8 +337,9 @@ const Overview = {
 // ---------------------------------------------------------------- runs list
 
 const Runs = {
-  filter: { status: '', workflow: '', q: '' },
+  filter: { status: '', workflow: '', q: '' }, offset: 0, PAGE: 100,
   mount(main, params) {
+    this.offset = 0;
     if (params.get('workflow')) this.filter.workflow = params.get('workflow');
     if (params.get('status')) this.filter.status = params.get('status').toUpperCase() === 'RUNNING' ? 'RUNNING,COMPENSATING' : params.get('status').toUpperCase();
     const f = this.filter;
@@ -346,8 +347,8 @@ const Runs = {
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Runs'), h('p', {}, 'Every run the engine remembers, newest first.'))),
       h('div', { class: 'toolbar' },
         h('div', { class: 'tabs', id: 'status-tabs', role: 'tablist' }),
-        h('select', { id: 'wf-filter', 'aria-label': 'Workflow', onchange: (e) => { f.workflow = e.target.value; refresh(0); } }, h('option', { value: '' }, 'All workflows')),
-        h('input', { class: 'search', type: 'search', placeholder: 'Search id, key or input', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; refresh(0); } })),
+        h('select', { id: 'wf-filter', 'aria-label': 'Workflow', onchange: (e) => { f.workflow = e.target.value; this.offset = 0; refresh(0); } }, h('option', { value: '' }, 'All workflows')),
+        h('input', { class: 'search', type: 'search', placeholder: 'Search id, key or input', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; this.offset = 0; refresh(0); } })),
       h('section', { class: 'card' }, h('div', { class: 'table-wrap', id: 'runs-table' })),
       h('div', { class: 'foot-note', id: 'runs-foot' }));
     api('/workflows').then((d) => {
@@ -358,18 +359,21 @@ const Runs = {
   },
   async update() {
     const f = this.filter;
-    const q = new URLSearchParams({ limit: '100' });
+    const q = new URLSearchParams({ limit: String(this.PAGE) });
+    if (this.offset) q.set('offset', String(this.offset));
     if (f.status) q.set('status', f.status);
     if (f.workflow) q.set('workflow', f.workflow);
     if (f.q.trim()) q.set('q', f.q.trim());
     const d = await api(`/runs?${q}`);
+    // The page being read can empty out from under the reader, when runs are deleted or stop matching; step back to the last one there is.
+    if (!d.runs.length && this.offset && d.matched <= this.offset) { this.offset = Math.max(0, Math.floor((d.matched - 1) / this.PAGE) * this.PAGE); return this.update(); }
     const c = d.counts;
     const undoing = c.COMPENSATING || 0, undone = c.COMPENSATED || 0, stuck = c.COMPENSATION_FAILED || 0;
     // The two tabs about undoing appear once a run has been undone, so a console that never uses it looks as it did.
     const tabs = [['', 'All', c.RUNNING + c.COMPLETED + c.FAILED + c.CANCELLED + undoing + undone + stuck], ['RUNNING,COMPENSATING', 'Running', c.RUNNING + undoing], ['WAITING', 'Waiting', c.WAITING], ['COMPLETED', 'Completed', c.COMPLETED], ['FAILED', 'Failed', c.FAILED],
       (undone || f.status === 'COMPENSATED') && ['COMPENSATED', 'Undone', undone], (stuck || f.status === 'COMPENSATION_FAILED') && ['COMPENSATION_FAILED', 'Undo failed', stuck],
       ['CANCELLED', 'Cancelled', c.CANCELLED]].filter(Boolean);
-    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; refresh(0); } }, label, h('b', {}, num(n)))));
+    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; this.offset = 0; refresh(0); } }, label, h('b', {}, num(n)))));
     if (!d.runs.length) {
       $('#runs-table').replaceChildren(h('div', { class: 'empty' }, h('b', {}, d.total ? 'No runs match' : 'No runs yet'), d.total ? 'Try another status or clear the search.' : 'Start one from a workflow\'s page.'));
     } else {
@@ -386,7 +390,11 @@ const Runs = {
           h('td', { class: 'num hide-s muted' }, ago(r.started_at, d.now)),
           h('td', { class: 'num mono' }, dur(r.duration_ms)))))));
     }
-    $('#runs-foot').replaceChildren(h('span', {}, d.matched > d.runs.length ? `Showing the newest ${d.runs.length} of ${num(d.matched)} matching runs` : `${num(d.matched)} ${d.matched === 1 ? 'run' : 'runs'}`));
+    const paged = d.matched > d.runs.length, from = this.offset + 1, to = this.offset + d.runs.length;
+    const turn = (label, by, off) => h('button', { class: 'btn small', type: 'button', 'data-focus': `page-${label}`, disabled: off, onclick: () => { this.offset = Math.max(0, this.offset + by); window.scrollTo(0, 0); refresh(0); } }, label);
+    $('#runs-foot').replaceChildren(
+      h('span', {}, paged ? (this.offset ? `Showing ${num(from)} to ${num(to)} of ${num(d.matched)} matching runs, newest first` : `Showing the newest ${d.runs.length} of ${num(d.matched)} matching runs`) : `${num(d.matched)} ${d.matched === 1 ? 'run' : 'runs'}`),
+      paged && h('span', { class: 'pager' }, turn('Newer', -this.PAGE, this.offset === 0), turn('Older', this.PAGE, to >= d.matched)));
   },
 };
 
