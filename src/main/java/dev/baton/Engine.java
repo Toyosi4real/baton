@@ -959,6 +959,10 @@ public final class Engine implements AutoCloseable {
     try {
       Run run = need(runId);
       if (name == null || name.isBlank()) throw new IllegalArgumentException("a signal needs a 'name'");
+      if (name.length() > 200) throw new IllegalArgumentException("a signal's 'name' can be at most 200 characters");
+      // The payload becomes the output of the step that waits for it, and is held to the same limit as any other output.
+      if (payload != null && Json.bytes(payload).length > MAX_OUTPUT_BYTES)
+        throw new IllegalArgumentException("the signal's payload is larger than 256 KB, the most a step's output can be");
       if (run.status != RunStatus.RUNNING) throw new Conflict("this run " + said(run.status) + " and no longer accepts signals");
       ObjectNode e = ev("signal", run).put("name", name);
       e.set("payload", payload == null ? NullNode.instance : payload);

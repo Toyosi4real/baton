@@ -201,6 +201,21 @@ class EngineTest {
     }
   }
 
+  @Test void aSignalsPayloadIsHeldToTheLimitOnAStepsOutput() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
+      String id = start(e, "w", "{}");
+      awaitStep(e, id, "ask", "WAITING");
+      String why = assertThrows(IllegalArgumentException.class, () -> e.signal(id, "go", Json.obj().put("blob", "x".repeat(300_000)))).getMessage();
+      assertTrue(why.contains("payload is larger than 256 KB"), why);
+      assertTrue(assertThrows(IllegalArgumentException.class, () -> e.signal(id, "g".repeat(201), null)).getMessage().contains("at most 200 characters"));
+      // Nothing was recorded for either, and the step is still waiting for a payload it can hold.
+      assertEquals(2, e.run(id).get("history").size());
+      e.signal(id, "go", Json.obj().put("blob", "x".repeat(200_000)));
+      assertEquals(200_000, step(await(e, id, "COMPLETED"), "ask").get("output").get("blob").asText().length());
+    }
+  }
+
   @Test void aSignalThatArrivesEarlyIsKept() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("""
