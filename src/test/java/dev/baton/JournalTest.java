@@ -93,7 +93,8 @@ class JournalTest {
     Path file = dir.resolve("journal.log");
     try (Journal j = Journal.open(file, r -> { })) {
       // The same JVM asking again is told the same thing another process would be.
-      assertThrows(Exception.class, () -> Journal.open(file, r -> { }));
+      IOException e = assertThrows(IOException.class, () -> Journal.open(file, r -> { }));
+      assertTrue(e.getMessage().contains("is using " + dir.toAbsolutePath()), e.getMessage());
     }
   }
 }

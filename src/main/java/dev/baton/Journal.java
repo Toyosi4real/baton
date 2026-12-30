@@ -10,6 +10,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -72,7 +73,8 @@ final class Journal implements AutoCloseable {
   }
 
   private void lockFile() throws IOException {
-    fileLock = ch.tryLock();
+    // A lock held by another process comes back as null; one held elsewhere in this process is an exception.
+    try { fileLock = ch.tryLock(); } catch (OverlappingFileLockException e) { fileLock = null; }
     if (fileLock == null) {
       raf.close();
       throw new IOException("another Baton process is using " + path.toAbsolutePath().getParent());
