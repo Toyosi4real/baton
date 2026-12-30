@@ -303,6 +303,27 @@ class EngineTest {
     }
   }
 
+  @Test void aSignalThatComesAfterItsStepHasHadOneIsRefused() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","steps":[
+            {"id":"ask","type":"wait","params":{"signal":"approve"}},
+            {"id":"never","type":"wait","when":"input.big == true","params":{"signal":"second-look"}},
+            {"id":"nap","type":"sleep","needs":["ask"],"params":{"duration_ms":60000}},
+            {"id":"ship","type":"wait","needs":["nap"],"params":{"signal":"shipped"}}]}"""));
+      String id = start(e, "w", "{\"big\":false}");
+      e.signal(id, "approve", Json.obj().put("approved", true));
+      awaitStep(e, id, "nap", "WAITING");
+      // Two people decide at once: the second must not be told that their refusal was taken.
+      assertEquals("step 'ask' has already had its 'approve' signal, so this one was not delivered",
+          assertThrows(Engine.Conflict.class, () -> e.signal(id, "approve", Json.obj().put("approved", false))).getMessage());
+      assertEquals("step 'never' waits for 'second-look' but was skipped, so this one was not delivered",
+          assertThrows(Engine.Conflict.class, () -> e.signal(id, "second-look", null)).getMessage());
+      e.signal(id, "shipped", null);   // its step has not started, so it is kept
+      assertTrue(step(e.run(id), "ask").get("output").get("approved").asBoolean());
+    }
+  }
+
   @Test void aSignalsPayloadIsHeldToTheLimitOnAStepsOutput() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));

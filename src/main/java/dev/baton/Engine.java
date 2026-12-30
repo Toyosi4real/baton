@@ -1149,17 +1149,28 @@ public final class Engine implements AutoCloseable {
   }
 
   /**
-   * Refuses a signal that no step of the run could ever take. It would be kept and never used, and whoever sent
-   * 'aprove' would be told it had worked while the run went on waiting for 'approve'.
+   * Refuses a signal that no step of the run can take, or can take any more. It would be kept and never used, and
+   * whoever sent 'aprove' would be told it had worked while the run went on waiting for 'approve'; so would whoever
+   * sent a refusal just after someone else had approved.
    */
   private static void unheard(Run run, String name) {
     List<String> names = new ArrayList<>();
+    String taken = null;
     for (Defs.Step s : run.def.steps()) {
       if (!s.type().equals("wait")) continue;
-      String waited = s.params().path("signal").asText();
-      if (waited.equals(name) || waited.contains("{{")) return;   // a name built from the run's data is only known when the step starts
+      StepState st = run.steps.get(s.id());
+      String waited = st.signal != null ? st.signal : s.params().path("signal").asText();
+      boolean over = st.status != StepStatus.PENDING && st.status != StepStatus.WAITING;
+      // A name built from the run's data is only known when the step starts.
+      if (!over && (waited.equals(name) || (st.signal == null && waited.contains("{{")))) return;
+      if (waited.equals(name)) taken = "step '" + s.id() + "' " + switch (st.status) {
+        case COMPLETED -> "has already had its '" + name + "' signal";
+        case SKIPPED -> "waits for '" + name + "' but was skipped";
+        default -> "no longer waits for '" + name + "'";
+      };
       if (!names.contains(waited)) names.add(waited);
     }
+    if (taken != null) throw new Conflict(taken + ", so this one was not delivered");
     if (names.isEmpty()) throw new IllegalArgumentException("no step of this run waits for a signal, so '" + name + "' could not be delivered");
     throw new IllegalArgumentException("no step of this run waits for a signal called '" + name + "'; it waits for "
         + String.join(" and ", names.stream().map(n -> "'" + n + "'").toList()));
