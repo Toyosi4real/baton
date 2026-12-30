@@ -125,6 +125,10 @@ public final class Defs {
         throw new Invalid("step '" + id + "': a wait step's time limit goes in params.timeout_ms, not in the step's timeout_ms");
       if (checkParams && timeout > 0 && type.equals("sleep"))
         throw new Invalid("step '" + id + "': a sleep step cannot have a timeout_ms; it ends after params.duration_ms");
+      // Nor does it try them again: a sleep cannot fail, and a wait that ran out of time is not helped by waiting once more.
+      if (checkParams && s.hasNonNull("retry") && Steps.NATIVE.contains(type))
+        throw new Invalid("step '" + id + "': a " + type + " step is never tried again, so it cannot have a 'retry'"
+            + (type.equals("wait") ? "; give it a longer params.timeout_ms instead" : ""));
       String when = s.path("when").isTextual() && !s.get("when").textValue().isBlank() ? s.get("when").textValue() : null;
       Expr.Node cond = null;
       if (when != null) {

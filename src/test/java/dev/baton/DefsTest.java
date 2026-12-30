@@ -62,6 +62,17 @@ class DefsTest {
         1, Steps.builtins(), false);
   }
 
+  @Test void aRetryOnAWaitOrSleepStepIsRefusedBecauseItWouldNeverBeUsed() {
+    String wait = reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"retry\":{\"max_attempts\":3},\"params\":{\"signal\":\"go\",\"timeout_ms\":50}}]}");
+    assertTrue(wait.contains("a wait step is never tried again") && wait.contains("longer params.timeout_ms"), wait);
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\",\"retry\":{\"max_attempts\":3},\"params\":{\"duration_ms\":10}}]}")
+        .contains("a sleep step is never tried again"));
+    parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"retry\":null,\"params\":{\"signal\":\"go\"}}]}");
+    // One saved before this rule existed still loads from the journal.
+    Defs.parse(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\",\"retry\":{\"max_attempts\":3},\"params\":{\"duration_ms\":10}}]}"),
+        1, Steps.builtins(), false);
+  }
+
   @Test void aFieldTheEngineWouldIgnoreIsRefusedWithTheOneThatWasProbablyMeant() {
     String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"},{\"id\":\"b\",\"type\":\"simulate\",%s}]}";
     String why = reason(one.formatted("\"need\":[\"a\"]"));
