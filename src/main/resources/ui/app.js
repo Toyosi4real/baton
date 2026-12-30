@@ -351,7 +351,7 @@ const Runs = {
     main.replaceChildren(
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Runs'), h('p', {}, 'Every run the engine remembers, newest first.'))),
       h('div', { class: 'toolbar' },
-        h('div', { class: 'tabs', id: 'status-tabs', role: 'tablist' }),
+        h('div', { class: 'tabs', id: 'status-tabs', role: 'tablist', 'aria-label': 'Status', onkeydown: (e) => this.arrow(e) }),
         h('select', { id: 'wf-filter', 'aria-label': 'Workflow', onchange: (e) => { f.workflow = e.target.value; this.offset = 0; refresh(0); } }, h('option', { value: '' }, 'All workflows')),
         h('input', { class: 'search', type: 'search', placeholder: 'Search id, key or input', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; this.offset = 0; refresh(0); } })),
       h('section', { class: 'card' }, h('div', { class: 'table-wrap', id: 'runs-table' })),
@@ -361,6 +361,15 @@ const Runs = {
       if (!sel) return;
       d.workflows.forEach((w) => sel.append(h('option', { value: w.name, selected: w.name === f.workflow }, w.name)));
     }).catch(() => {});
+  },
+  /** The arrow keys move along the status tabs, as they do in any row of tabs; Tab itself passes over the row in one step. */
+  arrow(e) {
+    const tabs = [...$('#status-tabs').children], i = tabs.indexOf(document.activeElement), last = tabs.length - 1;
+    const to = { ArrowRight: i === last ? 0 : i + 1, ArrowLeft: i === 0 ? last : i - 1, Home: 0, End: last }[e.key];
+    if (i < 0 || to === undefined) return;
+    e.preventDefault();
+    tabs[to].focus();
+    tabs[to].click();
   },
   async update() {
     const f = this.filter;
@@ -378,7 +387,7 @@ const Runs = {
     const tabs = [['', 'All', c.RUNNING + c.COMPLETED + c.FAILED + c.CANCELLED + undoing + undone + stuck], ['RUNNING,COMPENSATING', 'Running', c.RUNNING + undoing], ['WAITING', 'Waiting', c.WAITING], ['COMPLETED', 'Completed', c.COMPLETED], ['FAILED', 'Failed', c.FAILED],
       (undone || f.status === 'COMPENSATED') && ['COMPENSATED', 'Undone', undone], (stuck || f.status === 'COMPENSATION_FAILED') && ['COMPENSATION_FAILED', 'Undo failed', stuck],
       ['CANCELLED', 'Cancelled', c.CANCELLED]].filter(Boolean);
-    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; this.offset = 0; refresh(0); } }, label, h('b', {}, num(n)))));
+    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', tabindex: v === (tabs.some((t) => t[0] === f.status) ? f.status : '') ? 0 : -1, 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; this.offset = 0; refresh(0); } }, label, h('b', {}, num(n)))));
     if (!d.runs.length) {
       $('#runs-table').replaceChildren(h('div', { class: 'empty' }, h('b', {}, d.total ? 'No runs match' : 'No runs yet'), d.total ? 'Try another status or clear the search.' : 'Start one from a workflow\'s page.'));
     } else {
