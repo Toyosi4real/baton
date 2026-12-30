@@ -63,6 +63,9 @@ const undoIcon = (attrs = {}) => s('path', { d: 'M4.2 2.2 1.6 4.8l2.6 2.6M1.9 4.
 /** Said wherever work is being held back because an administrator paused the engine. */
 const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}, 'The engine is paused. '), `Nothing new starts until it is resumed. ${rest} `, h('a', { class: 'inline', href: '#/admin' }, 'Open Admin'));
 
+/** Said while the journal cannot be written: nothing on the page can change until it can. */
+const journalBanner = (why) => h('div', { class: 'banner s-FAILED', role: 'alert' }, h('b', {}, 'The journal cannot be written. '), `${why}. No run moves on and every change is refused, so that nothing is done that is not recorded. The engine carries on by itself once there is room or the disk answers again.`);
+
 /** Shows a run as waiting when it is only held up by a signal. */
 const shown = (run) => (run.status === 'RUNNING' && run.waiting_for ? 'WAITING' : run.status);
 
@@ -274,7 +277,7 @@ const Overview = {
   async update() {
     const d = await api('/stats');
     const t = d.totals, undone = t.compensated || 0, stuck = t.compensation_failed || 0, finished = t.completed + t.failed + undone + stuck;
-    $('#paused-note').replaceChildren(d.paused ? pausedBanner('New runs are accepted and wait; steps that were running finish.') : '');
+    put($('#paused-note'), d.storage.journal_error && journalBanner(d.storage.journal_error), d.paused && pausedBanner('New runs are accepted and wait; steps that were running finish.'));
     const tile = (k, v, unit, status) => h('div', { class: 'tile' }, h('div', { class: 'k' }, status && h('span', { class: `dot s-${status}` }), k), h('div', { class: 'v' }, v, unit && h('small', {}, unit)));
     $('#tiles').replaceChildren(
       tile('Running now', num(t.running + (t.compensating || 0)), null, 'RUNNING'),
@@ -880,7 +883,7 @@ const Admin = {
   async update() {
     const d = await api('/admin');
     this.data = d;
-    $('#admin-note').replaceChildren();
+    put($('#admin-note'), d.storage.journal_error && journalBanner(d.storage.journal_error));
     this.drawEngine(d);
     this.drawLimits(d);
     this.drawBulk();
