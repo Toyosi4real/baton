@@ -343,17 +343,36 @@ const Overview = {
 
 const Runs = {
   filter: { status: '', workflow: '', q: '' }, offset: 0, PAGE: 100,
+  /**
+   * The address of the list as it is being read. It is kept in the address bar, so that a reload, a bookmark or a
+   * link sent to someone shows the same runs, and the way back from a run leads to the place it was opened from.
+   */
+  href() {
+    const f = this.filter, q = new URLSearchParams();
+    if (f.status) q.set('status', f.status === 'RUNNING,COMPENSATING' ? 'running' : f.status.toLowerCase());
+    if (f.workflow) q.set('workflow', f.workflow);
+    if (f.q.trim()) q.set('q', f.q.trim());
+    if (this.offset) q.set('offset', String(this.offset));
+    return `#/runs${q.size ? `?${q}` : ''}`;
+  },
+  /** Asks for the list again after the reader changed what they want to see, starting from the newest unless told otherwise. */
+  show(offset = 0) {
+    this.offset = offset;
+    history.replaceState(null, '', this.href());
+    refresh(0);
+  },
   mount(main, params) {
-    this.offset = 0;
-    if (params.get('workflow')) this.filter.workflow = params.get('workflow');
-    if (params.get('status')) this.filter.status = params.get('status').toUpperCase() === 'RUNNING' ? 'RUNNING,COMPENSATING' : params.get('status').toUpperCase();
-    const f = this.filter;
+    const f = this.filter, status = (params.get('status') || '').toUpperCase();
+    f.status = status === 'RUNNING' ? 'RUNNING,COMPENSATING' : status;
+    f.workflow = params.get('workflow') || '';
+    f.q = params.get('q') || '';
+    this.offset = /^\d{1,7}$/.test(params.get('offset') || '') ? Number(params.get('offset')) : 0;
     main.replaceChildren(
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Runs'), h('p', {}, 'Every run the engine remembers, newest first.'))),
       h('div', { class: 'toolbar' },
         h('div', { class: 'tabs', id: 'status-tabs', role: 'tablist', 'aria-label': 'Status', onkeydown: (e) => this.arrow(e) }),
-        h('select', { id: 'wf-filter', 'aria-label': 'Workflow', onchange: (e) => { f.workflow = e.target.value; this.offset = 0; refresh(0); } }, h('option', { value: '' }, 'All workflows')),
-        h('input', { class: 'search', type: 'search', placeholder: 'Search id, key or input', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; this.offset = 0; refresh(0); } })),
+        h('select', { id: 'wf-filter', 'aria-label': 'Workflow', onchange: (e) => { f.workflow = e.target.value; this.show(); } }, h('option', { value: '' }, 'All workflows')),
+        h('input', { class: 'search', type: 'search', placeholder: 'Search id, key or input', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; this.show(); } })),
       h('section', { class: 'card' }, h('div', { class: 'table-wrap', id: 'runs-table' })),
       h('div', { class: 'foot-note', id: 'runs-foot' }));
     api('/workflows').then((d) => {
@@ -361,6 +380,10 @@ const Runs = {
       if (!sel) return;
       d.workflows.forEach((w) => sel.append(h('option', { value: w.name, selected: w.name === f.workflow }, w.name)));
     }).catch(() => {});
+  },
+  fail(e) {
+    $('#runs-table').replaceChildren(h('div', { class: 'empty' }, h('b', {}, 'The runs could not be listed'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: '#/runs' }, 'Show every run'))));
+    $('#runs-foot').replaceChildren();
   },
   /** The arrow keys move along the status tabs, as they do in any row of tabs; Tab itself passes over the row in one step. */
   arrow(e) {
@@ -380,14 +403,14 @@ const Runs = {
     if (f.q.trim()) q.set('q', f.q.trim());
     const d = await api(`/runs?${q}`);
     // The page being read can empty out from under the reader, when runs are deleted or stop matching; step back to the last one there is.
-    if (!d.runs.length && this.offset && d.matched <= this.offset) { this.offset = Math.max(0, Math.floor((d.matched - 1) / this.PAGE) * this.PAGE); return this.update(); }
+    if (!d.runs.length && this.offset && d.matched <= this.offset) { this.offset = Math.max(0, Math.floor((d.matched - 1) / this.PAGE) * this.PAGE); history.replaceState(null, '', this.href()); return this.update(); }
     const c = d.counts;
     const undoing = c.COMPENSATING || 0, undone = c.COMPENSATED || 0, stuck = c.COMPENSATION_FAILED || 0;
     // The two tabs about undoing appear once a run has been undone, so a console that never uses it looks as it did.
     const tabs = [['', 'All', c.RUNNING + c.COMPLETED + c.FAILED + c.CANCELLED + undoing + undone + stuck], ['RUNNING,COMPENSATING', 'Running', c.RUNNING + undoing], ['WAITING', 'Waiting', c.WAITING], ['COMPLETED', 'Completed', c.COMPLETED], ['FAILED', 'Failed', c.FAILED],
       (undone || f.status === 'COMPENSATED') && ['COMPENSATED', 'Undone', undone], (stuck || f.status === 'COMPENSATION_FAILED') && ['COMPENSATION_FAILED', 'Undo failed', stuck],
       ['CANCELLED', 'Cancelled', c.CANCELLED]].filter(Boolean);
-    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', tabindex: v === (tabs.some((t) => t[0] === f.status) ? f.status : '') ? 0 : -1, 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; this.offset = 0; refresh(0); } }, label, h('b', {}, num(n)))));
+    $('#status-tabs').replaceChildren(...tabs.map(([v, label, n]) => h('button', { type: 'button', role: 'tab', tabindex: v === (tabs.some((t) => t[0] === f.status) ? f.status : '') ? 0 : -1, 'data-focus': `tab-${v || 'all'}`, 'aria-selected': f.status === v, class: f.status === v ? 'on' : '', onclick: () => { f.status = v; this.show(); } }, label, h('b', {}, num(n)))));
     if (!d.runs.length) {
       $('#runs-table').replaceChildren(h('div', { class: 'empty' }, h('b', {}, d.total ? 'No runs match' : 'No runs yet'), d.total ? 'Try another status or clear the search.' : 'Start one from a workflow\'s page.'));
     } else {
@@ -405,7 +428,7 @@ const Runs = {
           h('td', { class: 'num mono' }, dur(r.duration_ms)))))));
     }
     const paged = d.matched > d.runs.length, from = this.offset + 1, to = this.offset + d.runs.length;
-    const turn = (label, by, off) => h('button', { class: 'btn small', type: 'button', 'data-focus': `page-${label}`, disabled: off, onclick: () => { this.offset = Math.max(0, this.offset + by); window.scrollTo(0, 0); refresh(0); } }, label);
+    const turn = (label, by, off) => h('button', { class: 'btn small', type: 'button', 'data-focus': `page-${label}`, disabled: off, onclick: () => { window.scrollTo(0, 0); this.show(Math.max(0, this.offset + by)); } }, label);
     put($('#runs-foot'),
       h('span', {}, paged ? (this.offset ? `Showing ${num(from)} to ${num(to)} of ${num(d.matched)} matching runs, newest first` : `Showing the newest ${d.runs.length} of ${num(d.matched)} matching runs`) : `${num(d.matched)} ${d.matched === 1 ? 'run' : 'runs'}`),
       paged && h('span', { class: 'pager' }, turn('Newer', -this.PAGE, this.offset === 0), turn('Older', this.PAGE, to >= d.matched)));
@@ -445,12 +468,12 @@ const RunPage = {
   mount(main, params, id) {
     this.id = id; this.data = null; this.sig = null; this.form = null;
     state.selected = null;
-    main.replaceChildren(h('div', { class: 'crumbs' }, h('a', { href: '#/runs' }, 'Runs'), '/', h('span', { class: 'mono' }, id)), h('div', { id: 'run' }, h('div', { class: 'empty' }, 'Loading…')));
+    main.replaceChildren(h('div', { class: 'crumbs' }, h('a', { href: Runs.href() }, 'Runs'), '/', h('span', { class: 'mono' }, id)), h('div', { id: 'run' }, h('div', { class: 'empty' }, 'Loading…')));
     clearInterval(this.tick);
     this.tick = setInterval(() => { if (this.data && inProgress(this.data)) refresh(600); }, 1500);
   },
   unmount() { clearInterval(this.tick); },
-  fail(e) { $('#run').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This run is not available'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: '#/runs' }, 'Back to runs'))))); },
+  fail(e) { $('#run').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This run is not available'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: Runs.href() }, 'Back to runs'))))); },
   select(id) {
     // Choosing a step draws the page again, so what the keyboard was on is found again in the new one.
     const key = focusKey(document.activeElement);
