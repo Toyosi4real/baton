@@ -61,6 +61,14 @@ public final class Api implements AutoCloseable {
           json(x, 200, Json.obj().put("name", "baton").put("version", version).put("needs_key", key != null || engine.hasKeys()).put("demo", demo));
           return;
         }
+        if (path.equals("/api/health")) {
+          String m = x.getRequestMethod();
+          if (!m.equals("GET") && !m.equals("HEAD")) { noSuch(x, new String[] {"health"}); return; }
+          // Whoever asks may have no key, so it says what is wrong but not the system's own message about it.
+          String wrong = engine.trouble();
+          json(x, wrong == null ? 200 : 503, wrong == null ? Json.obj().put("status", "ok") : Json.obj().put("status", "failing").put("error", wrong));
+          return;
+        }
         String who = caller(x);
         if (who == null) {
           x.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"baton\"");
@@ -301,7 +309,7 @@ public final class Api implements AutoCloseable {
   static String allow(String[] p) {
     int n = p.length;
     return switch (p[0]) {
-      case "stats", "metrics", "events" -> n == 1 ? READ : null;
+      case "stats", "metrics", "events", "health", "meta" -> n == 1 ? READ : null;
       case "workflows" -> n == 1 ? BOTH : n == 2 ? (p[1].equals("validate") ? WRITE : "GET, HEAD, DELETE") : n == 3 && p[2].equals("runs") ? WRITE : null;
       case "runs" -> n <= 2 ? READ : n == 3 && java.util.Set.of("cancel", "compensate", "retry", "signal").contains(p[2]) ? WRITE : null;
       case "admin" -> n == 1 ? READ : switch (p[1]) {

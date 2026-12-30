@@ -429,6 +429,16 @@ class ApiTest {
     }
   }
 
+  @Test void healthNeedsNoKeyAndIsStillWellWhenPaused() throws Exception {
+    HttpRequest probe = HttpRequest.newBuilder(URI.create(base + "/api/health")).build();   // this server has a key, and the probe does not
+    assertEquals(200, http.send(probe, HttpResponse.BodyHandlers.ofString()).statusCode());
+    assertEquals(200, post("/api/admin/engine/pause", null).status());
+    assertEquals("{\"status\":\"ok\"}", http.send(probe, HttpResponse.BodyHandlers.ofString()).body());
+    HttpResponse<String> r = http.send(HttpRequest.newBuilder(probe.uri()).POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(405, r.statusCode());
+    assertEquals("GET, HEAD", r.headers().firstValue("Allow").orElse(""));
+  }
+
   @Test void anHttpStepIsNotSentWithoutAHeaderItsWorkflowAskedFor() throws Exception {
     AtomicLong calls = new AtomicLong();
     HttpServer open = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

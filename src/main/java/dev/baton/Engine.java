@@ -206,7 +206,7 @@ public final class Engine implements AutoCloseable {
   private long changes;
   private long liveEvents, droppedEvents;
   private int recoveredRuns, interruptedSteps;
-  private boolean closed;
+  private volatile boolean closed;
 
   // While the journal cannot be written nothing changes, since a change is only made once it is written down.
   private static final long JOURNAL_RETRY_MS = 500;
@@ -1126,6 +1126,9 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try { journalWorks(false); } finally { lock.unlock(); }
   }
+
+  /** Why the engine cannot do its work at this moment, or null if it can. Being paused is not trouble: someone chose it. */
+  public String trouble() { return closed ? "the engine is shutting down" : journalError != null ? "the journal cannot be written" : null; }
 
   Journal journal() { return journal; }
 

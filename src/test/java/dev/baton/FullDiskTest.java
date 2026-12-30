@@ -165,11 +165,15 @@ class FullDiskTest {
       HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/workflows/w/runs")).POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
       assertEquals(503, r.statusCode());
       assertTrue(r.body().contains("cannot write its journal (No space left on device), so this was not recorded"), r.body());
+      HttpResponse<String> health = http.send(HttpRequest.newBuilder(URI.create(base + "/api/health")).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(503, health.statusCode());
+      assertEquals("{\"status\":\"failing\",\"error\":\"the journal cannot be written\"}", health.body());
       String metrics = http.send(HttpRequest.newBuilder(URI.create(base + "/api/metrics")).build(), HttpResponse.BodyHandlers.ofString()).body();
       assertTrue(metrics.contains("\nbaton_journal_failing 1\n"), metrics);
       disk.full = false;
       r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/workflows/w/runs")).POST(HttpRequest.BodyPublishers.ofString("{}")).build(), HttpResponse.BodyHandlers.ofString());
       assertEquals(201, r.statusCode());
+      assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(base + "/api/health")).build(), HttpResponse.BodyHandlers.ofString()).statusCode());
       metrics = http.send(HttpRequest.newBuilder(URI.create(base + "/api/metrics")).build(), HttpResponse.BodyHandlers.ofString()).body();
       assertTrue(metrics.contains("\nbaton_journal_failing 0\n"), metrics);
     } finally {

@@ -168,7 +168,7 @@ For one workflow: retry every failed run from the step that failed, or cancel ev
 
 **Access keys**
 
-A key is made on the Admin page with a name saying who or what it is for. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call to the API needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up keeps working beside these, which is also the way back in if every key has been lost.
+A key is made on the Admin page with a name saying who or what it is for. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call that reads or changes anything needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up keeps working beside these, which is also the way back in if every key has been lost.
 
 **Status and audit trail**
 
@@ -216,9 +216,10 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `GET /api/stats` | Counts, durations, waiting runs, failing steps |
 | `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written. Run counts are of the runs the engine remembers, so they are gauges |
 | `GET /api/events` | Server-sent stream that says when something changed |
+| `GET /api/health` | For a load balancer or a monitor: 200 while the engine can do its work, 503 with the reason while it cannot write its journal or is shutting down. A paused engine is well. Never needs the key |
 | `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
-Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal. With `--key`, or once an access key has been created, every call except `/api/meta` needs `Authorization: Bearer <key>`.
+Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal. With `--key`, or once an access key has been created, every call except `/api/meta` and `/api/health` needs `Authorization: Bearer <key>`.
 
 The calls behind the Admin page:
 
