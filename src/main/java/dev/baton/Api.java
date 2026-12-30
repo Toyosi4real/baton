@@ -28,6 +28,7 @@ public final class Api implements AutoCloseable {
   private final Engine engine;
   private final HttpServer server;
   private final String key;
+  private final String host;
   private final boolean demo;
   private final String version;
   private volatile boolean stopping;
@@ -35,6 +36,7 @@ public final class Api implements AutoCloseable {
   public Api(Engine engine, String host, int port, String key, boolean demo, String version) throws IOException {
     this.engine = engine;
     this.key = key;
+    this.host = host;
     this.demo = demo;
     this.version = version;
     server = HttpServer.create(new InetSocketAddress(host, port), 128);
@@ -63,6 +65,11 @@ public final class Api implements AutoCloseable {
         if (who == null) {
           x.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"baton\"");
           json(x, 401, error("this server needs a key: send 'Authorization: Bearer <key>'"));
+          return;
+        }
+        if (who.equals(NO_KEY) && !ownName(x)) {
+          json(x, 403, error("this request was addressed to '" + x.getRequestHeaders().getFirst("Host") + "', which is not a name this server goes by, "
+              + "and it asks for no key, so it was refused; use its IP address or localhost, or create an access key, after which any name is accepted"));
           return;
         }
         if (who.equals(NO_KEY) && fromAnotherSite(x)) {
@@ -372,6 +379,25 @@ public final class Api implements AutoCloseable {
     String host = x.getRequestHeaders().getFirst("Host");
     int at = origin.indexOf("://");
     return host == null || at < 0 || !origin.substring(at + 3).equalsIgnoreCase(host);
+  }
+
+  private static final java.util.regex.Pattern IPV4 = java.util.regex.Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
+
+  /**
+   * Whether the request names this server the way its owner would: by an IP address, as localhost, or by the name
+   * given with --host. A page on another site can point its own name at 127.0.0.1 once it has loaded (DNS
+   * rebinding); the browser then treats this server as part of that site, sends no Origin that differs, and lets
+   * the page read the answers. The one thing such a request cannot hide is the name it was sent to.
+   */
+  private boolean ownName(HttpExchange x) {
+    String h = x.getRequestHeaders().getFirst("Host");
+    if (h == null || h.isBlank()) return true;   // no browser leaves it out
+    h = h.strip().toLowerCase(Locale.ROOT);
+    if (h.startsWith("[")) return true;          // an IPv6 address
+    int colon = h.lastIndexOf(':');
+    String name = colon < 0 ? h : h.substring(0, colon);
+    if (name.endsWith(".")) name = name.substring(0, name.length() - 1);
+    return IPV4.matcher(name).matches() || name.equals("localhost") || name.endsWith(".localhost") || name.equalsIgnoreCase(host);
   }
 
   /** Who is calling, as the audit trail will name them; null if a key is needed and the right one was not sent. */

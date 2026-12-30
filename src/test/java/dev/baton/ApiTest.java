@@ -292,6 +292,35 @@ class ApiTest {
     assertEquals(200, http.send(withKey, HttpResponse.BodyHandlers.ofString()).statusCode());
   }
 
+  /** Sends a GET with the Host header as given, which the HTTP client will not do, and returns the whole answer. */
+  private static String getAs(int port, String path, String host, String key) throws IOException {
+    try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
+      socket.getOutputStream().write(("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\n"
+          + (key == null ? "" : "Authorization: Bearer " + key + "\r\n") + "Connection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+      return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+    }
+  }
+
+  @Test void anOpenServerAnswersOnlyToANameOfItsOwn() throws Exception {
+    try (Engine open = new Engine(null, 4, 100, null); Api openApi = new Api(open, "127.0.0.1", 0, null, false, "test")) {
+      int port = openApi.port();
+      // A page that pointed its own name at this machine after loading: the browser would let it read the answer.
+      for (String name : new String[] {"rebind.attacker.example:" + port, "attacker.example", "127.0.0.1.attacker.example:" + port, "localhost.attacker.example"}) {
+        String refused = getAs(port, "/api/runs", name, null);
+        assertTrue(refused.startsWith("HTTP/1.1 403"), name + ": " + refused);
+        assertTrue(refused.contains("which is not a name this server goes by") && !refused.contains("\"runs\""), refused);
+      }
+      for (String name : new String[] {"127.0.0.1:" + port, "localhost:" + port, "LOCALHOST", "baton.localhost:" + port, "[::1]:" + port, "192.168.1.20:" + port, "localhost.:" + port})
+        assertTrue(getAs(port, "/api/runs", name, null).startsWith("HTTP/1.1 200"), String.valueOf(name));
+    }
+    // With a key the name does not matter: a page that borrowed the address still has no key to send.
+    assertTrue(getAs(api.port(), "/api/runs", "baton.internal.example", "s3cret").startsWith("HTTP/1.1 200"));
+    // A server started on a name answers to it.
+    try (Engine open = new Engine(null, 4, 100, null); Api named = new Api(open, "localhost", 0, null, false, "test")) {
+      assertTrue(getAs(named.port(), "/api/runs", "localhost:" + named.port(), null).startsWith("HTTP/1.1 200"));
+    }
+  }
+
   @Test void aMisspeltFieldInABodyIsRefusedRatherThanDropped() throws Exception {
     post("/api/workflows", "{\"name\":\"ask\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}");
     Res started = post("/api/workflows/ask/runs", "{\"inputs\":{\"order\":7}}");
