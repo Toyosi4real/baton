@@ -96,6 +96,12 @@ public final class Api implements AutoCloseable {
     String m = x.getRequestMethod().equals("HEAD") ? "GET" : x.getRequestMethod();
     Map<String, String> q = query(x);
     if (p.length == 1 && p[0].equals("stats") && m.equals("GET")) { json(x, 200, engine.stats()); return; }
+    if (p.length == 1 && p[0].equals("metrics") && m.equals("GET")) {
+      x.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+      x.getResponseHeaders().set("Cache-Control", "no-store");
+      send(x, 200, metrics().getBytes(StandardCharsets.UTF_8));
+      return;
+    }
     if (p.length == 1 && p[0].equals("events") && m.equals("GET")) {
       if (x.getRequestMethod().equals("HEAD")) { x.getResponseHeaders().set("Content-Type", "text/event-stream"); x.sendResponseHeaders(200, -1); return; }
       events(x);
@@ -166,6 +172,38 @@ public final class Api implements AutoCloseable {
       }
     }
     json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
+  }
+
+  /**
+   * The engine's numbers in the text format Prometheus and its relatives scrape. Run counts are of the runs the
+   * engine remembers, so they fall when old runs are forgotten: they are gauges, not counters.
+   */
+  private String metrics() {
+    JsonNode st = engine.stats(), t = st.get("totals"), lim = engine.limits();
+    StringBuilder sb = new StringBuilder();
+    sb.append("# HELP baton_runs Runs the engine remembers, by status.\n# TYPE baton_runs gauge\n");
+    for (String status : new String[] {"running", "completed", "failed", "cancelled", "compensating", "compensated", "compensation_failed"})
+      sb.append("baton_runs{status=\"").append(status).append("\"} ").append(t.get(status).asLong()).append('\n');
+    gauge(sb, "baton_runs_waiting", "Runs held up by a signal that has not come.", st.get("waiting").size());
+    sb.append("# HELP baton_workflow_runs Runs the engine remembers, by workflow and outcome.\n# TYPE baton_workflow_runs gauge\n");
+    for (JsonNode w : st.get("workflows"))
+      for (String state : new String[] {"active", "completed", "failed"})
+        sb.append("baton_workflow_runs{workflow=\"").append(w.get("name").asText()).append("\",state=\"").append(state).append("\"} ").append(w.get(state).asLong()).append('\n');
+    gauge(sb, "baton_steps_running", "Steps running at this moment.", lim.get("running").asLong());
+    gauge(sb, "baton_steps_queued", "Steps ready to run and waiting for a place under a limit.", lim.get("queued").asLong());
+    gauge(sb, "baton_steps_limit", "The most steps that may run at the same moment.", lim.get("max_steps").asLong());
+    gauge(sb, "baton_step_retries", "Attempts after the first, across the runs the engine remembers.", t.get("retries").asLong());
+    gauge(sb, "baton_run_duration_p50_seconds", "Typical duration of the completed runs the engine remembers.", t.get("p50_ms").asLong() / 1000.0);
+    gauge(sb, "baton_run_duration_p95_seconds", "Duration that 95% of those runs did not exceed.", t.get("p95_ms").asLong() / 1000.0);
+    gauge(sb, "baton_engine_paused", "1 while an administrator has the engine paused.", st.get("paused").asBoolean() ? 1 : 0);
+    gauge(sb, "baton_journal_bytes", "Size of the journal file.", st.get("storage").get("journal_bytes").asLong());
+    gauge(sb, "baton_journal_events", "Events the engine remembers.", st.get("storage").get("events").asLong());
+    gauge(sb, "baton_uptime_seconds", "Time since the engine started.", st.get("uptime_ms").asLong() / 1000.0);
+    return sb.toString();
+  }
+
+  private static void gauge(StringBuilder sb, String name, String help, Number value) {
+    sb.append("# HELP ").append(name).append(' ').append(help).append("\n# TYPE ").append(name).append(" gauge\n").append(name).append(' ').append(value).append('\n');
   }
 
   /** The calls behind the console's Admin page. Each one that changes something is written to the audit trail with who made it. */

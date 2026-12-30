@@ -290,6 +290,28 @@ class ApiTest {
     assertEquals(200, post("/api/runs/" + id + "/signal", "{\"name\":\"go\",\"payload\":{\"ok\":true}}").status());
   }
 
+  @Test void theEnginesNumbersCanBeScraped() throws Exception {
+    post("/api/workflows", "{\"name\":\"ok\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
+    post("/api/workflows", "{\"name\":\"ask\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}");
+    awaitRun(post("/api/workflows/ok/runs", "{}").body().get("id").asText(), "COMPLETED");
+    post("/api/workflows/ask/runs", "{}");
+    HttpRequest.Builder scrape = HttpRequest.newBuilder(URI.create(base + "/api/metrics"));
+    assertEquals(401, http.send(scrape.build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+    HttpResponse<String> r = http.send(scrape.header("Authorization", "Bearer s3cret").build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, r.statusCode());
+    assertEquals("text/plain; version=0.0.4; charset=utf-8", r.headers().firstValue("content-type").orElse(""));
+    java.util.List<String> lines = r.body().lines().toList();
+    for (String want : new String[] {"baton_runs{status=\"completed\"} 1", "baton_runs{status=\"running\"} 1", "baton_runs{status=\"failed\"} 0", "baton_runs_waiting 1",
+        "baton_workflow_runs{workflow=\"ask\",state=\"active\"} 1", "baton_workflow_runs{workflow=\"ok\",state=\"completed\"} 1",
+        "baton_steps_limit 16", "baton_engine_paused 0", "# TYPE baton_runs gauge"})
+      assertTrue(lines.contains(want), want + " is missing from:\n" + r.body());
+    // Every line is a comment or a name, optional labels, and a number: what a scraper will accept.
+    for (String line : lines)
+      assertTrue(line.startsWith("# ") || line.matches("[a-z0-9_]+(\\{[a-z_]+=\"[^\"]*\"(,[a-z_]+=\"[^\"]*\")*\\})? -?[0-9.]+(E-?[0-9]+)?"), line);
+    post("/api/admin/engine/pause", null);
+    assertTrue(http.send(scrape.build(), HttpResponse.BodyHandlers.ofString()).body().lines().toList().contains("baton_engine_paused 1"));
+  }
+
   @Test void aBodyThatIsNotJsonIsRefusedWithWhereItWentWrong() throws Exception {
     String cut = post("/api/workflows", "{\"name\":\"w\",\n \"steps\":[1,").body().get("error").asText();
     assertTrue(cut.startsWith("not valid JSON: ") && cut.endsWith("(line 2, column 13)"), cut);
