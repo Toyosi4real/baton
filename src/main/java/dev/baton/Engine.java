@@ -954,6 +954,8 @@ public final class Engine implements AutoCloseable {
           schedule(run.id, s.id(), st.wakeAt - now());
         }
       }
+      // A signal and its delivery are two records. If the stop came between them, the step would wait for ever for what the run already has.
+      for (String name : new ArrayList<>(run.signals.keySet())) deliver(run, name);
       advance(run);
     }
   }

@@ -278,6 +278,31 @@ class EngineTest {
     }
   }
 
+  @Test void aSignalThatWasAcceptedIsDeliveredWhereverTheProcessStopped() throws Exception {
+    Path whole = dir.resolve("whole");
+    String id;
+    try (Engine e = new Engine(whole, 4, 100, null)) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"early","steps":[
+            {"id":"work","type":"simulate","params":{"latency_ms":60}},
+            {"id":"ask","type":"wait","needs":["work"],"params":{"signal":"go"}}]}"""));
+      id = start(e, "early", "{}");
+      e.signal(id, "go", Json.parse("{\"n\":7}"));
+      await(e, id, "COMPLETED");
+    }
+    List<byte[]> records = new java.util.ArrayList<>();
+    Journal.open(whole.resolve("journal.log"), records::add).close();
+    int given = 0;
+    while (!Json.parse(records.get(given)).get("t").asText().equals("signal")) given++;
+    for (int kept = given + 1; kept <= records.size(); kept++) {
+      Path cut = dir.resolve("cut" + kept);
+      try (Journal j = Journal.open(cut.resolve("journal.log"), r -> { })) { for (byte[] r : records.subList(0, kept)) j.append(r); }
+      try (Engine e = new Engine(cut, 4, 100, null)) {
+        assertEquals(7, step(await(e, id, "COMPLETED"), "ask").get("output").get("n").asInt(), "stopped after " + kept + " records");
+      }
+    }
+  }
+
   @Test void aSignalsPayloadIsHeldToTheLimitOnAStepsOutput() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
