@@ -184,6 +184,13 @@ class DefsTest {
     assertEquals(3, out.get("nested").get(0).get("x").get("n").asInt());
     assertTrue(out.get("gone").isNull());
     assertEquals(7, out.get("plain").asInt());
+    // In longer text nothing sensible can be written for a value that is not there, whether absent or null.
+    for (String path : new String[] {"input.nope", "input.empty", "steps.a.output.n.deeper"}) {
+      Template.Missing e = assertThrows(Template.Missing.class,
+          () -> Template.resolve(Json.parse("{\"url\":\"/orders/{{" + path + "}}/lines\"}"), Json.parse("{\"input\":{\"empty\":null},\"steps\":{\"a\":{\"output\":{\"n\":3}}}}")));
+      assertTrue(e.getMessage().contains("{{" + path + "}} has no value"), e.getMessage());
+    }
+    assertEquals("n=0, ok=false, s=", Template.resolve(Json.parse("\"n={{input.n}}, ok={{input.ok}}, s={{input.s}}\""), Json.parse("{\"input\":{\"n\":0,\"ok\":false,\"s\":\"\"}}")).asText());
   }
 
   @Test void readsAnUndo() {

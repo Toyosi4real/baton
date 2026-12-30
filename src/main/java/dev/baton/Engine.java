@@ -82,6 +82,29 @@ public final class Engine implements AutoCloseable {
 
   private static boolean tooLarge(JsonNode params) { return Json.bytes(params).length > MAX_PARAMS_BYTES; }
 
+  /** A step's or an undo's parameters with their placeholders filled in, or why they could not be. */
+  private record Filled(JsonNode params, String error) {}
+
+  private Filled fill(JsonNode params, Run run) {
+    try {
+      JsonNode p = Template.resolve(params, context(run));
+      return tooLarge(p) ? new Filled(null, PARAMS_TOO_LARGE) : new Filled(p, null);
+    } catch (Template.Missing e) {
+      return new Filled(null, e.getMessage());
+    }
+  }
+
+  /**
+   * Records an attempt that failed before it began because its parameters could not be filled in. Trying again
+   * would fill them in the same way, so it fails for good. The parameters themselves are left out of the record.
+   */
+  private void failUnfilled(Run run, String stepId, int attempt, String error, boolean undo) {
+    ObjectNode e = ev(undo ? "undo_started" : "step_started", run).put("step", stepId).put("attempt", attempt);
+    e.set("params", Json.obj());
+    emit(e);
+    emit(ev(undo ? "undo_failed" : "step_failed", run).put("step", stepId).put("attempt", attempt).put("error", error).put("retry_at", 0));
+  }
+
   private static final class Attempt {
     final int n;
     final long start;
@@ -485,16 +508,10 @@ public final class Engine implements AutoCloseable {
   }
 
   private void begin(Run run, Defs.Step s, StepState st) {
-    JsonNode params = Template.resolve(s.params(), context(run));
+    Filled filled = fill(s.params(), run);
     int attempt = st.attempt + 1;
-    if (tooLarge(params)) {
-      // Recorded as an attempt that failed, without the parameters themselves, so the journal stays readable.
-      ObjectNode e = ev("step_started", run).put("step", s.id()).put("attempt", attempt);
-      e.set("params", Json.obj());
-      emit(e);
-      emit(ev("step_failed", run).put("step", s.id()).put("attempt", attempt).put("error", PARAMS_TOO_LARGE).put("retry_at", 0));
-      return;
-    }
+    if (filled.error() != null) { failUnfilled(run, s.id(), attempt, filled.error(), false); return; }
+    JsonNode params = filled.params();
     switch (s.type()) {
       case "sleep" -> {
         long until = now() + params.path("duration_ms").asLong(0);
@@ -647,17 +664,13 @@ public final class Engine implements AutoCloseable {
         case PENDING -> {
           if (paused) return;   // it starts when the engine is resumed
           Defs.Step s = run.def.step(id);
-          JsonNode params = Template.resolve(s.undo().params(), context(run));
-          if (tooLarge(params)) {
-            int attempt = u.attempt + 1;
-            ObjectNode e = ev("undo_started", run).put("step", id).put("attempt", attempt);
-            e.set("params", Json.obj());
-            emit(e);
-            emit(ev("undo_failed", run).put("step", id).put("attempt", attempt).put("error", PARAMS_TOO_LARGE).put("retry_at", 0));
+          Filled filled = fill(s.undo().params(), run);
+          if (filled.error() != null) {
+            failUnfilled(run, id, u.attempt + 1, filled.error(), true);
             advanceUndo(run);
             return;
           }
-          dispatchUndo(run, s, u.attempt + 1, params);
+          dispatchUndo(run, s, u.attempt + 1, filled.params());
           return;
         }
       }
@@ -723,7 +736,9 @@ public final class Engine implements AutoCloseable {
       if (u.wakeAt > now) { scheduleUndo(runId, stepId, u.wakeAt - now); return; }
       if (paused) return;   // tried again when the engine is resumed
       Defs.Step s = run.def.step(stepId);
-      dispatchUndo(run, s, u.attempt + 1, Template.resolve(s.undo().params(), context(run)));
+      Filled filled = fill(s.undo().params(), run);
+      if (filled.error() == null) dispatchUndo(run, s, u.attempt + 1, filled.params());
+      else { failUnfilled(run, stepId, u.attempt + 1, filled.error(), true); advanceUndo(run); }
     } catch (RuntimeException ex) {
       System.err.println("baton: timer for the undo of " + runId + "/" + stepId + " failed: " + ex);
     } finally {
@@ -767,7 +782,9 @@ public final class Engine implements AutoCloseable {
         }
         advance(run);
       } else if (st.status == StepStatus.RETRYING && !paused) {   // a paused engine tries again when it is resumed
-        dispatch(run, s, st.attempt + 1, Template.resolve(s.params(), context(run)));
+        Filled filled = fill(s.params(), run);
+        if (filled.error() == null) dispatch(run, s, st.attempt + 1, filled.params());
+        else { failUnfilled(run, stepId, st.attempt + 1, filled.error(), false); advance(run); }
       }
     } catch (RuntimeException ex) {
       System.err.println("baton: timer for " + runId + "/" + stepId + " failed: " + ex);

@@ -12,10 +12,21 @@ import java.util.regex.Pattern;
 /**
  * Fills {{path}} placeholders in a step's parameters from the run.
  * A string that is exactly one placeholder becomes the value itself (a number
- * stays a number, an object stays an object); inside longer text it is written out.
+ * stays a number, an object stays an object, and a value that is not there is null);
+ * inside longer text it is written out, and there a value that is not there is an
+ * error: "/orders/null" is never what the author of the workflow meant.
  */
 final class Template {
   private Template() {}
+
+  /** A placeholder inside longer text read a value that is not there. */
+  static final class Missing extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    Missing(String placeholder, String text) {
+      super("{{" + placeholder + "}} has no value, and it is part of the text '" + (text.length() > 120 ? text.substring(0, 120) + "…" : text)
+          + "', where it would have been written as 'null'");
+    }
+  }
 
   private static final Pattern T = Pattern.compile("\\{\\{\\s*([A-Za-z_][A-Za-z0-9_.\\-]*)\\s*\\}\\}");
 
@@ -30,6 +41,7 @@ final class Template {
       m.reset();
       while (m.find()) {
         JsonNode v = Expr.lookup(ctx, path(m.group(1)));
+        if (v.isNull()) throw new Missing(m.group(1), s);
         m.appendReplacement(sb, Matcher.quoteReplacement(v.isValueNode() ? v.asText() : Json.text(v)));
       }
       m.appendTail(sb);

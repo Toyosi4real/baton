@@ -151,6 +151,24 @@ class EngineTest {
     }
   }
 
+  @Test void aValueMissingFromLongerTextFailsTheStepAndNamesWhatIsMissing() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","steps":[
+            {"id":"whole","type":"transform","params":{"output":{"note":"{{input.note}}"}}},
+            {"id":"call","type":"http","needs":["whole"],"retry":{"max_attempts":3,"backoff_ms":10},
+             "params":{"url":"http://127.0.0.1:9/orders/{{input.order_id}}"}}]}"""));
+      // 'order_id' was misspelt by the caller. Written out, the step would have asked for /orders/null.
+      JsonNode r = await(e, start(e, "w", "{\"orderid\":\"A7\"}"), "FAILED");
+      // A placeholder that is the whole value is still allowed to be nothing.
+      assertTrue(step(r, "whole").get("output").get("note").isNull());
+      assertEquals(1, step(r, "call").get("attempts").size());
+      String error = r.get("error").asText();
+      assertTrue(error.contains("{{input.order_id}} has no value") && error.contains("/orders/{{input.order_id}}"), error);
+      assertFalse(Json.text(r).contains("orders/null"));
+    }
+  }
+
   @Test void aStepThatTakesTooLongIsStopped() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("""

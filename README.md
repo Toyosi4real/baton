@@ -18,7 +18,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Time limits** per step: `timeout_ms` on the step, or `params.timeout_ms` for how long a `wait` step waits.
 - **Waiting for the outside world.** A `wait` step pauses the run until a named signal arrives, by API or from the console, for as long as it takes. A `sleep` step is a timer that survives restarts.
 - **Branching.** `when` conditions such as `input.total > 400 && steps.check.output.ok == true`. A skipped step does not block the steps after it.
-- **Passing data along.** `{{input.field}}` and `{{steps.ID.output.field}}` in a step's parameters are filled in when it runs.
+- **Passing data along.** `{{input.field}}` and `{{steps.ID.output.field}}` in a step's parameters are filled in when it runs. A parameter that is one placeholder and nothing else takes the value as it is: a number stays a number, and a value that is not there is `null`. Inside longer text, such as `"/orders/{{input.order_id}}"`, a value that is not there fails the step at once, without retries, and the error names the placeholder; it is never written out as `/orders/null`.
 - **Idempotent starts.** Starting a run with a key that has been used returns the first run.
 - **Versions.** Saving a workflow makes a new version; runs in progress finish on the version they started with. Every version stays readable, in the console and by API, and an old one can be saved again to bring it back.
 - **Retry from failure.** A failed run can be continued from the step that failed. Steps that completed are not run again.
