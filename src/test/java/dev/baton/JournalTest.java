@@ -97,4 +97,12 @@ class JournalTest {
       assertTrue(e.getMessage().contains("is using " + dir.toAbsolutePath()), e.getMessage());
     }
   }
+
+  @Test void aJournalThatCouldNotBeReadIsLetGoOf() throws IOException {
+    Path file = dir.resolve("journal.log");
+    try (Journal j = Journal.open(file, r -> { })) { j.append(b("one")); }
+    assertThrows(IllegalStateException.class, () -> Journal.open(file, r -> { throw new IllegalStateException("cannot make sense of this"); }));
+    // The failed attempt did not keep the file locked, so the folder can be opened again without restarting the process.
+    assertEquals(List.of("one"), readAll(file, null));
+  }
 }

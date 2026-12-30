@@ -46,24 +46,34 @@ final class Journal implements AutoCloseable {
     Journal j = new Journal(path);
     Files.createDirectories(path.toAbsolutePath().getParent());
     j.openFile();
-    long good = 0, size = j.ch.size();
+    try {
+      j.replay(each);
+    } catch (IOException | RuntimeException e) {
+      // Whoever could not read it must not also keep it locked: the folder would stay unusable until the process ended.
+      j.raf.close();
+      throw e;
+    }
+    return j;
+  }
+
+  private void replay(Consumer<byte[]> each) throws IOException {
+    long good = 0, size = ch.size();
     ByteBuffer head = ByteBuffer.allocate(8);
     while (good + 8 <= size) {
       head.clear();
-      readFully(j.ch, head, good);
+      readFully(ch, head, good);
       head.flip();
       int len = head.getInt(), crc = head.getInt();
       if (len <= 0 || len > MAX_RECORD || good + 8 + len > size) break;
       ByteBuffer body = ByteBuffer.allocate(len);
-      readFully(j.ch, body, good + 8);
+      readFully(ch, body, good + 8);
       if (crcOf(body.array()) != crc) break;
       each.accept(body.array());
       good += 8 + len;
     }
-    j.droppedBytes = size - good;
-    if (j.droppedBytes > 0) { j.raf.setLength(good); j.raf.getFD().sync(); }
-    j.raf.seek(good);
-    return j;
+    droppedBytes = size - good;
+    if (droppedBytes > 0) { raf.setLength(good); raf.getFD().sync(); }
+    raf.seek(good);
   }
 
   private void openFile() throws IOException {
