@@ -115,6 +115,7 @@ public final class Api implements AutoCloseable {
       if (p.length == 3 && p[2].equals("runs") && m.equals("POST")) {
         JsonNode b = optionalBody(x);
         if (!b.isObject()) throw new IllegalArgumentException("send an object such as {\"input\": {...}}");
+        only(b, "input", "key");
         JsonNode k = b.get("key");
         if (k != null && !k.isNull() && !k.isTextual()) throw new IllegalArgumentException("'key' must be text");
         Engine.Started s = engine.start(p[1], b.get("input"), k == null || k.isNull() ? null : k.textValue());
@@ -147,6 +148,7 @@ public final class Api implements AutoCloseable {
             JsonNode undo = b.isObject() ? b.get("undo") : null;
             if (!b.isObject() || (undo != null && !undo.isNull() && !undo.isBoolean()))
               throw new IllegalArgumentException("send nothing, or {\"undo\": true} or {\"undo\": false}");
+            only(b, "undo");
             json(x, 200, engine.cancel(p[1], undo == null || undo.isNull() ? null : undo.booleanValue()));
             return;
           }
@@ -155,6 +157,7 @@ public final class Api implements AutoCloseable {
           case "signal" -> {
             JsonNode b = body(x);
             if (!b.isObject() || !b.path("name").isTextual()) throw new IllegalArgumentException("send {\"name\": \"...\", \"payload\": ...}");
+            only(b, "name", "payload");
             json(x, 200, engine.signal(p[1], b.get("name").textValue(), b.get("payload")));
             return;
           }
@@ -239,6 +242,18 @@ public final class Api implements AutoCloseable {
       }
     }
     json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
+  }
+
+  /**
+   * Refuses a body with a field this call does not read. Dropping it quietly would start a run with no input
+   * because 'input' was misspelt, or deliver a signal without the payload its step was waiting for.
+   */
+  private static void only(JsonNode body, String... fields) {
+    for (var it = body.fieldNames(); it.hasNext(); ) {
+      String f = it.next();
+      if (!java.util.List.of(fields).contains(f))
+        throw new IllegalArgumentException("this call does not take a field '" + f + "'; it reads only " + String.join(" and ", java.util.Arrays.stream(fields).map(n -> "'" + n + "'").toList()));
+    }
   }
 
   private static int number(Map<String, String> q, String name, int otherwise, int min, int max) {

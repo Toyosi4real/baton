@@ -273,6 +273,23 @@ class ApiTest {
     assertEquals(200, http.send(withKey, HttpResponse.BodyHandlers.ofString()).statusCode());
   }
 
+  @Test void aMisspeltFieldInABodyIsRefusedRatherThanDropped() throws Exception {
+    post("/api/workflows", "{\"name\":\"ask\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}");
+    Res started = post("/api/workflows/ask/runs", "{\"inputs\":{\"order\":7}}");
+    assertEquals(400, started.status());
+    assertEquals("this call does not take a field 'inputs'; it reads only 'input' and 'key'", started.body().get("error").asText());
+    assertEquals(0, get("/api/runs").body().get("total").asInt(), "no run was started without its input");
+    String id = post("/api/workflows/ask/runs", "{\"input\":{\"order\":7},\"key\":\"k\"}").body().get("id").asText();
+    Res signal = post("/api/runs/" + id + "/signal", "{\"name\":\"go\",\"data\":{\"ok\":true}}");
+    assertEquals(400, signal.status());
+    assertTrue(signal.body().get("error").asText().contains("does not take a field 'data'; it reads only 'name' and 'payload'"));
+    Res cancel = post("/api/runs/" + id + "/cancel", "{\"undo\":false,\"force\":true}");
+    assertEquals(400, cancel.status());
+    assertTrue(cancel.body().get("error").asText().contains("it reads only 'undo'"));
+    assertEquals("RUNNING", get("/api/runs/" + id).body().get("status").asText());
+    assertEquals(200, post("/api/runs/" + id + "/signal", "{\"name\":\"go\",\"payload\":{\"ok\":true}}").status());
+  }
+
   @Test void aBodyThatIsNotJsonIsRefusedWithWhereItWentWrong() throws Exception {
     String cut = post("/api/workflows", "{\"name\":\"w\",\n \"steps\":[1,").body().get("error").asText();
     assertTrue(cut.startsWith("not valid JSON: ") && cut.endsWith("(line 2, column 13)"), cut);
