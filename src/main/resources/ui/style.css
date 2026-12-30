@@ -221,7 +221,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .g-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 64px; align-items: center; gap: 12px; height: 28px; cursor: pointer; border-radius: 7px; padding: 0 6px; margin: 0 -6px; }
 .g-row:hover, .g-row.sel { background: var(--surface-2); }
 .g-row .name { font-size: 12.5px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; gap: 8px; align-items: center; }
-.g-row .name .id { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.pick { appearance: none; border: 0; padding: 0; margin: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; max-width: 100%; }
+.g-row .pick { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.g-row:has(.pick:focus-visible), .undo-row:has(.pick:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
+.undo-row:has(.pick:focus-visible) { border-radius: 8px; }
+.pick:focus-visible { outline: none; }
 .g-row .d { font-size: 11.5px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 .track { position: relative; height: 12px; background: repeating-linear-gradient(90deg, transparent 0 calc(25% - 1px), var(--border) calc(25% - 1px) 25%); border-radius: 4px; }
 .track i { position: absolute; top: 1px; bottom: 1px; border-radius: 3px; background: var(--c, var(--idle)); min-width: 3px; }

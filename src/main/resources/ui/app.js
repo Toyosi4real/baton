@@ -235,7 +235,7 @@ function dag(steps, opts = {}) {
     const mark = u ? s('g', { class: 'undo-mark', transform: `translate(${W - 40} 5)` },
         s('rect', { width: 34, height: 17, rx: 8.5 }), s('g', { transform: 'translate(5 2.5)' }, undoIcon()), s('text', { x: 25, y: 12.5, 'text-anchor': 'middle' }, u.order))
       : marked ? s('g', { class: 'undo-mark plain', transform: `translate(${W - 26} 5)` }, s('rect', { width: 20, height: 17, rx: 8.5 }), s('g', { transform: 'translate(4 2.5)' }, undoIcon())) : null;
-    const g = s('g', { class: `node${x.status ? ` s-${x.status}` : ''}${u ? ` u-${u.status}` : ''}${opts.selected === x.id ? ' sel' : ''}`, transform: `translate(${p.x} ${p.y})`, tabindex: opts.onSelect ? 0 : null, role: opts.onSelect ? 'button' : null },
+    const g = s('g', { class: `node${x.status ? ` s-${x.status}` : ''}${u ? ` u-${u.status}` : ''}${opts.selected === x.id ? ' sel' : ''}`, transform: `translate(${p.x} ${p.y})`, tabindex: opts.onSelect ? 0 : null, role: opts.onSelect ? 'button' : null, 'aria-pressed': opts.onSelect ? String(opts.selected === x.id) : null, 'data-focus': opts.onSelect ? `node-${x.id}` : null },
       s('title', {}, `${x.id}${x.when ? `\nwhen ${x.when}` : ''}${u ? `\nundo ${u.order}: ${undoWord(u, opts.run).toLowerCase()}` : marked ? '\nhas an undo' : ''}`),
       s('rect', { width: W, height: H, rx: 10 }),
       s('circle', { cx: 14, cy: H / 2, r: 4 }),
@@ -299,7 +299,7 @@ const Overview = {
       h('tbody', {}, d.workflows.map((w) => {
         const fin = w.completed + w.failed, rate = fin ? w.completed / fin * 100 : null;
         return h('tr', { class: 'link', onclick: () => { location.hash = `#/workflows/${w.name}`; } },
-          h('td', {}, h('b', {}, w.name)), h('td', { class: 'num' }, num(w.runs)), h('td', { class: 'num hide-s' }, num(w.active)),
+          h('td', {}, h('a', { href: `#/workflows/${w.name}` }, h('b', {}, w.name))), h('td', { class: 'num' }, num(w.runs)), h('td', { class: 'num hide-s' }, num(w.active)),
           h('td', {}, rate == null ? h('span', { class: 'muted' }, 'no runs yet') : h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('div', { class: 'bar', style: 'flex:1' }, h('i', { style: `width:${rate}%` })), h('span', { class: 'mono' }, `${rate.toFixed(0)}%`))),
           h('td', { class: 'num hide-s' }, w.completed ? dur(w.p50_ms) : '-'), h('td', { class: 'num hide-s' }, w.completed ? dur(w.p95_ms) : '-'));
       }))));
@@ -308,8 +308,8 @@ const Overview = {
     $('#waiting').replaceChildren(...(d.waiting.length ? d.waiting.slice(0, 6).map((w) => h('div', { class: 'row' },
       h('a', { class: 'grow', href: `#/runs/${w.run}` }, h('div', { class: 't' }, `${w.workflow} · ${w.step}`), h('div', { class: 's' }, `${inputSummary(w.input) || w.run} · waiting ${dur(d.now - w.since)}`)),
       h('div', { class: 'actions' }, w.signal === 'approve'
-        ? [h('button', { class: 'btn small primary', type: 'button', onclick: () => act(() => api(`/runs/${w.run}/signal`, { method: 'POST', body: { name: 'approve', payload: { approved: true, by: 'console' } } }), 'Approved') }, 'Approve'),
-           h('button', { class: 'btn small', type: 'button', onclick: () => act(() => api(`/runs/${w.run}/signal`, { method: 'POST', body: { name: 'approve', payload: { approved: false, by: 'console' } } }), 'Rejected') }, 'Reject')]
+        ? [h('button', { class: 'btn small primary', type: 'button', 'data-focus': `approve-${w.run}-${w.step}`, onclick: () => act(() => api(`/runs/${w.run}/signal`, { method: 'POST', body: { name: 'approve', payload: { approved: true, by: 'console' } } }), 'Approved') }, 'Approve'),
+           h('button', { class: 'btn small', type: 'button', 'data-focus': `reject-${w.run}-${w.step}`, onclick: () => act(() => api(`/runs/${w.run}/signal`, { method: 'POST', body: { name: 'approve', payload: { approved: false, by: 'console' } } }), 'Rejected') }, 'Reject')]
         : h('a', { class: 'btn small', href: `#/runs/${w.run}` }, `Send '${w.signal}'`))))
       : [h('div', { class: 'empty' }, h('b', {}, 'Nothing is waiting'), 'Runs that pause for approval appear here.')]));
 
@@ -319,8 +319,8 @@ const Overview = {
       return h('div', { class: 'row' },
         h('a', { class: 'grow', href: `#/runs/${r.id}` }, h('div', { class: 't' }, r.workflow, stuckUndo && h('span', { class: 'tag bad' }, 'Undo failed')), h('div', { class: 's', title: why }, `${why || 'failed'} · ${ago(r.ended_at, d.now)}`)),
         h('div', { class: 'actions' }, stuckUndo
-          ? h('button', { class: 'btn small', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Undoing again from where it stopped') }, 'Resume undo')
-          : h('button', { class: 'btn small', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry')));
+          ? h('button', { class: 'btn small', type: 'button', 'data-focus': `again-${r.id}`, onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Undoing again from where it stopped') }, 'Resume undo')
+          : h('button', { class: 'btn small', type: 'button', 'data-focus': `again-${r.id}`, onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry')));
     })
       : [h('div', { class: 'empty' }, h('b', {}, 'No failures'), 'Runs that fail after their retries appear here.')]));
 
@@ -442,7 +442,14 @@ const RunPage = {
   },
   unmount() { clearInterval(this.tick); },
   fail(e) { $('#run').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This run is not available'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: '#/runs' }, 'Back to runs'))))); },
-  select(id) { state.selected = id; this.draw(); },
+  select(id) {
+    // Choosing a step draws the page again, so what the keyboard was on is found again in the new one.
+    const key = focusKey(document.activeElement);
+    state.selected = id;
+    this.draw();
+    const same = key && $('#main').querySelector(key);
+    if (same) same.focus({ preventScroll: true });
+  },
   async update() {
     const d = await api(`/runs/${this.id}`);
     // A finished run only changes if someone retries it, so leave the page alone until then.
@@ -473,13 +480,13 @@ const RunPage = {
         r.deadline && h('span', { title: `The workflow gives a run ${dur(r.timeout_ms)}` }, 'Must finish in ', h('b', {}, dur(Math.max(0, r.deadline - r.now)))),
         r.key && h('span', {}, 'Key ', h('b', { class: 'mono' }, r.key))),
       h('div', { class: 'actions' },
-        r.status === 'FAILED' && h('button', { class: 'btn primary', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry from failed step'),
-        (r.status === 'FAILED' || r.status === 'CANCELLED') && r.can_undo && h('button', { class: 'btn', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/compensate`, { method: 'POST' }), 'Undoing the completed steps') }, undoGlyph(13), 'Undo completed steps'),
-        r.status === 'COMPENSATION_FAILED' && h('button', { class: 'btn primary', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Undoing again from where it stopped') }, 'Resume undo'),
-        r.status === 'COMPENSATING' && h('button', { class: 'btn danger', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/cancel`, { method: 'POST' }), 'Undoing stopped') }, 'Stop undoing'),
+        r.status === 'FAILED' && h('button', { class: 'btn primary', type: 'button', 'data-focus': 'run-retry', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry from failed step'),
+        (r.status === 'FAILED' || r.status === 'CANCELLED') && r.can_undo && h('button', { class: 'btn', type: 'button', 'data-focus': 'run-undo', onclick: () => act(() => api(`/runs/${r.id}/compensate`, { method: 'POST' }), 'Undoing the completed steps') }, undoGlyph(13), 'Undo completed steps'),
+        r.status === 'COMPENSATION_FAILED' && h('button', { class: 'btn primary', type: 'button', 'data-focus': 'run-resume', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Undoing again from where it stopped') }, 'Resume undo'),
+        r.status === 'COMPENSATING' && h('button', { class: 'btn danger', type: 'button', 'data-focus': 'run-stop', onclick: () => act(() => api(`/runs/${r.id}/cancel`, { method: 'POST' }), 'Undoing stopped') }, 'Stop undoing'),
         // Cancelling does what the workflow says about undoing; the other choice sits beside it.
-        r.status === 'RUNNING' && r.can_undo && h('button', { class: 'btn ghost', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/cancel`, { method: 'POST', body: { undo: !auto } }), auto ? 'Run cancelled; its steps were left as they are' : 'Run cancelled; undoing its steps') }, auto ? 'Cancel, keep steps' : 'Cancel and undo'),
-        r.status === 'RUNNING' && h('button', { class: 'btn danger', type: 'button', onclick: () => act(() => api(`/runs/${r.id}/cancel`, { method: 'POST' }), r.can_undo && auto ? 'Run cancelled; undoing its steps' : 'Run cancelled') }, r.can_undo && auto ? 'Cancel and undo' : 'Cancel run')));
+        r.status === 'RUNNING' && r.can_undo && h('button', { class: 'btn ghost', type: 'button', 'data-focus': 'run-cancel-other', onclick: () => act(() => api(`/runs/${r.id}/cancel`, { method: 'POST', body: { undo: !auto } }), auto ? 'Run cancelled; its steps were left as they are' : 'Run cancelled; undoing its steps') }, auto ? 'Cancel, keep steps' : 'Cancel and undo'),
+        r.status === 'RUNNING' && h('button', { class: 'btn danger', type: 'button', 'data-focus': 'run-cancel', onclick: () => act(() => api(`/runs/${r.id}/cancel`, { method: 'POST' }), r.can_undo && auto ? 'Run cancelled; undoing its steps' : 'Run cancelled') }, r.can_undo && auto ? 'Cancel and undo' : 'Cancel run')));
 
     const c = r.compensation, cause = r.error ? r.error.replace(/^s/, 'S') : 'The run was cancelled';
     const still = c ? c.order.filter((id) => steps.find((x) => x.id === id).undo_state.status !== 'COMPLETED') : [];
@@ -489,6 +496,8 @@ const RunPage = {
       : r.status === 'FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Failed. '), r.error, r.can_undo && h('div', { class: 'why' }, 'Its completed steps have not been undone. Retry to carry on from the failure, or undo them.'))
       : r.waiting_for ? h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Paused. '), `Waiting for the '${r.waiting_for}' signal. Send it from the step panel.`) : null;
 
+    // The name in a row is a button, for the keyboard; pressing it is a click, which the row around it answers.
+    const pick = (where, x) => h('button', { class: 'pick', type: 'button', 'data-focus': `${where}-${x.id}`, 'aria-pressed': String(x.id === sel.id) }, x.id);
     const t0 = r.started_at, t1 = Math.max(r.ended_at || r.now, t0 + 1000), span = t1 - t0;
     const pct = (t) => `${Math.max(0, Math.min(100, (t - t0) / span * 100))}%`;
     const gantt = h('div', { class: 'gantt' },
@@ -496,7 +505,7 @@ const RunPage = {
         const total = x.started_at ? (x.ended_at || (['RUNNING', 'WAITING', 'RETRYING'].includes(x.status) ? r.now : x.started_at)) - x.started_at : null;
         const waits = x.type === 'sleep' || x.type === 'wait';
         return h('div', { class: `g-row${x.id === sel.id ? ' sel' : ''}`, onclick: () => this.select(x.id) },
-          h('div', { class: 'name', title: x.id }, h('span', { class: `dot s-${x.status}` }), h('span', { class: 'id' }, x.id), x.undo_state && h('span', { class: `ord u-${x.undo_state.status}`, title: `Undo ${x.undo_state.order}: ${undoWord(x.undo_state, r).toLowerCase()}` }, x.undo_state.order)),
+          h('div', { class: 'name', title: x.id }, h('span', { class: `dot s-${x.status}` }), pick('time', x), x.undo_state && h('span', { class: `ord u-${x.undo_state.status}`, title: `Undo ${x.undo_state.order}: ${undoWord(x.undo_state, r).toLowerCase()}` }, x.undo_state.order)),
           h('div', { class: 'track' }, x.attempts.map((a) => {
             const end = a.end || r.now, live = !a.end && r.status === 'RUNNING';
             const st = a.error ? (a.interrupted ? 'CANCELLED' : 'FAILED') : live ? (waits ? 'WAITING' : 'RUNNING') : waits ? 'WAITING' : x.status === 'CANCELLED' && !a.end ? 'CANCELLED' : 'COMPLETED';
@@ -536,7 +545,7 @@ const RunPage = {
           : r.status === 'COMPENSATING' ? 'Waiting for the undo before it' : 'Not reached: the undo before it did not finish';
         return h('li', { class: `undo-row u-${u.status}${x.id === sel.id ? ' sel' : ''}`, onclick: () => this.select(x.id) },
           h('span', { class: `ord big u-${u.status}` }, u.order),
-          h('div', { class: 'grow' }, h('div', { class: 't' }, x.id, h('span', { class: 'kind' }, x.undo.type)), h('div', { class: 's', title: note }, note)),
+          h('div', { class: 'grow' }, h('div', { class: 't' }, pick('undo', x), h('span', { class: 'kind' }, x.undo.type)), h('div', { class: 's', title: note }, note)),
           h('div', { class: 'tries', 'aria-label': `${u.attempts.length} attempts` }, u.attempts.map((a) => {
             const dotEl = h('i', { class: a.error ? (a.interrupted ? 'cut' : 'bad') : a.end ? 'ok' : 'live' });
             tip(dotEl, () => [h('b', {}, `Attempt ${a.n}`), `${dur((a.end || r.now) - a.start)}${a.error ? ` · ${a.error}` : a.end ? ' · succeeded' : ' so far'}`]);
