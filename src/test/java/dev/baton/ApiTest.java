@@ -99,6 +99,21 @@ class ApiTest {
         .headers().firstValue("x-content-type-options").orElse(""));
   }
 
+  @Test void aConsoleFileTheBrowserAlreadyHasIsNotSentAgain() throws Exception {
+    HttpResponse<String> first = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).build(), HttpResponse.BodyHandlers.ofString());
+    String tag = first.headers().firstValue("etag").orElse("");
+    assertTrue(tag.matches("\"[0-9a-f]{24}\""), tag);
+    HttpResponse<String> again = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("If-None-Match", tag).build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(304, again.statusCode());
+    assertEquals("", again.body());
+    assertEquals(tag, again.headers().firstValue("etag").orElse(""));
+    HttpResponse<String> stale = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("If-None-Match", "\"an-older-build\"").build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, stale.statusCode());
+    assertEquals(first.body(), stale.body());
+    String css = http.send(HttpRequest.newBuilder(URI.create(base + "/style.css")).build(), HttpResponse.BodyHandlers.ofString()).headers().firstValue("etag").orElse("");
+    assertFalse(css.equals(tag));
+  }
+
   @Test void aHeadRequestGetsTheHeadersWithoutTheBody() throws Exception {
     HttpResponse<String> page = http.send(HttpRequest.newBuilder(URI.create(base + "/")).build(), HttpResponse.BodyHandlers.ofString());
     HttpRequest head = HttpRequest.newBuilder(URI.create(base + "/")).method("HEAD", HttpRequest.BodyPublishers.noBody()).build();

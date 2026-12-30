@@ -12,6 +12,7 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -356,6 +357,13 @@ public final class Api implements AutoCloseable {
   private static final String CONSOLE_POLICY = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
       + "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+  private final Map<String, String> tags = new java.util.concurrent.ConcurrentHashMap<>();
+
+  private static byte[] sha256(byte[] b) {
+    try { return MessageDigest.getInstance("SHA-256").digest(b); }
+    catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+  }
+
   private void serveFile(HttpExchange x, String path) throws IOException {
     String[] f = FILES.get(path);
     boolean reading = x.getRequestMethod().equals("GET") || x.getRequestMethod().equals("HEAD");
@@ -363,8 +371,12 @@ public final class Api implements AutoCloseable {
     try (InputStream in = Api.class.getResourceAsStream("/ui/" + f[0])) {
       if (in == null) { json(x, 404, error("not found")); return; }
       byte[] b = in.readAllBytes();
-      x.getResponseHeaders().set("Content-Type", f[1]);
+      // The browser asks every time, so a new build is seen at once; when nothing changed it is told so and keeps its copy.
+      String tag = tags.computeIfAbsent(f[0], k -> '"' + HexFormat.of().formatHex(sha256(b), 0, 12) + '"');
+      x.getResponseHeaders().set("ETag", tag);
       x.getResponseHeaders().set("Cache-Control", "no-cache");
+      if (tag.equals(x.getRequestHeaders().getFirst("If-None-Match"))) { x.sendResponseHeaders(304, -1); return; }
+      x.getResponseHeaders().set("Content-Type", f[1]);
       x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
       x.getResponseHeaders().set("Content-Security-Policy", CONSOLE_POLICY);
       x.getResponseHeaders().set("X-Frame-Options", "DENY");
