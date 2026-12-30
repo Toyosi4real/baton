@@ -75,6 +75,7 @@ class MainTest {
     assertEquals("--runs needs a value", refused("bench", "--runs"));
     assertTrue(refused("bench", "--runs", "many").contains("--runs must be a whole number from 100 to 5000000"));
     assertTrue(refused("serve", "--port", "70000").contains("--port must be a whole number from 0 to 65535"));
+    assertTrue(refused("serve", "--drain", "-1").contains("--drain must be a whole number from 0 to 3600"));
     assertEquals("--key must not be empty", refused("serve", "--key", " "));
   }
 }

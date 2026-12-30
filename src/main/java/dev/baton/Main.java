@@ -31,6 +31,8 @@ public final class Main {
                          access keys made on the Admin page work as well
         --workers <n>    steps that may run at the same moment (default 64)
         --retain <n>     finished runs to keep (default 2000)
+        --drain <s>      when stopped, how long to let the steps that are
+                         running finish, in seconds (default 5)
         --demo           add sample workflows and a stream of sample runs
       """.formatted(VERSION);
 
@@ -154,7 +156,7 @@ public final class Main {
   }
 
   private static int serve(String[] args) {
-    int port = 7800, workers = 64, retain = 2000;
+    int port = 7800, workers = 64, retain = 2000, drain = 5;
     String host = "127.0.0.1", key = null;
     Path data = Path.of("baton-data");
     boolean memory = false, demo = false;
@@ -163,13 +165,14 @@ public final class Main {
       switch (a) {
         case "--memory" -> memory = true;
         case "--demo" -> demo = true;
-        case "--port", "--host", "--data", "--key", "--workers", "--retain" -> {
+        case "--port", "--host", "--data", "--key", "--workers", "--retain", "--drain" -> {
           if (i + 1 >= args.length) throw new Usage(a + " needs a value");
           String v = args[++i];
           switch (a) {
             case "--port" -> port = number(a, v, 0, 65535);
             case "--workers" -> workers = number(a, v, 1, 10_000);
             case "--retain" -> retain = number(a, v, 1, 1_000_000);
+            case "--drain" -> drain = number(a, v, 0, 3600);
             case "--host" -> host = v;
             case "--data" -> data = Path.of(v);
             default -> { if (v.isBlank()) throw new Usage("--key must not be empty"); key = v; }
@@ -215,10 +218,18 @@ public final class Main {
     Api serving = api;
     Thread demoThread = demo ? Demo.start(engine, api.port()) : null;
 
+    int patience = drain;
     Thread main = Thread.currentThread();
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
       if (demoThread != null) demoThread.interrupt();
       serving.close();
+      try {
+        int n = engine.working();
+        if (n > 0 && patience > 0) System.out.println("letting " + n + (n == 1 ? " running step" : " running steps") + " finish, for up to " + patience + " s");
+        if (!engine.drain(patience * 1000L)) System.out.println("stopping " + engine.working() + " unfinished; what was cut off runs again at the next start");
+      } catch (InterruptedException e) {
+        // no longer waiting
+      }
       engine.close();
       System.out.println("stopped cleanly");
       main.interrupt();

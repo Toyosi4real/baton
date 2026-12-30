@@ -385,6 +385,30 @@ class EngineTest {
     }
   }
 
+  @Test void drainingLetsRunningStepsFinishAndLeavesTheRestForTheNextStart() throws Exception {
+    AtomicInteger sent = new AtomicInteger();
+    Map<String, Steps.Handler> mail = Map.of("mail", ctx -> { Thread.sleep(300); sent.incrementAndGet(); return null; });
+    String first, second;
+    try (Engine e = new Engine(dir, 1, 100, mail)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"mail\"},{\"id\":\"b\",\"type\":\"mail\",\"needs\":[\"a\"]}]}"));
+      first = start(e, "w", "{}");
+      while (e.limits().get("running").asInt() < 1) Thread.sleep(5);
+      second = start(e, "w", "{}");   // waits for the one place there is
+      assertTrue(e.drain(5000));
+      assertEquals(1, sent.get());
+      assertEquals("COMPLETED", step(e.run(first), "a").get("status").asText());
+      assertEquals("PENDING", step(e.run(first), "b").get("status").asText());
+    }
+    try (Engine e = new Engine(dir, 1, 100, mail)) {
+      assertEquals(1, step(await(e, first, "COMPLETED"), "a").get("attempts").size(), "a step that had finished was done again");
+      await(e, second, "COMPLETED");
+      assertEquals(4, sent.get());
+      start(e, "w", "{}");
+      while (e.limits().get("running").asInt() < 1) Thread.sleep(5);
+      assertFalse(e.drain(20), "a step that takes longer than there is time for");
+    }
+  }
+
   @Test void aSignalsPayloadIsHeldToTheLimitOnAStepsOutput() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));

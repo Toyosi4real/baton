@@ -29,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -207,6 +208,8 @@ public final class Engine implements AutoCloseable {
   private long liveEvents, droppedEvents;
   private int recoveredRuns, interruptedSteps;
   private volatile boolean closed;
+  private volatile boolean draining;                 // about to close: nothing new starts, and what is running may finish
+  private final AtomicInteger working = new AtomicInteger();   // steps let in under the limits whose result is not yet recorded
 
   // While the journal cannot be written nothing changes, since a change is only made once it is written down.
   private static final long JOURNAL_RETRY_MS = 500;
@@ -622,7 +625,7 @@ public final class Engine implements AutoCloseable {
   /** Starts every step that has become ready, and finishes the run when nothing is left. Caller holds the lock. */
   private void advance(Run run) {
     if (run.status != RunStatus.RUNNING) return;
-    boolean changed = !paused;   // while the engine is paused no step starts; what is already running is still recorded below
+    boolean changed = !paused && !draining;   // while the engine is paused no step starts; what is already running is still recorded below
     while (changed && run.status == RunStatus.RUNNING) {
       changed = false;
       if (run.steps.values().stream().anyMatch(s -> s.status == StepStatus.FAILED)) break;
@@ -717,7 +720,7 @@ public final class Engine implements AutoCloseable {
     }
   }
 
-  /** Runs a handler under the concurrency limits and its time limit. Null if the thread was interrupted. */
+  /** Runs a handler under the concurrency limits and its time limit. Null if the thread was interrupted. Whoever gets a result calls {@link #settled} when done with it. */
   private Outcome call(String workflow, String type, Steps.Ctx ctx, long timeoutMs) {
     Steps.Handler handler = handlers.get(type);
     JsonNode out = null;
@@ -727,6 +730,7 @@ public final class Engine implements AutoCloseable {
     try {
       slots.enter(workflow);
       held = true;
+      working.incrementAndGet();
       if (timeoutMs > 0) {
         Future<JsonNode> inner = exec.submit(() -> handler.run(ctx));
         try {
@@ -751,6 +755,7 @@ public final class Engine implements AutoCloseable {
         if (Json.bytes(out).length > MAX_OUTPUT_BYTES) { err = "the step's output is larger than 256 KB"; fatal = true; }
       }
     } catch (InterruptedException ie) {
+      if (held) settled();
       return null;
     } catch (Steps.Fatal f) {
       err = f.getMessage();
@@ -765,11 +770,43 @@ public final class Engine implements AutoCloseable {
     return new Outcome(out, err, fatal, afterMs);
   }
 
+  /** The result of a step has been recorded, or will not be. */
+  private void settled() {
+    synchronized (working) { working.decrementAndGet(); working.notifyAll(); }
+  }
+
+  /** Steps and undos that are doing their work at this moment, or have done it and are about to be recorded. */
+  public int working() { return working.get(); }
+
+  /**
+   * Gets ready to close: starts nothing more, and waits for the steps that are running to finish and be recorded,
+   * so that they are not done a second time at the next start. What had not begun is begun then.
+   *
+   * @return whether they all finished in the time given
+   */
+  public boolean drain(long maxWaitMs) throws InterruptedException {
+    draining = true;
+    slots.hold(true);
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+    synchronized (working) {
+      while (working.get() > 0) {
+        long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        if (left <= 0) return false;
+        working.wait(left);
+      }
+    }
+    return true;
+  }
+
   /** Runs one attempt of a step on its own thread, then records how it went. */
   private void execute(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
     Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, params, false, s.timeoutMs()), s.timeoutMs());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
+    try { recordStep(runId, s, attempt, o); } finally { settled(); }
+  }
+
+  private void recordStep(String runId, Defs.Step s, int attempt, Outcome o) {
     // The step did its work, so its result is held and offered to the journal until it is taken: dropped, the step
     // would stay running until a restart, and then be done a second time.
     while (true) {
@@ -843,7 +880,7 @@ public final class Engine implements AutoCloseable {
           return;
         }
         case PENDING -> {
-          if (paused) return;   // it starts when the engine is resumed
+          if (paused || draining) return;   // it starts when the engine is resumed
           Defs.Step s = run.def.step(id);
           Filled filled = fill(s.undo().params(), run);
           if (filled.error() != null) {
@@ -875,6 +912,11 @@ public final class Engine implements AutoCloseable {
     Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true, undo.timeoutMs()), undo.timeoutMs());
     if (o == null) return;  // stopped, or the engine is closing; nothing is recorded, so a restart runs the undo again
 
+    try { recordUndo(runId, s, attempt, o); } finally { settled(); }
+  }
+
+  private void recordUndo(String runId, Defs.Step s, int attempt, Outcome o) {
+    Defs.Undo undo = s.undo();
     while (true) {   // as for a step: the result is kept until the journal takes it
       lock.lock();
       try {
@@ -921,7 +963,7 @@ public final class Engine implements AutoCloseable {
       if (u == null || u.status != UndoStatus.RETRYING) return;
       long now = now();
       if (u.wakeAt > now) { scheduleUndo(runId, stepId, u.wakeAt - now); return; }
-      if (paused) return;   // tried again when the engine is resumed
+      if (paused || draining) return;   // tried again when the engine is resumed
       Defs.Step s = run.def.step(stepId);
       Filled filled = fill(s.undo().params(), run);
       if (filled.error() == null) dispatchUndo(run, s, u.attempt + 1, filled.params());
@@ -970,7 +1012,7 @@ public final class Engine implements AutoCloseable {
               .put("error", "no '" + st.signal + "' signal arrived within " + s.params().path("timeout_ms").asLong() + " ms").put("retry_at", 0));
         }
         advance(run);
-      } else if (st.status == StepStatus.RETRYING && !paused) {   // a paused engine tries again when it is resumed
+      } else if (st.status == StepStatus.RETRYING && !paused && !draining) {   // a paused engine tries again when it is resumed
         Filled filled = fill(s.params(), run);
         if (filled.error() == null) dispatch(run, s, st.attempt + 1, filled.params());
         else { failUnfilled(run, stepId, st.attempt + 1, filled.error(), false); advance(run); }
@@ -1389,7 +1431,7 @@ public final class Engine implements AutoCloseable {
     JsonNode d = e.path("detail");
     switch (e.path("action").asText()) {
       case "engine.pause" -> { paused = true; pausedAt = e.path("ts").asLong(); pausedBy = e.path("by").asText(); slots.hold(true); }
-      case "engine.resume" -> { paused = false; pausedAt = 0; pausedBy = null; slots.hold(false); }
+      case "engine.resume" -> { paused = false; pausedAt = 0; pausedBy = null; slots.hold(draining); }
       case "workflow.pause" -> pausedWorkflows.put(d.path("workflow").asText(), Json.obj().put("at", e.path("ts").asLong()).put("by", e.path("by").asText()));
       case "workflow.resume" -> pausedWorkflows.remove(d.path("workflow").asText());
       case "workflow.delete" -> dropWorkflow(d.path("workflow").asText());

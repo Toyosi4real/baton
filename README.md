@@ -45,7 +45,7 @@ Open http://127.0.0.1:7800. `--demo` adds five sample workflows and starts a run
 
 ```
 baton serve [--port 7800] [--host 127.0.0.1] [--data ./baton-data] [--memory]
-            [--key <secret>] [--workers 64] [--retain 2000] [--demo]
+            [--key <secret>] [--workers 64] [--retain 2000] [--drain 5] [--demo]
 baton validate <file.json>
 baton bench [--runs 20000]
 baton --version
@@ -251,7 +251,7 @@ Each run is a list of events: `run_started`, `step_started`, `step_failed`, `ste
 
 The journal is a file of records, each `[length][crc32][payload]`. A record cut short by a crash fails its check on the next start and is dropped. A record that is complete but damaged ends the journal there as well, and since good records may follow it, everything from it on is first copied to `journal.log.damaged-<time>` beside the journal, and the start-up message and the Admin page say so. Only one process may open a data folder.
 
-**Steps run at least once.** The journal is flushed to disk every 20 ms, and before any API call that changes something returns. If the process dies after a step did its work but before that result reached the disk, the step runs again on restart. Write steps so that repeating them is safe; the `http` step's idempotency key is there for that. An attempt that was cut off by a stop does not count against the step's retry limit.
+**Steps run at least once.** The journal is flushed to disk every 20 ms, and before any API call that changes something returns. If the process dies after a step did its work but before that result reached the disk, the step runs again on restart. Write steps so that repeating them is safe; the `http` step's idempotency key is there for that. An attempt that was cut off by a stop does not count against the step's retry limit. An orderly stop (Ctrl-C, or the TERM signal a service manager sends) starts nothing new and first gives the steps that are running `--drain` seconds to finish and be recorded, so an ordinary deploy repeats only what takes longer than that.
 
 The same holds while a run is being undone. A restart in the middle carries on with the undo it had reached: undos whose result is in the journal are not run again, the one that was cut off is, and the ones not yet started still happen, in the order first recorded.
 
