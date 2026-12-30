@@ -477,6 +477,27 @@ class AdminTest {
     }
   }
 
+  @Test void aPauseAlsoHoldsTheStepsThatAreWaitingForAPlace() throws Exception {
+    AtomicInteger begun = new AtomicInteger();
+    CountDownLatch go = new CountDownLatch(1);
+    try (Engine e = new Engine(null, 2, 100, Map.of("work", ctx -> { begun.incrementAndGet(); go.await(); return null; }))) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"work\"}]}"));
+      for (int i = 0; i < 10; i++) e.start("w", Json.obj(), null);
+      while (begun.get() < 2 || e.limits().get("queued").asInt() < 8) Thread.sleep(5);
+      e.pauseEngine("ada");
+      go.countDown();   // the two that were running finish, which makes room for others
+      while (e.stats().get("totals").get("completed").asInt() < 2) Thread.sleep(5);
+      Thread.sleep(150);
+      assertEquals(2, begun.get(), "a step began while the engine was paused");
+      e.resumeEngine("ada");
+      long until = System.currentTimeMillis() + 5000;
+      while (e.stats().get("totals").get("completed").asInt() < 10) { if (System.currentTimeMillis() > until) fail("the steps held by the pause did not go on"); Thread.sleep(5); }
+      assertEquals(10, begun.get());
+      assertEquals(0, e.limits().get("queued").asInt());
+      assertEquals(0, e.limits().get("running").asInt());
+    }
+  }
+
   @Test void aDeletedWorkflowTakesNoNewRunsAndItsOldOnesCanStillBeReadAndRetriedAlsoAfterCompactionAndARestart() throws Exception {
     String def = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"},{\"id\":\"b\",\"type\":\"simulate\",\"needs\":[\"a\"],\"params\":{\"fail_first\":1}}]}";
     String id;

@@ -151,7 +151,7 @@ The console's Admin page, and the `/api/admin` calls behind it, change how a run
 
 **Pausing**
 
-- **The engine.** While it is paused nothing new starts: no step, no retry, no undo. Steps that are already running finish and their results are recorded. Signals are still accepted, timers still run out, and new runs are still accepted; they wait. Resuming starts everything that became ready in the meantime. An engine stopped while paused is still paused when it starts again, and the steps that were cut off by the stop wait for the resume too.
+- **The engine.** While it is paused nothing new starts: no step, no retry, no undo, and none of the steps waiting for a place under a limit. Steps that are already running finish and their results are recorded. Signals are still accepted, timers still run out, and new runs are still accepted; they wait. Resuming starts everything that became ready in the meantime. An engine stopped while paused is still paused when it starts again, and the steps that were cut off by the stop wait for the resume too.
 - **One workflow.** New runs of a paused workflow are refused with `409` and a message that says it is paused. Runs of it that had already started carry on, and so do other workflows. A start that repeats a key already used still returns its run.
 
 **Limits**

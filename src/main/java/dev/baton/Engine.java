@@ -1388,8 +1388,8 @@ public final class Engine implements AutoCloseable {
   private void applyAdmin(ObjectNode e) {
     JsonNode d = e.path("detail");
     switch (e.path("action").asText()) {
-      case "engine.pause" -> { paused = true; pausedAt = e.path("ts").asLong(); pausedBy = e.path("by").asText(); }
-      case "engine.resume" -> { paused = false; pausedAt = 0; pausedBy = null; }
+      case "engine.pause" -> { paused = true; pausedAt = e.path("ts").asLong(); pausedBy = e.path("by").asText(); slots.hold(true); }
+      case "engine.resume" -> { paused = false; pausedAt = 0; pausedBy = null; slots.hold(false); }
       case "workflow.pause" -> pausedWorkflows.put(d.path("workflow").asText(), Json.obj().put("at", e.path("ts").asLong()).put("by", e.path("by").asText()));
       case "workflow.resume" -> pausedWorkflows.remove(d.path("workflow").asText());
       case "workflow.delete" -> dropWorkflow(d.path("workflow").asText());
@@ -1452,6 +1452,7 @@ public final class Engine implements AutoCloseable {
 
   private void applySettings(ObjectNode e) {
     paused = e.path("paused").asBoolean(false);
+    slots.hold(paused);
     pausedAt = e.path("paused_at").asLong(0);
     for (JsonNode name : e.path("deleted_workflows")) dropWorkflow(name.asText());
     pausedBy = e.path("paused_by").isTextual() ? e.get("paused_by").textValue() : null;

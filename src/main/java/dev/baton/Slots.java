@@ -34,18 +34,33 @@ final class Slots {
   private final Gate all;
   private final ConcurrentHashMap<String, Gate> lanes = new ConcurrentHashMap<>();
 
+  private final Object door = new Object();
+  private volatile boolean held;
+
   Slots(int max) { all = new Gate(max); }
+
+  /** While held, nobody is let in, not even those already waiting for a place. Those who are in stay until they leave. */
+  void hold(boolean on) {
+    synchronized (door) { held = on; door.notifyAll(); }
+  }
 
   private Gate lane(String workflow) { return lanes.computeIfAbsent(workflow, k -> new Gate(UNLIMITED)); }
 
-  /** Waits for a place under the workflow's limit and then under the overall one. */
+  /** Waits for a place under the workflow's limit and then under the overall one, and for as long as nobody is let in. */
   void enter(String workflow) throws InterruptedException {
     Gate lane = lane(workflow);
     all.queued.incrementAndGet();
     lane.queued.incrementAndGet();
     try {
-      lane.acquire();
-      try { all.acquire(); } catch (InterruptedException e) { lane.release(); throw e; }
+      while (true) {
+        synchronized (door) { while (held) door.wait(); }
+        lane.acquire();
+        try { all.acquire(); } catch (InterruptedException e) { lane.release(); throw e; }
+        if (!held) break;
+        // Held while this one was waiting for its place, which it gives back.
+        all.release();
+        lane.release();
+      }
     } finally {
       all.queued.decrementAndGet();
       lane.queued.decrementAndGet();
