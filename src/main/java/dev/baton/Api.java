@@ -76,6 +76,8 @@ public final class Api implements AutoCloseable {
         json(x, 404, error(e.getMessage()));
       } catch (Engine.Conflict e) {
         json(x, 409, error(e.getMessage()));
+      } catch (Engine.Closed e) {
+        json(x, 503, error("the engine is shutting down, so nothing was changed"));
       } catch (TooLarge e) {
         json(x, 413, error("the request body is larger than 1 MB"));
       } catch (IllegalArgumentException e) {

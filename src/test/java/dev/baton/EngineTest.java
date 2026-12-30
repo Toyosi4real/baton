@@ -169,6 +169,23 @@ class EngineTest {
     }
   }
 
+  @Test void anEngineThatHasBeenClosedSaysSoAndChangesNothing() throws Exception {
+    Engine e = memory();
+    e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
+    String id = start(e, "w", "{}");
+    e.close();
+    // Each of these used to change what the engine remembered without writing it down, or fail with an error from the thread pool.
+    assertThrows(Engine.Closed.class, () -> e.start("w", Json.obj(), null));
+    assertThrows(Engine.Closed.class, () -> e.signal(id, "go", null));
+    assertThrows(Engine.Closed.class, () -> e.cancel(id));
+    assertThrows(Engine.Closed.class, () -> e.saveWorkflow(Json.parse("{\"name\":\"other\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}")));
+    assertThrows(Engine.Closed.class, () -> e.pauseEngine("test"));
+    assertEquals("RUNNING", e.run(id).get("status").asText());
+    assertEquals(1, e.listRuns(null, null, null, 10).get("total").asInt());
+    assertFalse(e.hasWorkflow("other"));
+    e.close();
+  }
+
   @Test void aStepThatTakesTooLongIsStopped() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("""

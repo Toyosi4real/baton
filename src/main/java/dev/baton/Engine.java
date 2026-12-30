@@ -67,6 +67,12 @@ public final class Engine implements AutoCloseable {
     Conflict(String m) { super(m); }
   }
 
+  /** The engine has been closed, so it can no longer change anything; what it remembers can still be read. */
+  public static final class Closed extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+    Closed() { super("the engine has been closed, so nothing was changed"); }
+  }
+
   /** The result of asking for a run to start: the run, and whether this call created it. */
   public record Started(ObjectNode run, boolean created) {}
 
@@ -241,6 +247,8 @@ public final class Engine implements AutoCloseable {
 
   /** Records an event and applies it. The caller holds the lock. */
   private void emit(ObjectNode e) {
+    // After close() the journal takes nothing and no step can be started: better to say so than to change memory alone.
+    if (closed) throw new Closed();
     e.put("ts", now());
     journal.append(Json.bytes(e));
     apply(e);
