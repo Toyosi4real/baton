@@ -89,6 +89,17 @@ class DefsTest {
     assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(), false).steps().size());
   }
 
+  @Test void aFieldOfTheWorkflowItselfThatTheEngineWouldIgnoreIsRefused() {
+    String one = "{\"name\":\"w\",%s,\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\"}}]}";
+    // Saved and ignored, this workflow would have undone its runs by itself when its author asked for it not to.
+    String why = reason(one.formatted("\"compensate\":\"manual\""));
+    assertTrue(why.contains("the workflow has a field 'compensate'") && why.contains("did you mean 'compensation'?") && why.contains("compensation and example_input"), why);
+    assertTrue(reason(one.formatted("\"desc\":\"x\"")).contains("did you mean 'description'?"));
+    assertTrue(reason(one.formatted("\"step\":[]")).contains("did you mean 'steps'?"));
+    assertFalse(parse(one.formatted("\"compensation\":\"manual\",\"description\":\"d\",\"example_input\":{}")).autoCompensate());
+    assertEquals(1, Defs.parse(Json.parse(one.formatted("\"compensate\":\"manual\"")), 1, Steps.builtins(), false).steps().size());
+  }
+
   @Test void refusesACircle() {
     String why = reason("""
         {"name":"w","steps":[{"id":"a","type":"simulate","needs":["c"]},{"id":"b","type":"simulate","needs":["a"]},

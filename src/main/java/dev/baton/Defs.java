@@ -69,6 +69,8 @@ public final class Defs {
     String name = j.path("name").isTextual() ? j.get("name").textValue() : null;
     if (name == null || !NAME.matcher(name).matches())
       throw new Invalid("'name' must be 1 to 63 characters: lower-case letters, digits, '-' or '_', starting with a letter or digit");
+    // 'compensate' for 'compensation' would otherwise be saved and ignored, and the run undone when it was meant to stop.
+    if (checkParams) known(j, WORKFLOW_FIELDS, "the workflow", "A workflow");
     JsonNode steps = j.get("steps");
     if (steps == null || !steps.isArray() || steps.isEmpty()) throw new Invalid("'steps' must be a list with at least one step");
     if (steps.size() > 200) throw new Invalid("a workflow can have at most 200 steps");
@@ -279,6 +281,7 @@ public final class Defs {
     return out;
   }
 
+  private static final List<String> WORKFLOW_FIELDS = List.of("name", "description", "steps", "compensation", "example_input");
   private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo");
   private static final List<String> UNDO_FIELDS = List.of("type", "params", "retry", "timeout_ms");
   private static final List<String> RETRY_FIELDS = List.of("max_attempts", "backoff_ms", "multiplier", "max_backoff_ms");
