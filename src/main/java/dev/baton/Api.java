@@ -173,7 +173,7 @@ public final class Api implements AutoCloseable {
         }
       }
     }
-    json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
+    noSuch(x, p);
   }
 
   /**
@@ -281,7 +281,37 @@ public final class Api implements AutoCloseable {
         return;
       }
     }
-    json(x, 404, error("no such endpoint: " + m + " " + x.getRequestURI().getPath()));
+    noSuch(x, p);
+  }
+
+  private static final String READ = "GET, HEAD", WRITE = "POST", BOTH = "GET, HEAD, POST";
+
+  /** The methods the path takes, or null if there is no such path whatever the method. */
+  static String allow(String[] p) {
+    int n = p.length;
+    return switch (p[0]) {
+      case "stats", "metrics", "events" -> n == 1 ? READ : null;
+      case "workflows" -> n == 1 ? BOTH : n == 2 ? (p[1].equals("validate") ? WRITE : READ) : n == 3 && p[2].equals("runs") ? WRITE : null;
+      case "runs" -> n <= 2 ? READ : n == 3 && java.util.Set.of("cancel", "compensate", "retry", "signal").contains(p[2]) ? WRITE : null;
+      case "admin" -> n == 1 ? READ : switch (p[1]) {
+        case "keys" -> n == 2 ? BOTH : n == 3 ? "DELETE" : null;
+        case "limits", "retention", "bulk" -> n == 2 ? BOTH : null;
+        case "audit" -> n == 2 ? READ : null;
+        case "compact" -> n == 2 ? WRITE : null;
+        case "engine" -> n == 3 && (p[2].equals("pause") || p[2].equals("resume")) ? WRITE : null;
+        case "workflows" -> n == 4 && (p[3].equals("pause") || p[3].equals("resume")) ? WRITE : null;
+        default -> null;
+      };
+      default -> null;
+    };
+  }
+
+  /** Nothing answered: 405 and the methods that would have, if the path is a real one sent the wrong way; 404 if it is not. */
+  private static void noSuch(HttpExchange x, String[] p) throws IOException {
+    String allow = allow(p), m = x.getRequestMethod(), path = x.getRequestURI().getPath();
+    if (allow == null) { json(x, 404, error("no such endpoint: " + m + " " + path)); return; }
+    x.getResponseHeaders().set("Allow", allow);
+    json(x, 405, error(path + " does not take " + m + "; it takes " + allow.replace(", HEAD", "").replace(", ", " or ")));
   }
 
   /**
@@ -431,7 +461,12 @@ public final class Api implements AutoCloseable {
   private void serveFile(HttpExchange x, String path) throws IOException {
     String[] f = FILES.get(path);
     boolean reading = x.getRequestMethod().equals("GET") || x.getRequestMethod().equals("HEAD");
-    if (f == null || !reading) { json(x, 404, error("not found")); return; }
+    if (f == null) { json(x, 404, error("not found")); return; }
+    if (!reading) {
+      x.getResponseHeaders().set("Allow", READ);
+      json(x, 405, error(path + " does not take " + x.getRequestMethod() + "; it takes GET"));
+      return;
+    }
     try (InputStream in = Api.class.getResourceAsStream("/ui/" + f[0])) {
       if (in == null) { json(x, 404, error("not found")); return; }
       byte[] b = in.readAllBytes();

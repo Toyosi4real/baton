@@ -215,7 +215,7 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `GET /api/events` | Server-sent stream that says when something changed |
 | `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
-Errors are `{"error": "..."}` with 400, 401, 403, 404, 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down. With `--key`, or once an access key has been created, every call except `/api/meta` needs `Authorization: Bearer <key>`.
+Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down. With `--key`, or once an access key has been created, every call except `/api/meta` needs `Authorization: Bearer <key>`.
 
 The calls behind the Admin page:
 

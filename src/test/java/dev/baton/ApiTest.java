@@ -53,6 +53,25 @@ class ApiTest {
   private Res get(String path) throws Exception { return call("GET", path, null, "s3cret"); }
   private Res post(String path, String body) throws Exception { return call("POST", path, body, "s3cret"); }
 
+  @Test void aKnownPathSentTheWrongWayAnswers405WithTheMethodsItTakes() throws Exception {
+    String[][] cases = {
+        {"DELETE", "/api/runs", "GET, HEAD"}, {"GET", "/api/runs/run_x/cancel", "POST"}, {"PUT", "/api/workflows", "GET, HEAD, POST"},
+        {"DELETE", "/api/workflows/w/runs", "POST"}, {"POST", "/api/stats", "GET, HEAD"}, {"GET", "/api/admin/compact", "POST"},
+        {"GET", "/api/admin/keys/key_1", "DELETE"}, {"GET", "/api/admin/engine/pause", "POST"}, {"POST", "/api/admin/audit", "GET, HEAD"},
+        {"POST", "/app.js", "GET, HEAD"}};
+    for (String[] c : cases) {
+      HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + c[1])).header("Authorization", "Bearer s3cret");
+      HttpResponse<String> r = http.send(b.method(c[0], HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(405, r.statusCode(), c[0] + " " + c[1]);
+      assertEquals(c[2], r.headers().firstValue("Allow").orElse(null), c[0] + " " + c[1]);
+      assertTrue(Json.parse(r.body()).get("error").asText().contains(c[1] + " does not take " + c[0] + "; it takes " + c[2].replace(", HEAD", "").replace(", ", " or ")), r.body());
+    }
+    // A path that does not exist is still 404 whatever the method, and the key is still asked for first.
+    assertEquals(404, call("DELETE", "/api/nothing", null, "s3cret").status());
+    assertEquals(404, call("POST", "/api/runs/run_x/explode", null, "s3cret").status());
+    assertEquals(401, call("DELETE", "/api/runs", null, null).status());
+  }
+
   private JsonNode awaitRun(String id, String status) throws Exception {
     for (int i = 0; i < 500; i++) {
       JsonNode r = get("/api/runs/" + id).body();
