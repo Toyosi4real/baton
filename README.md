@@ -272,7 +272,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-111 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+113 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
 
@@ -300,6 +300,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - One process on one machine. There is no clustering, so the machine is a single point of failure and the ceiling on throughput.
 - Everything the engine remembers is held in memory; `--retain` bounds it.
 - All state changes take one lock. That keeps the event order simple to reason about and is the reason for the throughput ceiling above.
+- A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB. A step over either limit fails without being retried, and says which.
 - Workflows are fixed graphs: no loops, and no fan-out over a list whose length is only known at run time.
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
 - An `http` step can call any address the server can reach, including internal ones. Only let trusted people save workflows.

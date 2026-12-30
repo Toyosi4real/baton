@@ -444,6 +444,32 @@ class EngineTest {
     }
   }
 
+  @Test void parametersThatFillInTooLargeFailTheStepInsteadOfBreakingTheJournal() throws Exception {
+    // Each placeholder is replaced by a 200 KB output, so the step's parameters come to about 20 MB: more than one
+    // journal record may hold. Written anyway, the record would be taken for damage at the next start and everything
+    // after it dropped.
+    StringBuilder copies = new StringBuilder();
+    for (int i = 0; i < 100; i++) copies.append(i == 0 ? "" : ",").append("\"{{steps.big.output}}\"");
+    String id, later;
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"big\",\"type\":\"transform\",\"params\":{\"output\":\"{{input.blob}}\"}},"
+          + "{\"id\":\"fan\",\"type\":\"transform\",\"needs\":[\"big\"],\"params\":{\"output\":[" + copies + "]}}]}"));
+      e.saveWorkflow(Json.parse("{\"name\":\"small\",\"steps\":[{\"id\":\"s\",\"type\":\"transform\"}]}"));
+      id = e.start("w", Json.obj().put("blob", "x".repeat(200_000)), null).run().get("id").asText();
+      JsonNode r = await(e, id, "FAILED");
+      assertEquals("COMPLETED", step(r, "big").get("status").asText());
+      assertTrue(r.get("error").asText().contains("step 'fan' failed: its parameters, once filled in, are larger than 1 MB"), r.get("error").asText());
+      assertEquals(1, step(r, "fan").get("attempts").size());
+      later = start(e, "small", "{}");
+      await(e, later, "COMPLETED");
+    }
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      assertFalse(e.openingReport().contains("dropped") || e.openingReport().contains("damaged"), e.openingReport());
+      assertEquals("FAILED", e.run(id).get("status").asText());
+      assertEquals("COMPLETED", e.run(later).get("status").asText());
+    }
+  }
+
   @Test void recoversFromAJournalCutShort() throws Exception {
     String a, b;
     try (Engine e = new Engine(dir, 8, 100, null)) {

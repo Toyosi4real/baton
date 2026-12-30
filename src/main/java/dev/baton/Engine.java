@@ -72,6 +72,16 @@ public final class Engine implements AutoCloseable {
 
   private static final int MAX_OUTPUT_BYTES = 256 << 10;
 
+  /**
+   * The most a step's parameters may come to once their placeholders are filled in. They are written to the
+   * journal with every attempt, and a parameter can repeat a large output many times over; a record bigger than
+   * the journal reads back would be taken for damage at the next start, and everything after it lost.
+   */
+  private static final int MAX_PARAMS_BYTES = 1 << 20;
+  private static final String PARAMS_TOO_LARGE = "its parameters, once filled in, are larger than 1 MB";
+
+  private static boolean tooLarge(JsonNode params) { return Json.bytes(params).length > MAX_PARAMS_BYTES; }
+
   private static final class Attempt {
     final int n;
     final long start;
@@ -477,6 +487,14 @@ public final class Engine implements AutoCloseable {
   private void begin(Run run, Defs.Step s, StepState st) {
     JsonNode params = Template.resolve(s.params(), context(run));
     int attempt = st.attempt + 1;
+    if (tooLarge(params)) {
+      // Recorded as an attempt that failed, without the parameters themselves, so the journal stays readable.
+      ObjectNode e = ev("step_started", run).put("step", s.id()).put("attempt", attempt);
+      e.set("params", Json.obj());
+      emit(e);
+      emit(ev("step_failed", run).put("step", s.id()).put("attempt", attempt).put("error", PARAMS_TOO_LARGE).put("retry_at", 0));
+      return;
+    }
     switch (s.type()) {
       case "sleep" -> {
         long until = now() + params.path("duration_ms").asLong(0);
@@ -629,7 +647,17 @@ public final class Engine implements AutoCloseable {
         case PENDING -> {
           if (paused) return;   // it starts when the engine is resumed
           Defs.Step s = run.def.step(id);
-          dispatchUndo(run, s, u.attempt + 1, Template.resolve(s.undo().params(), context(run)));
+          JsonNode params = Template.resolve(s.undo().params(), context(run));
+          if (tooLarge(params)) {
+            int attempt = u.attempt + 1;
+            ObjectNode e = ev("undo_started", run).put("step", id).put("attempt", attempt);
+            e.set("params", Json.obj());
+            emit(e);
+            emit(ev("undo_failed", run).put("step", id).put("attempt", attempt).put("error", PARAMS_TOO_LARGE).put("retry_at", 0));
+            advanceUndo(run);
+            return;
+          }
+          dispatchUndo(run, s, u.attempt + 1, params);
           return;
         }
       }

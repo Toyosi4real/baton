@@ -223,6 +223,23 @@ class CompensationTest {
     }
   }
 
+  @Test void anUndoWhoseParametersFillInTooLargeFailsAndLeavesTheRestInPlace() throws Exception {
+    StringBuilder copies = new StringBuilder();
+    for (int i = 0; i < 10; i++) copies.append(i == 0 ? "" : ",").append("\"{{steps.a.output}}\"");
+    try (Engine e = new Engine(null, 8, 100, null)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"big-undo\",\"steps\":["
+          + "{\"id\":\"first\",\"type\":\"transform\",\"undo\":{\"type\":\"transform\"}},"
+          + "{\"id\":\"a\",\"type\":\"transform\",\"needs\":[\"first\"],\"params\":{\"output\":\"{{input.blob}}\"},"
+          + "\"undo\":{\"type\":\"transform\",\"retry\":{\"max_attempts\":4,\"backoff_ms\":10},\"params\":{\"output\":[" + copies + "]}}},"
+          + "{\"id\":\"b\",\"type\":\"simulate\",\"needs\":[\"a\"],\"params\":{\"fatal\":true}}]}"));
+      String id = e.start("big-undo", Json.obj().put("blob", "x".repeat(200_000)), null).run().get("id").asText();
+      JsonNode r = await(e, id, "COMPENSATION_FAILED");
+      assertEquals("the undo of step 'a' failed: its parameters, once filled in, are larger than 1 MB", r.get("compensation").get("error").asText());
+      assertEquals(1, undo(r, "a").get("attempts").size());
+      assertEquals("PENDING", undo(r, "first").get("status").asText());
+    }
+  }
+
   @Test void aRunWithNothingToUndoFailsAsItAlwaysDid() throws Exception {
     List<String> log = Collections.synchronizedList(new ArrayList<>());
     try (Engine e = new Engine(null, 8, 100, Map.of("note", noting(log)))) {
