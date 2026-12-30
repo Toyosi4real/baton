@@ -326,6 +326,7 @@ public final class Api implements AutoCloseable {
     byte[] b = Json.bytes(body);
     x.getResponseHeaders().set("Content-Type", "application/json");
     x.getResponseHeaders().set("Cache-Control", "no-store");
+    x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
     send(x, status, b);
   }
 
@@ -344,7 +345,16 @@ public final class Api implements AutoCloseable {
       "/", new String[] {"index.html", "text/html; charset=utf-8"},
       "/index.html", new String[] {"index.html", "text/html; charset=utf-8"},
       "/app.js", new String[] {"app.js", "text/javascript; charset=utf-8"},
+      "/theme.js", new String[] {"theme.js", "text/javascript; charset=utf-8"},
       "/style.css", new String[] {"style.css", "text/css; charset=utf-8"});
+
+  /**
+   * The console loads its own files and talks to its own address, and nothing else: no script from the page or from
+   * another site runs, so text that reached the page from a run's data could not act even if it were ever treated
+   * as markup. It cannot be put in a frame, where another site could lay its own page over the Admin buttons.
+   */
+  private static final String CONSOLE_POLICY = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+      + "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
   private void serveFile(HttpExchange x, String path) throws IOException {
     String[] f = FILES.get(path);
@@ -356,6 +366,9 @@ public final class Api implements AutoCloseable {
       x.getResponseHeaders().set("Content-Type", f[1]);
       x.getResponseHeaders().set("Cache-Control", "no-cache");
       x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+      x.getResponseHeaders().set("Content-Security-Policy", CONSOLE_POLICY);
+      x.getResponseHeaders().set("X-Frame-Options", "DENY");
+      x.getResponseHeaders().set("Referrer-Policy", "no-referrer");
       send(x, 200, b);
     }
   }

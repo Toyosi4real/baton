@@ -75,6 +75,30 @@ class ApiTest {
     assertEquals(200, get("/api/runs").status());
   }
 
+  @Test void theConsoleRunsOnlyItsOwnScriptsAndCannotBeFramed() throws Exception {
+    HttpResponse<String> page = http.send(HttpRequest.newBuilder(URI.create(base + "/")).build(), HttpResponse.BodyHandlers.ofString());
+    String policy = page.headers().firstValue("content-security-policy").orElse("");
+    assertTrue(policy.contains("default-src 'self'") && policy.contains("frame-ancestors 'none'"), policy);
+    assertFalse(policy.contains("script-src"), "scripts fall under default-src 'self': " + policy);
+    assertEquals("DENY", page.headers().firstValue("x-frame-options").orElse(""));
+    assertEquals("no-referrer", page.headers().firstValue("referrer-policy").orElse(""));
+    // The policy would stop a script written into the page, so every script the page needs must be a file it is served.
+    java.util.regex.Matcher scripts = java.util.regex.Pattern.compile("<script([^>]*)>").matcher(page.body());
+    int found = 0;
+    while (scripts.find()) {
+      found++;
+      java.util.regex.Matcher src = java.util.regex.Pattern.compile("src=\"(/[^\"]+)\"").matcher(scripts.group(1));
+      assertTrue(src.find(), "a script in the page itself would not run: " + scripts.group());
+      HttpResponse<String> file = http.send(HttpRequest.newBuilder(URI.create(base + src.group(1))).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, file.statusCode(), src.group(1));
+      assertTrue(file.headers().firstValue("content-type").orElse("").startsWith("text/javascript"));
+    }
+    assertEquals(2, found);
+    assertFalse(java.util.regex.Pattern.compile("\\son[a-z]+=").matcher(page.body()).find(), "an inline handler would not run either");
+    assertEquals("nosniff", http.send(HttpRequest.newBuilder(URI.create(base + "/api/meta")).build(), HttpResponse.BodyHandlers.ofString())
+        .headers().firstValue("x-content-type-options").orElse(""));
+  }
+
   @Test void aHeadRequestGetsTheHeadersWithoutTheBody() throws Exception {
     HttpResponse<String> page = http.send(HttpRequest.newBuilder(URI.create(base + "/")).build(), HttpResponse.BodyHandlers.ofString());
     HttpRequest head = HttpRequest.newBuilder(URI.create(base + "/")).method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
