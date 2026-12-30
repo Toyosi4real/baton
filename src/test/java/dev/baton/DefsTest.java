@@ -172,6 +172,20 @@ class DefsTest {
     assertEquals(1, Defs.parse(Json.parse(json), 1, Steps.builtins(), false).steps().size());
   }
 
+  @Test void refusesSomethingWrittenLikeAPlaceholderThatIsNotOne() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",%s}]}";
+    // Each of these was saved before, and sent to the service with its braces.
+    for (String bad : new String[] {"{{input.items[0]}}", "{{ input.first name }}", "{{input.total | round}}", "{{}}", "{{.input}}"}) {
+      String why = reason(one.formatted("\"params\":{\"output\":{\"deep\":[\"order " + bad + "\"]}}"));
+      assertTrue(why.contains("step 'a' has '" + bad + "' in its params") && why.contains("{{input.items.0.sku}}"), why);
+      String undo = reason(one.formatted("\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"" + bad + "\"}}"));
+      assertTrue(undo.contains("the undo of step 'a' has '" + bad + "'"), undo);
+    }
+    // Braces that are not a pair around something are ordinary text, and a saved workflow still loads.
+    parse(one.formatted("\"params\":{\"output\":\"{\\\"a\\\":{\\\"b\\\":1}} and {{ and {{input.items.0}}\"}"));
+    Defs.parse(Json.parse(one.formatted("\"params\":{\"output\":\"{{input.items[0]}}\"}")), 1, Steps.builtins(), false);
+  }
+
   @Test void placeholders() {
     JsonNode ctx = Json.parse("{\"input\":{\"id\":\"A7\",\"total\":12.5,\"items\":[1,2]},\"steps\":{\"a\":{\"output\":{\"n\":3}}}}");
     JsonNode out = Template.resolve(Json.parse(

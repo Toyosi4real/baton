@@ -71,5 +71,22 @@ final class Template {
     }
   }
 
+  private static final Pattern BRACES = Pattern.compile("\\{\\{[^{}]*\\}\\}");
+
+  /**
+   * The first thing in this value that is written like a placeholder but is not one, or null. Left alone it
+   * would be sent as it stands, braces and all: {{input.items[0]}} or {{ input.first name }}.
+   */
+  static String malformed(JsonNode node) {
+    if (node == null) return null;
+    if (node.isTextual()) {
+      Matcher m = BRACES.matcher(node.textValue());
+      while (m.find()) if (!T.matcher(m.group()).matches()) return m.group();
+    } else if (node.isContainerNode()) {
+      for (JsonNode n : node) { String bad = malformed(n); if (bad != null) return bad; }
+    }
+    return null;
+  }
+
   private static List<String> path(String s) { return Arrays.asList(s.split("\\.")); }
 }
