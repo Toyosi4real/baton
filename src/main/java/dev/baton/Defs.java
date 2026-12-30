@@ -175,11 +175,15 @@ public final class Defs {
       for (List<String> r : refs) {
         String shown = String.join(".", r);
         switch (r.get(0)) {
-          case "input", "run" -> { }
+          case "input" -> { }
+          case "run" -> { if (checkParams) runPath(r, "step '" + s.id() + "'"); }
           case "steps" -> {
             if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
               throw new Invalid("step '" + s.id() + "' reads '" + shown + "'; use steps.ID.output or steps.ID.status");
             if (!byId.containsKey(r.get(1))) throw new Invalid("step '" + s.id() + "' reads '" + shown + "', but there is no step '" + r.get(1) + "'");
+            if (checkParams && r.get(1).equals(s.id()))
+              throw new Invalid("step '" + s.id() + "' reads '" + shown + "', which is its own "
+                  + (r.get(2).equals("status") ? "status" : "output, and that does not exist until the step has finished") + "; only its undo can read it");
             if (!anc.contains(r.get(1)))
               throw new Invalid("step '" + s.id() + "' reads '" + shown + "', but '" + r.get(1) + "' is not certain to finish first; add it to 'needs'");
           }
@@ -198,7 +202,8 @@ public final class Defs {
         String shown = String.join(".", r);
         String who = "the undo of step '" + s.id() + "'";
         switch (r.get(0)) {
-          case "input", "run" -> { }
+          case "input" -> { }
+          case "run" -> runPath(r, who);
           case "steps" -> {
             if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
               throw new Invalid(who + " reads '" + shown + "'; use steps.ID.output or steps.ID.status");
@@ -224,6 +229,12 @@ public final class Defs {
 
     String description = j.path("description").isTextual() ? j.get("description").textValue() : "";
     return new Workflow(name, version, description, List.copyOf(byId.values()), (ObjectNode) j.deepCopy(), auto);
+  }
+
+  /** The run has an id and the name of its workflow, and nothing else: any other path under 'run' would always be empty. */
+  private static void runPath(List<String> r, String who) {
+    if (r.size() != 2 || !(r.get(1).equals("id") || r.get(1).equals("workflow")))
+      throw new Invalid(who + " reads '" + String.join(".", r) + "'; the run has only run.id and run.workflow");
   }
 
   private static Undo undo(JsonNode u, String id, String stepType, Map<String, Steps.Handler> handlers, boolean checkParams) {

@@ -96,6 +96,21 @@ class DefsTest {
     assertTrue(why.contains("circle") && why.endsWith(": a, b, c"), why);
   }
 
+  @Test void aPathThatCouldNeverHoldAnythingIsRefused() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",%s}]}";
+    // Its own output: the old answer was to add the step to its own 'needs', which is refused too.
+    String own = reason(one.formatted("\"params\":{\"output\":\"{{steps.a.output.n}}\"}"));
+    assertTrue(own.contains("step 'a' reads 'steps.a.output.n', which is its own output") && !own.contains("add it to 'needs'"), own);
+    assertTrue(reason(one.formatted("\"when\":\"steps.a.status == 'COMPLETED'\"")).contains("which is its own status"));
+    // The run has an id and a workflow name; a misspelling of either would be filled in as nothing.
+    assertTrue(reason(one.formatted("\"params\":{\"output\":\"{{run.idd}}\"}")).contains("step 'a' reads 'run.idd'; the run has only run.id and run.workflow"));
+    assertTrue(reason(one.formatted("\"when\":\"run.status == 'RUNNING'\"")).contains("the run has only run.id and run.workflow"));
+    assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"{{run.key}}\"}}")).contains("the undo of step 'a' reads 'run.key'"));
+    parse(one.formatted("\"params\":{\"output\":\"{{run.id}} of {{run.workflow}}\"},\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"{{steps.a.output}} {{run.id}}\"}}"));
+    // One saved before these rules existed still loads from the journal.
+    Defs.parse(Json.parse(one.formatted("\"params\":{\"output\":\"{{run.idd}}\"}")), 1, Steps.builtins(), false);
+  }
+
   @Test void aStepMayOnlyReadStepsThatFinishBeforeIt() {
     String why = reason("""
         {"name":"w","steps":[{"id":"a","type":"simulate"},
