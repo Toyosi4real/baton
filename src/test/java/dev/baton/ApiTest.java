@@ -400,6 +400,35 @@ class ApiTest {
     assertTrue(gone.get("error").asText().startsWith("HTTP 401 from 127.0.0.1"), gone.get("error").asText());
   }
 
+  @Test void anHttpStepThatIsRefusedSaysWhatTheServerAnswered() throws Exception {
+    HttpServer strict = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    strict.createContext("/orders", x -> {
+      byte[] b = "{\"error\":\n  \"'amount' must be positive\"}".getBytes(StandardCharsets.UTF_8);
+      x.sendResponseHeaders(422, b.length);
+      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+    });
+    strict.createContext("/long", x -> {
+      byte[] b = "x".repeat(5000).getBytes(StandardCharsets.UTF_8);
+      x.sendResponseHeaders(503, b.length);
+      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+    });
+    strict.createContext("/silent", x -> { x.sendResponseHeaders(404, -1); x.close(); });
+    strict.start();
+    try {
+      String at = "127.0.0.1:" + strict.getAddress().getPort();
+      for (String[] c : new String[][] {
+          {"orders", "HTTP 422 from " + at + ": {\"error\": \"'amount' must be positive\"}"},
+          {"long", "HTTP 503 from " + at + ": " + "x".repeat(300) + "…"},
+          {"silent", "HTTP 404 from " + at}}) {
+        post("/api/workflows", "{\"name\":\"" + c[0] + "\",\"steps\":[{\"id\":\"call\",\"type\":\"http\",\"params\":{\"url\":\"http://" + at + "/" + c[0] + "\"}}]}");
+        JsonNode r = awaitRun(post("/api/workflows/" + c[0] + "/runs", "{}").body().get("id").asText(), "FAILED");
+        assertEquals(c[1], r.get("steps").get(0).get("error").asText());
+      }
+    } finally {
+      strict.stop(0);
+    }
+  }
+
   @Test void anHttpStepStopsReadingAResponseThatIsTooLarge() throws Exception {
     final long most = 64L << 20;
     AtomicLong sent = new AtomicLong();

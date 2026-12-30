@@ -97,8 +97,8 @@ public final class Steps {
       try (InputStream in = res.body()) { bytes = in.readNBytes(MAX_BODY + 1); }
       int code = res.statusCode();
       String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
-      if (code == 408 || code == 429 || code >= 500) throw new Exception("HTTP " + code + " from " + host);
-      if (code < 200 || code >= 300) throw new Fatal("HTTP " + code + " from " + host);
+      if (code == 408 || code == 429 || code >= 500) throw new Exception("HTTP " + code + " from " + host + said(bytes));
+      if (code < 200 || code >= 300) throw new Fatal("HTTP " + code + " from " + host + said(bytes));
       ObjectNode out = Json.obj().put("status", code);
       if (bytes.length > MAX_BODY) throw new Fatal("the response from " + host + " is larger than 1 MB");
       String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
@@ -109,6 +109,13 @@ public final class Steps {
       if (parsed != null) out.set("body", parsed); else out.put("body", text);
       return out;
     }
+  }
+
+  /** The start of what a server answered with an error, which is usually where it says what was wrong with the request. */
+  static String said(byte[] body) {
+    String text = new String(body, 0, Math.min(body.length, 2000), java.nio.charset.StandardCharsets.UTF_8).replaceAll("[\\s\\p{Cntrl}\uFFFD]+", " ").strip();
+    if (text.isEmpty()) return "";
+    return ": " + (text.length() > 300 ? text.substring(0, 300) + "…" : text);
   }
 
   /**
