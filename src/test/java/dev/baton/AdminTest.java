@@ -579,6 +579,19 @@ class AdminTest {
 
   // ---------------------------------------------------------------- access keys
 
+  @Test void aKeyCannotTakeANameTheAuditTrailGivesToOthers() throws Exception {
+    try (Engine e = new Engine(null, 8, 100, null)) {
+      for (String name : new String[] {"the start-up key", "The Start-Up Key", " no key ", "unknown"}) {
+        String why = assertThrows(IllegalArgumentException.class, () -> e.createKey(name, "ada")).getMessage();
+        assertTrue(why.contains("a key cannot be called '" + name.strip() + "'"), why);
+      }
+      assertFalse(e.hasKeys());
+      assertEquals(0, e.audit(10).size());
+      e.createKey("the start-up key for staging", "ada");
+      assertTrue(e.hasKeys());
+    }
+  }
+
   @Test void anAccessKeyIsShownOnceKeptOnlyAsAHashAndSurvivesARestart() throws Exception {
     String first, second, secondId;
     try (Engine e = new Engine(dir, 8, 100, null)) {

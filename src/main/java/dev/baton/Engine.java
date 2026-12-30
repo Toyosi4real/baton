@@ -1258,6 +1258,7 @@ public final class Engine implements AutoCloseable {
   private record AccessKey(String id, String name, String prefix, byte[] hash, long createdAt, String createdBy) {}
 
   private static final int MAX_KEYS = 100;
+  private static final java.util.Set<String> RESERVED_KEY_NAMES = java.util.Set.of("no key", "the start-up key", "unknown");
 
   private static byte[] sha256(String text) {
     try { return MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)); }
@@ -1290,6 +1291,9 @@ public final class Engine implements AutoCloseable {
     try {
       String n = name == null ? "" : name.strip();
       if (n.isEmpty() || n.length() > 60) throw new IllegalArgumentException("give the key a 'name' of 1 to 60 characters, such as who or what will use it");
+      // The audit trail names whoever acted by the name of their key, so a key may not borrow the names it uses for others.
+      if (RESERVED_KEY_NAMES.contains(n.toLowerCase(Locale.ROOT)))
+        throw new IllegalArgumentException("a key cannot be called '" + n + "': the audit trail uses that name for calls made without an access key");
       if (keys.values().stream().anyMatch(k -> k.name().equals(n))) throw new Conflict("there is already an access key called '" + n + "'");
       if (keys.size() >= MAX_KEYS) throw new Conflict("there are already " + MAX_KEYS + " access keys; revoke one first");
       byte[] secret = new byte[32], idBytes = new byte[4];
