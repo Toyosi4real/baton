@@ -105,6 +105,14 @@ class DefsTest {
     assertThrows(IllegalArgumentException.class, () -> Expr.parse("input.a = 1"));
   }
 
+  @Test void wholeNumbersTooLargeForADoubleAreComparedExactly() {
+    JsonNode ctx = Json.parse("{\"input\":{\"id\":9007199254740993,\"small\":3}}");
+    assertFalse(Expr.truthy(Expr.eval(Expr.parse("input.id == 9007199254740992"), ctx)));
+    assertTrue(Expr.truthy(Expr.eval(Expr.parse("input.id == 9007199254740993"), ctx)));
+    assertTrue(Expr.truthy(Expr.eval(Expr.parse("input.id > 9007199254740992"), ctx)));
+    assertTrue(Expr.truthy(Expr.eval(Expr.parse("input.small == 3.0 && input.small < 3.5"), ctx)));
+  }
+
   @Test void aConditionTooLongOrTooDeepIsRefusedRatherThanOverflowingTheStack() {
     assertTrue(holds("!!(((input.ok)))", "{\"input\":{\"ok\":true}}"));
     String deep = assertThrows(IllegalArgumentException.class, () -> Expr.parse("(".repeat(500) + "true" + ")".repeat(500))).getMessage();

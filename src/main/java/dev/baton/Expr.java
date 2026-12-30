@@ -89,7 +89,9 @@ final class Expr {
 
   private static boolean compare(String op, JsonNode a, JsonNode b) {
     int c;
-    if (a.isNumber() && b.isNumber()) c = Double.compare(a.doubleValue(), b.doubleValue());
+    // Two whole numbers are compared as such: as doubles, ids above 2^53 that differ by one would be equal.
+    if (a.isIntegralNumber() && b.isIntegralNumber() && a.canConvertToLong() && b.canConvertToLong()) c = Long.compare(a.longValue(), b.longValue());
+    else if (a.isNumber() && b.isNumber()) c = Double.compare(a.doubleValue(), b.doubleValue());
     else if (a.isTextual() && b.isTextual()) c = a.textValue().compareTo(b.textValue());
     else {
       boolean eq = a.equals(b);
