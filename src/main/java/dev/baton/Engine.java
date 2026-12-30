@@ -640,8 +640,13 @@ public final class Engine implements AutoCloseable {
     inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, workflow, s, attempt, params)));
   }
 
-  /** How one attempt went: a result, or an error and whether trying again could help. */
-  private record Outcome(JsonNode out, String err, boolean fatal) {}
+  /** How one attempt went: a result, or an error, whether trying again could help, and how long to leave it first at the least. */
+  private record Outcome(JsonNode out, String err, boolean fatal, long afterMs) {
+    /** When to try again after this many failures, or 0 for not at all. */
+    long retryAt(Defs.Retry retry, int failures) {
+      return !fatal && failures < retry.maxAttempts() ? now() + Math.max(retry.delayAfter(failures), afterMs) : 0;
+    }
+  }
 
   /** Runs a handler under the concurrency limits and its time limit. Null if the thread was interrupted. */
   private Outcome call(String workflow, String type, Steps.Ctx ctx, long timeoutMs) {
@@ -649,6 +654,7 @@ public final class Engine implements AutoCloseable {
     JsonNode out = null;
     String err = null;
     boolean fatal = false, held = false;
+    long afterMs = 0;
     try {
       slots.enter(workflow);
       held = true;
@@ -663,6 +669,7 @@ public final class Engine implements AutoCloseable {
           Throwable c = ee.getCause();
           err = message(c);
           fatal = c instanceof Steps.Fatal;
+          if (c instanceof Steps.Later l) afterMs = l.afterMs;
         } catch (InterruptedException ie) {
           inner.cancel(true);
           throw ie;
@@ -682,10 +689,11 @@ public final class Engine implements AutoCloseable {
     } catch (Exception | Error ex) {
       // An Error too: left uncaught it would end this thread with nothing recorded, and the step would stay running for ever.
       err = message(ex);
+      if (ex instanceof Steps.Later l) afterMs = l.afterMs;
     } finally {
       if (held) slots.leave(workflow);
     }
-    return new Outcome(out, err, fatal);
+    return new Outcome(out, err, fatal, afterMs);
   }
 
   /** Runs one attempt of a step on its own thread, then records how it went. */
@@ -709,7 +717,7 @@ public final class Engine implements AutoCloseable {
           emit(e);
         } else {
           int failures = st.failures + 1;
-          long retryAt = !o.fatal() && failures < s.retry().maxAttempts() ? now() + s.retry().delayAfter(failures) : 0;
+          long retryAt = o.retryAt(s.retry(), failures);
           emit(ev("step_failed", run).put("step", s.id()).put("attempt", attempt).put("error", o.err()).put("retry_at", retryAt));
           if (retryAt > 0) schedule(runId, s.id(), retryAt - now());
         }
@@ -812,7 +820,7 @@ public final class Engine implements AutoCloseable {
           emit(e);
         } else {
           int failures = u.failures + 1;
-          long retryAt = !o.fatal() && failures < undo.retry().maxAttempts() ? now() + undo.retry().delayAfter(failures) : 0;
+          long retryAt = o.retryAt(undo.retry(), failures);
           emit(ev("undo_failed", run).put("step", s.id()).put("attempt", attempt).put("error", o.err()).put("retry_at", retryAt));
           if (retryAt > 0) scheduleUndo(runId, s.id(), retryAt - now());
         }

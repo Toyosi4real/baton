@@ -79,7 +79,7 @@ baton --version
 
 | Step type | What it does |
 |---|---|
-| `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. |
+| `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried, no sooner than a `Retry-After` in the answer asks (up to an hour); other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. |
 | `wait` | Pauses until a named signal arrives. The signal's payload becomes the step's output. Optional `params.timeout_ms`, after which the step fails. |
 | `sleep` | Pauses for `duration_ms`. |
 | `transform` | Builds a value from the run's data. |
@@ -184,6 +184,8 @@ Your own step types are Java lambdas, registered when the engine is created:
 var engine = new Engine(Path.of("data"), 64, 2000, Map.of(
     "send-email", ctx -> mailer.send(ctx.params().get("to").asText(), ctx.idempotencyKey())));
 ```
+
+Throwing any exception fails the attempt, which is tried again if the step has a `retry`; `Steps.Fatal` says that trying again cannot help, and `Steps.Later` how long to leave it first.
 
 A type registered this way can be used as an `undo` as well as a step; `ctx.undo()` says which of the two a call is. A type written as a class rather than a lambda can also check its parameters when a workflow is saved (`validate`) and name the ones it reads (`reads`), so that a misspelt one is refused as it is for the built-in types.
 

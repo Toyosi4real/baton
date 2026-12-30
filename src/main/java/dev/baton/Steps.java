@@ -26,6 +26,15 @@ public final class Steps {
     public Fatal(String message) { super(message); }
   }
 
+  /** Thrown by a handler when trying again could help, but not before some time has passed: a server that said when to come back. */
+  public static final class Later extends Exception {
+    private static final long serialVersionUID = 1L;
+    /** The longest a step is put off for, whatever the server asked. */
+    static final long MOST_MS = 3_600_000;
+    final long afterMs;
+    public Later(String message, long afterMs) { super(message); this.afterMs = Math.max(0, Math.min(MOST_MS, afterMs)); }
+  }
+
   /**
    * What a handler is given: the step's parameters with placeholders already filled in.
    *
@@ -138,7 +147,10 @@ public final class Steps {
       try (InputStream in = res.body()) { bytes = in.readNBytes(MAX_BODY + 1); }
       int code = res.statusCode();
       String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
-      if (code == 408 || code == 429 || code >= 500) throw new Exception("HTTP " + code + " from " + host + said(bytes));
+      if (code == 408 || code == 429 || code >= 500) {
+        String why = "HTTP " + code + " from " + host + said(bytes);
+        throw new Later(why, retryAfter(res.headers().firstValue("retry-after").orElse(""), System.currentTimeMillis()));
+      }
       if (code < 200 || code >= 300) throw new Fatal("HTTP " + code + " from " + host + said(bytes));
       ObjectNode out = Json.obj().put("status", code);
       if (bytes.length > MAX_BODY) throw new Fatal("the response from " + host + " is larger than 1 MB");
@@ -149,6 +161,17 @@ public final class Steps {
       }
       if (parsed != null) out.set("body", parsed); else out.put("body", text);
       return out;
+    }
+  }
+
+  /** How long a Retry-After header asks to be left alone for, given as seconds or as a date; 0 if it says neither. */
+  static long retryAfter(String value, long now) {
+    String v = value.strip();
+    if (v.matches("\\d{1,9}")) return Long.parseLong(v) * 1000;
+    try {
+      return Math.max(0, java.time.ZonedDateTime.parse(v, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() - now);
+    } catch (java.time.format.DateTimeParseException e) {
+      return 0;
     }
   }
 

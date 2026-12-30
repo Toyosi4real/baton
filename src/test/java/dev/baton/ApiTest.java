@@ -449,6 +449,40 @@ class ApiTest {
     }
   }
 
+  @Test void anHttpStepComesBackWhenTheServerSaidTo() throws Exception {
+    AtomicLong calls = new AtomicLong();
+    HttpServer busy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    busy.createContext("/", x -> {
+      if (calls.incrementAndGet() == 1) { x.getResponseHeaders().set("Retry-After", "1"); x.sendResponseHeaders(429, -1); }
+      else x.sendResponseHeaders(204, -1);
+      x.close();
+    });
+    busy.start();
+    try {
+      // By its own backoff the step would have used up its attempts within a few milliseconds.
+      for (String limit : new String[] {"", ",\"timeout_ms\":5000"}) {
+        calls.set(0);
+        post("/api/workflows", "{\"name\":\"polite\",\"steps\":[{\"id\":\"call\",\"type\":\"http\",\"retry\":{\"max_attempts\":2,\"backoff_ms\":1}" + limit
+            + ",\"params\":{\"url\":\"http://127.0.0.1:" + busy.getAddress().getPort() + "/\"}}]}");
+        JsonNode tries = awaitRun(post("/api/workflows/polite/runs", "{}").body().get("id").asText(), "COMPLETED").get("steps").get(0).get("attempts");
+        long left = tries.get(1).get("start").asLong() - tries.get(0).get("end").asLong();
+        assertTrue(left >= 950, "tried again after " + left + " ms");
+      }
+    } finally {
+      busy.stop(0);
+    }
+  }
+
+  @Test void readsBothFormsOfRetryAfter() {
+    long now = java.time.Instant.parse("2026-03-01T12:00:00Z").toEpochMilli();
+    assertEquals(120_000, Steps.retryAfter("120", now));
+    assertEquals(90_000, Steps.retryAfter("Sun, 01 Mar 2026 12:01:30 GMT", now));
+    assertEquals(0, Steps.retryAfter("Sun, 01 Mar 2026 11:00:00 GMT", now));
+    assertEquals(0, Steps.retryAfter("", now));
+    assertEquals(0, Steps.retryAfter("-5", now));
+    assertEquals(Steps.Later.MOST_MS, new Steps.Later("busy", Steps.retryAfter("999999999", now)).afterMs);
+  }
+
   @Test void anHttpStepStopsReadingAResponseThatIsTooLarge() throws Exception {
     final long most = 64L << 20;
     AtomicLong sent = new AtomicLong();
