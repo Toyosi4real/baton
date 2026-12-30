@@ -89,6 +89,19 @@ class DefsTest {
     assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(), false).steps().size());
   }
 
+  @Test void refusesAParameterItsStepTypeWouldNotRead() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"%s\",\"params\":%s}]}";
+    // Ignored, this wait would never give up and this call would go out without what it was meant to carry.
+    String why = reason(one.formatted("wait", "{\"signal\":\"go\",\"timeout\":60000}"));
+    assertTrue(why.contains("the params of step 'a' has a field 'timeout'") && why.contains("did you mean 'timeout_ms'?") && why.contains("A wait step can have signal and timeout_ms"), why);
+    why = reason(one.formatted("http", "{\"url\":\"http://x.test/\",\"header\":{\"X-A\":\"1\"}}"));
+    assertTrue(why.contains("did you mean 'headers'?") && why.contains("An http step can have url, method, headers and body"), why);
+    assertTrue(reason(one.formatted("transform", "{\"value\":1}")).contains("A transform step can have only output"));
+    assertTrue(reason(one.formatted("sleep", "{\"duration_ms\":5,\"until\":9}")).contains("A sleep step can have only duration_ms"));
+    why = reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",\"undo\":{\"type\":\"http\",\"params\":{\"url\":\"http://x.test/\",\"payload\":{}}}}]}");
+    assertTrue(why.contains("the undo params of step 'a' has a field 'payload'"), why);
+  }
+
   @Test void aFieldOfTheWorkflowItselfThatTheEngineWouldIgnoreIsRefused() {
     String one = "{\"name\":\"w\",%s,\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\"}}]}";
     // Saved and ignored, this workflow would have undone its runs by itself when its author asked for it not to.

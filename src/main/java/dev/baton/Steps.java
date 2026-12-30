@@ -10,6 +10,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -46,6 +47,9 @@ public final class Steps {
 
     /** Checks parameters when a workflow is saved; throw IllegalArgumentException to reject it. */
     default void validate(JsonNode params) {}
+
+    /** The parameters this type reads, so a misspelt one can be refused when a workflow is saved; null if it may take any. */
+    default List<String> reads() { return null; }
   }
 
   static final Set<String> NATIVE = Set.of("sleep", "wait");
@@ -54,8 +58,14 @@ public final class Steps {
     Map<String, Handler> m = new LinkedHashMap<>();
     m.put("http", new Http());
     m.put("simulate", new Simulate());
-    m.put("transform", ctx -> ctx.params().path("output").isMissingNode() ? NullNode.instance : ctx.params().get("output"));
+    m.put("transform", new Transform());
     return m;
+  }
+
+  /** Builds a value from the run's data: whatever its one parameter came to once filled in. */
+  static final class Transform implements Handler {
+    @Override public List<String> reads() { return List.of("output"); }
+    @Override public JsonNode run(Ctx ctx) { return ctx.params().has("output") ? ctx.params().get("output") : NullNode.instance; }
   }
 
   /** Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. */
@@ -63,6 +73,8 @@ public final class Steps {
     private static final int MAX_BODY = 1 << 20;
     private final HttpClient client = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NORMAL).build();
+
+    @Override public List<String> reads() { return List.of("url", "method", "headers", "body"); }
 
     @Override public void validate(JsonNode p) {
       JsonNode url = p.get("url");
@@ -135,6 +147,8 @@ public final class Steps {
    * attempts before succeeding; fatal: fail without retrying; output: the result.
    */
   static final class Simulate implements Handler {
+    @Override public List<String> reads() { return List.of("latency_ms", "fail_rate", "fail_first", "fatal", "error", "output"); }
+
     @Override public void validate(JsonNode p) {
       double rate = p.path("fail_rate").asDouble(0);
       if (rate < 0 || rate > 1) throw new IllegalArgumentException("params.fail_rate must be between 0 and 1");

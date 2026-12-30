@@ -101,6 +101,7 @@ public final class Defs {
       JsonNode params = s.get("params");
       if (params == null || params.isNull()) params = Json.obj();
       if (!params.isObject()) throw new Invalid("step '" + id + "': 'params' must be an object");
+      if (checkParams) knownParams(params, type, handlers, "the params of step '" + id + "'");
       try {
         switch (type) {
           case "sleep" -> {
@@ -266,6 +267,7 @@ public final class Defs {
     if (params == null || params.isNull()) params = Json.obj();
     if (!params.isObject()) throw new Invalid(who + "the undo's 'params' must be an object");
     if (checkParams) {
+      knownParams(params, type, handlers, "the undo params of step '" + id + "'");
       try { handlers.get(type).validate(params); }
       catch (IllegalArgumentException e) { throw new Invalid(who + "undo: " + e.getMessage()); }
     }
@@ -303,8 +305,18 @@ public final class Defs {
         if (distance(low, k) <= (k.length() > 3 ? 2 : 1) || shared >= Math.min(4, k.length())) { near = k; break; }
       }
       throw new Invalid(where + " has a field '" + f + "', which is not one the engine knows" + (near != null ? "; did you mean '" + near + "'?" : "")
-          + " " + what + " can have " + String.join(", ", fields.subList(0, fields.size() - 1)) + " and " + fields.get(fields.size() - 1));
+          + " " + what + " can have " + (fields.size() == 1 ? "only " + fields.get(0) : String.join(", ", fields.subList(0, fields.size() - 1)) + " and " + fields.get(fields.size() - 1)));
     }
+  }
+
+  /** As {@link #known} for what a step type reads. A wait with 'timeout' for 'timeout_ms' would never give up. */
+  private static void knownParams(JsonNode params, String type, Map<String, Steps.Handler> handlers, String where) {
+    List<String> reads = switch (type) {
+      case "sleep" -> List.of("duration_ms");
+      case "wait" -> List.of("signal", "timeout_ms");
+      default -> handlers.get(type).reads();
+    };
+    if (reads != null) known(params, reads, where, (type.equals("http") ? "An " : "A ") + type + " step");
   }
 
   /** How many single-character changes turn one word into the other. */

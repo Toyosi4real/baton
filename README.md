@@ -23,7 +23,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Versions.** Saving a workflow makes a new version; runs in progress finish on the version they started with. Every version stays readable, in the console and by API, and an old one can be saved again to bring it back.
 - **Retry from failure.** A failed run can be continued from the step that failed. Steps that completed are not run again.
 - **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
-- **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, a step reads the output of a step that is not certain to have finished first, a step or the workflow itself has a field the engine would ignore, such as `retries` for `retry` or `compensate` for `compensation` (the message names the field that was probably meant), or a parameter holds something written like a placeholder that is not one, such as `{{input.items[0]}}` for `{{input.items.0}}`.
+- **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, a step reads the output of a step that is not certain to have finished first, a step, its `params` or the workflow itself has a field the engine would ignore, such as `retries` for `retry` or, on a `wait`, `timeout` for `timeout_ms` (the message names the field that was probably meant), or a parameter holds something written like a placeholder that is not one, such as `{{input.items[0]}}` for `{{input.items.0}}`.
 - **Console.** Live overview, searchable run list, and for each run a step graph, a timeline of every attempt, the event history, and each step's parameters and output. When a run is undone, the graph numbers the steps in the order they were undone and the page lists every undo and each of its attempts. Approve, reject, cancel, retry, undo and resume from the page. Light and dark, and usable on a phone.
 - **Admin.** Pause and resume the whole engine or one workflow, change how many steps may run at once (overall and per workflow) without a restart, delete old finished runs, compact the journal, retry every failed run or cancel every waiting run of a workflow, and create and revoke API keys. Everything set here survives a restart, and every action is kept in an audit trail. See [Admin](#admin).
 
@@ -185,7 +185,7 @@ var engine = new Engine(Path.of("data"), 64, 2000, Map.of(
     "send-email", ctx -> mailer.send(ctx.params().get("to").asText(), ctx.idempotencyKey())));
 ```
 
-A type registered this way can be used as an `undo` as well as a step; `ctx.undo()` says which of the two a call is.
+A type registered this way can be used as an `undo` as well as a step; `ctx.undo()` says which of the two a call is. A type written as a class rather than a lambda can also check its parameters when a workflow is saved (`validate`) and name the ones it reads (`reads`), so that a misspelt one is refused as it is for the built-in types.
 
 ## API
 
