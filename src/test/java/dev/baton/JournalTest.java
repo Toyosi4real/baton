@@ -37,6 +37,29 @@ class JournalTest {
     assertEquals(List.of("one", "two", "three"), readAll(file, null));
   }
 
+  @Test void aRecordTheDiskHadNoRoomForLeavesNothingBehind() throws IOException {
+    Path file = dir.resolve("journal.log");
+    java.io.RandomAccessFile[] replaced = new java.io.RandomAccessFile[1];
+    try (Journal j = Journal.open(file, r -> { })) {
+      j.append(b("before"));
+      FullDisk disk = FullDisk.under(j, file, replaced);
+      disk.full = true;
+      long size = j.size();
+      assertTrue(assertThrows(java.io.UncheckedIOException.class, () -> j.append(b("the disk is full while this is written"))).getMessage().contains("No space left"));
+      assertEquals(size, j.size(), "half a record was left in the file");
+      assertThrows(java.io.UncheckedIOException.class, () -> j.append(b("still full")));
+      disk.full = false;
+      j.append(b("after"));
+      j.append(b("and on"));
+    } finally {
+      replaced[0].close();
+    }
+    // Half a record left in the middle would have ended the journal there, and 'after' would have been set aside as damage.
+    long[] dropped = new long[1];
+    assertEquals(List.of("before", "after", "and on"), readAll(file, dropped));
+    assertEquals(0, dropped[0]);
+  }
+
   @Test void dropsARecordCutShortByACrash() throws IOException {
     Path file = dir.resolve("journal.log");
     try (Journal j = Journal.open(file, r -> { })) { j.append(b("first")); j.append(b("second record")); }

@@ -31,12 +31,13 @@ final class Journal implements AutoCloseable {
   static final int MAX_RECORD = 16 << 20;
 
   private final Path path;
-  private RandomAccessFile raf;
+  RandomAccessFile raf;   // not private, so a test can put a file that fails in its place
   private FileChannel ch;
   private FileLock fileLock;
   private boolean dirty;
   private long droppedBytes;
   private Path setAside;
+  private long tornAt = -1;   // where a record that was only partly written begins, if it could not be removed
 
   private Journal(Path path) { this.path = path; }
 
@@ -140,10 +141,25 @@ final class Journal implements AutoCloseable {
   /** Hands the record to the operating system. It is on disk only after {@link #sync()}. */
   synchronized void append(byte[] payload) {
     if (ch == null) return;
+    long start = -1;
     try {
+      if (tornAt >= 0) { cutBackTo(tornAt); tornAt = -1; }
+      start = raf.getFilePointer();
       raf.write(frame(payload).array());
       dirty = true;
-    } catch (IOException e) { throw new UncheckedIOException(e); }
+    } catch (IOException e) {
+      // A full disk takes part of a record and then refuses the rest. Left there, the part would sit in front of
+      // every record written once there was room again, and the next start would stop reading at it.
+      if (start >= 0) {
+        try { cutBackTo(start); } catch (IOException again) { tornAt = start; }
+      }
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private void cutBackTo(long length) throws IOException {
+    raf.setLength(length);
+    raf.seek(length);
   }
 
   synchronized void sync() {
