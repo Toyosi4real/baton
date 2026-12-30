@@ -62,6 +62,22 @@ class DefsTest {
         1, Steps.builtins(), false);
   }
 
+  @Test void aFieldTheEngineWouldIgnoreIsRefusedWithTheOneThatWasProbablyMeant() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"},{\"id\":\"b\",\"type\":\"simulate\",%s}]}";
+    String why = reason(one.formatted("\"need\":[\"a\"]"));
+    assertTrue(why.contains("step 'b' has a field 'need'") && why.contains("did you mean 'needs'?") && why.contains("timeout_ms, when and undo"), why);
+    assertTrue(reason(one.formatted("\"retries\":{\"max_attempts\":3}")).contains("did you mean 'retry'?"));
+    assertTrue(reason(one.formatted("\"timeout\":500")).contains("did you mean 'timeout_ms'?"));
+    assertTrue(reason(one.formatted("\"Params\":{}")).contains("did you mean 'params'?"));
+    String far = reason(one.formatted("\"owner\":\"billing\""));
+    assertTrue(far.contains("has a field 'owner'") && !far.contains("did you mean"), far);
+    assertTrue(reason(one.formatted("\"retry\":{\"attempts\":3}")).contains("the 'retry' of step 'b' has a field 'attempts'"));
+    assertTrue(reason(one.formatted("\"retry\":{\"max_attempt\":3}")).contains("did you mean 'max_attempts'?"));
+    assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\",\"param\":{}}")).contains("the undo of step 'b' has a field 'param', which is not one the engine knows; did you mean 'params'?"));
+    // One saved while such fields were ignored still loads from the journal.
+    assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(), false).steps().size());
+  }
+
   @Test void refusesACircle() {
     String why = reason("""
         {"name":"w","steps":[{"id":"a","type":"simulate","needs":["c"]},{"id":"b","type":"simulate","needs":["a"]},

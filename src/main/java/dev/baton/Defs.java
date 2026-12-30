@@ -79,6 +79,7 @@ public final class Defs {
       String id = s.path("id").isTextual() ? s.get("id").textValue() : null;
       if (id == null || !NAME.matcher(id).matches()) throw new Invalid("every step needs an 'id' made of lower-case letters, digits, '-' or '_'");
       if (byId.containsKey(id)) throw new Invalid("two steps are both called '" + id + "'");
+      if (checkParams) known(s, STEP_FIELDS, "step '" + id + "'", "A step");
       String type = s.path("type").asText("");
       if (type.isBlank()) throw new Invalid("step '" + id + "' needs a 'type' such as http, wait, sleep or transform");
       if (!Steps.NATIVE.contains(type) && !handlers.containsKey(type)) {
@@ -134,7 +135,7 @@ public final class Defs {
       // A definition saved before steps could be undone may hold anything under "undo"; it was ignored then and still is.
       Undo undo = null;
       try { undo = undo(s.get("undo"), id, type, handlers, checkParams); } catch (Invalid e) { if (checkParams) throw e; }
-      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id), timeout, when, cond, undo));
+      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id, checkParams), timeout, when, cond, undo));
     }
 
     for (Step s : byId.values())
@@ -229,6 +230,7 @@ public final class Defs {
     if (stepType.equals("wait")) throw new Invalid(who + "a wait step changes nothing, so it cannot have an 'undo'; put the undo on the step that acts on the signal");
     for (String field : List.of("needs", "when", "undo", "id"))
       if (u.has(field)) throw new Invalid(who + "an undo cannot have '" + field + "'; it runs only when its step completed and the run is being undone");
+    if (checkParams) known(u, UNDO_FIELDS, "the undo of step '" + id + "'", "An undo");
     String type = u.path("type").asText("");
     if (type.isBlank()) throw new Invalid(who + "the undo needs a 'type' such as http or transform");
     if (Steps.NATIVE.contains(type)) throw new Invalid(who + "an undo cannot be a " + type + "; it has to do something, such as an http call");
@@ -241,7 +243,7 @@ public final class Defs {
       try { handlers.get(type).validate(params); }
       catch (IllegalArgumentException e) { throw new Invalid(who + "undo: " + e.getMessage()); }
     }
-    return new Undo(type, params, retry(u.get("retry"), id), longField(u, "timeout_ms", 0, 0, MAX_WAIT_MS, id));
+    return new Undo(type, params, retry(u.get("retry"), id, checkParams), longField(u, "timeout_ms", 0, 0, MAX_WAIT_MS, id));
   }
 
   private static Set<String> ancestors(String id, Map<String, Step> byId, Map<String, Set<String>> memo) {
@@ -253,9 +255,51 @@ public final class Defs {
     return out;
   }
 
-  private static Retry retry(JsonNode r, String id) {
+  private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo");
+  private static final List<String> UNDO_FIELDS = List.of("type", "params", "retry", "timeout_ms");
+  private static final List<String> RETRY_FIELDS = List.of("max_attempts", "backoff_ms", "multiplier", "max_backoff_ms");
+
+  /**
+   * Refuses a field the engine would not look at. A misspelt 'retry' or 'needs' would otherwise be saved
+   * and ignored, and the workflow would run without the retries or the ordering its author asked for.
+   */
+  private static void known(JsonNode o, List<String> fields, String where, String what) {
+    for (var it = o.fieldNames(); it.hasNext(); ) {
+      String f = it.next();
+      if (fields.contains(f)) continue;
+      String near = null;
+      String low = f.toLowerCase(java.util.Locale.ROOT);
+      for (String k : fields) {
+        int shared = 0;
+        while (shared < Math.min(low.length(), k.length()) && low.charAt(shared) == k.charAt(shared)) shared++;
+        // Close in spelling ('need'), or the same word begun the same way ('retries', 'timeout').
+        if (distance(low, k) <= (k.length() > 3 ? 2 : 1) || shared >= Math.min(4, k.length())) { near = k; break; }
+      }
+      throw new Invalid(where + " has a field '" + f + "', which is not one the engine knows" + (near != null ? "; did you mean '" + near + "'?" : "")
+          + " " + what + " can have " + String.join(", ", fields.subList(0, fields.size() - 1)) + " and " + fields.get(fields.size() - 1));
+    }
+  }
+
+  /** How many single-character changes turn one word into the other. */
+  private static int distance(String a, String b) {
+    int[] row = new int[b.length() + 1];
+    for (int j = 0; j <= b.length(); j++) row[j] = j;
+    for (int i = 1; i <= a.length(); i++) {
+      int diag = row[0];
+      row[0] = i;
+      for (int j = 1; j <= b.length(); j++) {
+        int up = row[j];
+        row[j] = Math.min(Math.min(row[j] + 1, row[j - 1] + 1), diag + (a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1));
+        diag = up;
+      }
+    }
+    return row[b.length()];
+  }
+
+  private static Retry retry(JsonNode r, String id, boolean checkParams) {
     if (r == null || r.isNull()) return Retry.NONE;
     if (!r.isObject()) throw new Invalid("step '" + id + "': 'retry' must be an object");
+    if (checkParams) known(r, RETRY_FIELDS, "the 'retry' of step '" + id + "'", "It");
     int max = (int) longField(r, "max_attempts", 3, 1, 50, id);
     long backoff = longField(r, "backoff_ms", 1000, 0, 3_600_000, id);
     double mult = r.path("multiplier").asDouble(2);
