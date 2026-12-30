@@ -1759,12 +1759,23 @@ public final class Engine implements AutoCloseable {
     }
   }
 
-  public ObjectNode workflow(String name) {
+  /** The newest version of a workflow. */
+  public ObjectNode workflow(String name) { return workflow(name, null); }
+
+  /**
+   * One version of a workflow: the one a run in progress is on, or one to go back to.
+   *
+   * @param version the version wanted, or null for the newest
+   */
+  public ObjectNode workflow(String name, Integer version) {
     lock.lock();
     try {
       TreeMap<Integer, Defs.Workflow> versions = workflows.get(name);
       if (versions == null) throw new NotFound("there is no workflow called '" + name + "'");
-      return workflowJson(versions.lastEntry().getValue(), versions.size()).deepCopy();
+      Defs.Workflow w = version == null ? versions.lastEntry().getValue() : versions.get(version);
+      if (w == null) throw new NotFound("the workflow '" + name + "' has no version " + version + "; "
+          + (versions.size() == 1 ? "it has only version 1" : "it has versions " + versions.firstKey() + " to " + versions.lastKey()));
+      return workflowJson(w, versions.size()).put("latest_version", versions.lastKey()).deepCopy();
     } finally {
       lock.unlock();
     }

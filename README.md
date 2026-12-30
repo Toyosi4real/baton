@@ -20,7 +20,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Branching.** `when` conditions such as `input.total > 400 && steps.check.output.ok == true`. A skipped step does not block the steps after it.
 - **Passing data along.** `{{input.field}}` and `{{steps.ID.output.field}}` in a step's parameters are filled in when it runs.
 - **Idempotent starts.** Starting a run with a key that has been used returns the first run.
-- **Versions.** Saving a workflow makes a new version; runs in progress finish on the version they started with.
+- **Versions.** Saving a workflow makes a new version; runs in progress finish on the version they started with. Every version stays readable, in the console and by API, and an old one can be saved again to bring it back.
 - **Retry from failure.** A failed run can be continued from the step that failed. Steps that completed are not run again.
 - **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
 - **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, a step reads the output of a step that is not certain to have finished first, or a step has a field the engine would ignore, such as `retries` for `retry`; the message names the field that was probably meant.
@@ -202,7 +202,7 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 |---|---|
 | `GET` `POST /api/workflows` | List; save a new version |
 | `POST /api/workflows/validate` | Check a definition without saving |
-| `GET /api/workflows/{name}` | Latest version |
+| `GET /api/workflows/{name}?version=` | The newest version, or the one asked for |
 | `POST /api/workflows/{name}/runs` | Start a run: `input`, optional `key`. 201, or 200 if the key was already used |
 | `GET /api/runs?status=&workflow=&q=&limit=` | List runs. `status` is `running`, `waiting`, `completed`, `failed`, `cancelled`, `compensating`, `compensated` or `compensation_failed`, or several separated by commas |
 | `GET /api/runs/{id}` | Steps, attempts, outputs and event history. For a run that was undone, `compensation` (why, the order, how many are done, what failed) and an `undo_state` on each step with every attempt |
@@ -271,7 +271,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-106 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+107 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
 

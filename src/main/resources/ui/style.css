@@ -354,3 +354,4 @@ dialog.modal[open] { animation: in .16s ease-out; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media (max-width: 640px) { .g-axis div span:nth-child(even) { display: none; } }
+.page-head .version-pick { width: auto; }

@@ -108,7 +108,10 @@ public final class Api implements AutoCloseable {
         json(x, 200, Json.obj().put("valid", true).set("workflow", engine.validate(body(x))));
         return;
       }
-      if (p.length == 2 && m.equals("GET")) { json(x, 200, engine.workflow(p[1])); return; }
+      if (p.length == 2 && m.equals("GET")) {
+        json(x, 200, engine.workflow(p[1], q.containsKey("version") ? number(q, "version", 0, 1, Integer.MAX_VALUE) : null));
+        return;
+      }
       if (p.length == 3 && p[2].equals("runs") && m.equals("POST")) {
         JsonNode b = optionalBody(x);
         if (!b.isObject()) throw new IllegalArgumentException("send an object such as {\"input\": {...}}");

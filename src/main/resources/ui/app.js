@@ -453,7 +453,7 @@ const RunPage = {
     const head = h('div', { class: 'run-head' },
       pill(shown(r)), h('h1', {}, r.id),
       h('div', { class: 'meta' },
-        h('span', {}, h('a', { href: `#/workflows/${r.workflow}` }, h('b', {}, r.workflow)), ` v${r.version}`),
+        h('span', {}, h('a', { href: `#/workflows/${r.workflow}?version=${r.version}`, title: 'The version this run started on' }, h('b', {}, r.workflow), ` v${r.version}`)),
         h('span', {}, 'Started ', h('b', {}, new Date(r.started_at).toLocaleTimeString())),
         h('span', {}, inProgress(r) ? 'Running for ' : 'Took ', h('b', {}, dur(r.duration_ms))),
         h('span', {}, h('b', {}, `${r.steps_done}/${r.steps_total}`), ' steps'),
@@ -652,16 +652,21 @@ const Workflows = {
 };
 
 const WorkflowPage = {
-  name: null, loaded: false,
+  name: null, version: null, loaded: false,
   mount(main, params, name) {
     this.name = name; this.loaded = false;
+    this.version = /^\d+$/.test(params.get('version') || '') ? Number(params.get('version')) : null;
     main.replaceChildren(h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, name)), h('div', { id: 'wf' }, h('div', { class: 'empty' }, 'Loading…')));
   },
   fail(e) { $('#wf').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This workflow is not available'), e.message))); },
   async update() {
     if (this.loaded) return;   // nothing here changes with runs; do not disturb the form
-    const w = await api(`/workflows/${this.name}`);
+    const w = await api(`/workflows/${this.name}${this.version ? `?version=${this.version}` : ''}`);
     this.loaded = true;
+    // An older version is shown to be read, or to be saved again as the newest; runs always start on the newest.
+    const old = w.version !== w.latest_version;
+    const pick = w.versions > 1 && h('select', { class: 'version-pick', 'aria-label': 'Version', onchange: (e) => { location.hash = `#/workflows/${w.name}${Number(e.target.value) === w.latest_version ? '' : `?version=${e.target.value}`}`; } },
+      Array.from({ length: w.latest_version }, (_, i) => w.latest_version - i).map((v) => h('option', { value: v, selected: v === w.version }, `Version ${v}${v === w.latest_version ? ' (newest)' : ''}`)));
     const undoable = w.steps.filter((x) => x.undo);
     const input = h('textarea', { rows: 7, spellcheck: 'false', 'aria-label': 'Input (JSON)' }, JSON.stringify(w.example_input ?? {}, null, 2));
     const key = h('input', { type: 'text', placeholder: 'Optional, e.g. order-A1042' });
@@ -674,7 +679,9 @@ const WorkflowPage = {
     });
     $('#wf').replaceChildren(
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, w.name, ' ', h('span', { class: 'badge', style: 'vertical-align:middle' }, `v${w.version}`)), h('p', {}, w.description || '')),
-        h('div', { style: 'display:flex;gap:8px' }, h('a', { class: 'btn', href: `#/runs?workflow=${w.name}` }, 'See its runs'), h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}` }, 'Edit as new version'))),
+        h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, pick, h('a', { class: 'btn', href: `#/runs?workflow=${w.name}` }, 'See its runs'),
+          h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}${old ? `&version=${w.version}` : ''}` }, old ? `Bring back as version ${w.latest_version + 1}` : 'Edit as new version'))),
+      old && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${w.version}. `), `New runs start on version ${w.latest_version}; runs that began on this one finish on it. `, h('a', { class: 'inline', href: `#/workflows/${w.name}` }, 'See the newest')),
       h('div', { class: 'run-grid' },
         h('div', { class: 'stack' },
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Steps'), h('span', { class: 'sub' }, `${w.steps.length} steps, left to right`)), dag(w.steps),
@@ -683,7 +690,7 @@ const WorkflowPage = {
                 ? 'A run that fails or is cancelled stops as it is; a person then retries it or asks for its completed steps to be undone.'
                 : 'When a run fails for good or is cancelled, the ones that completed are undone, newest first.'))),
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Definition')), h('div', { class: 'card-body' }, fill(jsonView(w.definition), { style: 'max-height:520px' }, [])))),
-        h('div', { class: 'stack side' },
+        !old && h('div', { class: 'stack side' },
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Start a run')),
             h('div', { class: 'card-body', style: 'display:grid;gap:12px' },
               h('label', { class: 'field' }, 'Input (JSON)', input),
@@ -705,7 +712,7 @@ const STARTER = {
 
 const Editor = {
   mount(main, params) {
-    const from = params.get('from');
+    const from = params.get('from'), fromVersion = /^\d+$/.test(params.get('version') || '') ? params.get('version') : null;
     const area = h('textarea', { rows: 22, spellcheck: 'false', 'aria-label': 'Workflow definition (JSON)' }, from ? 'Loading…' : JSON.stringify(STARTER, null, 2));
     const msg = h('div', {}), preview = h('div', {});
     const parse = () => { try { return JSON.parse(area.value); } catch (e) { throw new Error(`This is not valid JSON: ${e.message}`); } };
@@ -727,11 +734,12 @@ const Editor = {
     main.replaceChildren(
       h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, from ? `New version of ${from}` : 'New')),
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. Give a step an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
+      fromVersion && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${fromVersion}, as it was. `), 'Saving it makes it the newest version; the versions since are kept.'),
       h('div', { class: 'stack' },
         h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Preview'), h('span', { class: 'sub' }, 'Updates when you check')), preview),
         h('section', { class: 'card' }, h('div', { class: 'card-body', style: 'display:grid;gap:12px' }, area,
           h('div', { style: 'display:flex;gap:8px' }, h('button', { class: 'btn', type: 'button', onclick: check }, 'Check'), h('button', { class: 'btn primary', type: 'button', onclick: save }, 'Save')), msg))));
-    if (from) api(`/workflows/${from}`).then((w) => { area.value = JSON.stringify(w.definition, null, 2); check(); }).catch((e) => { area.value = ''; msg.replaceChildren(h('div', { class: 'err' }, e.message)); });
+    if (from) api(`/workflows/${from}${fromVersion ? `?version=${fromVersion}` : ''}`).then((w) => { area.value = JSON.stringify(w.definition, null, 2); check(); }).catch((e) => { area.value = ''; msg.replaceChildren(h('div', { class: 'err' }, e.message)); });
     else check();
   },
 };

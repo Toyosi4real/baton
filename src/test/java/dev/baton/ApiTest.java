@@ -162,6 +162,10 @@ class ApiTest {
     assertEquals(1, saved.body().get("version").asInt());
     assertEquals(2, get("/api/workflows/signup").body().get("steps").size());
     assertEquals(404, get("/api/workflows/nope").status());
+    assertEquals(1, get("/api/workflows/signup?version=1").body().get("latest_version").asInt());
+    assertTrue(get("/api/workflows/signup?version=2").body().get("error").asText().contains("has only version 1"));
+    assertEquals(404, get("/api/workflows/signup?version=2").status());
+    assertEquals(400, get("/api/workflows/signup?version=first").status());
 
     assertEquals(404, post("/api/workflows/nope/runs", "{}").status());
     Res started = post("/api/workflows/signup/runs", "{\"input\":{\"email\":\"a@example.com\"},\"key\":\"k1\"}");

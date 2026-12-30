@@ -329,6 +329,27 @@ class EngineTest {
     }
   }
 
+  @Test void anOlderVersionOfAWorkflowCanStillBeRead() throws Exception {
+    try (Engine e = memory()) {
+      String one = "{\"name\":\"v\",\"description\":\"first\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}";
+      e.saveWorkflow(Json.parse(one));
+      assertEquals("it has only version 1", assertThrows(Engine.NotFound.class, () -> e.workflow("v", 2)).getMessage().replaceAll(".*; ", ""));
+      e.saveWorkflow(Json.parse("{\"name\":\"v\",\"description\":\"second\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"},{\"id\":\"b\",\"type\":\"simulate\"}]}"));
+      e.saveWorkflow(Json.parse("{\"name\":\"v\",\"description\":\"third\",\"steps\":[{\"id\":\"c\",\"type\":\"simulate\"}]}"));
+      JsonNode first = e.workflow("v", 1);
+      assertEquals(1, first.get("version").asInt());
+      assertEquals(3, first.get("latest_version").asInt());
+      assertEquals(3, first.get("versions").asInt());
+      assertEquals(Json.parse(one), first.get("definition"));
+      assertEquals(2, e.workflow("v", 2).get("steps").size());
+      assertEquals("third", e.workflow("v").get("description").asText());
+      assertEquals(3, e.workflow("v").get("latest_version").asInt());
+      assertTrue(assertThrows(Engine.NotFound.class, () -> e.workflow("v", 4)).getMessage().contains("has no version 4; it has versions 1 to 3"));
+      // Saving an old definition again brings it back as the newest version.
+      assertEquals(4, e.saveWorkflow(first.get("definition")).get("version").asInt());
+    }
+  }
+
   @Test void limitsHowManyStepsRunAtOnce() throws Exception {
     AtomicInteger now = new AtomicInteger(), peak = new AtomicInteger();
     Steps.Handler tracked = ctx -> {
