@@ -89,6 +89,16 @@ class DefsTest {
     assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(), false).steps().size());
   }
 
+  @Test void refusesAnHttpHeaderThatCouldNotBeSent() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://x.test/\",\"headers\":{%s}}}]}";
+    assertTrue(reason(one.formatted("\"Host\":\"y.test\"")).contains("the header 'Host' cannot be set on an http step: it is worked out from the call itself"));
+    assertTrue(reason(one.formatted("\"X Key\":\"{{input.key}}\"")).contains("the header 'X Key' cannot be set on an http step: that is not a header name"));
+    assertTrue(reason(one.formatted("\"X-Key\":[1]")).contains("the header 'X-Key' has an object or a list for a value"));
+    String why = reason(one.formatted("\"Authorization\":\"Bearer s3cret\\n\""));
+    assertTrue(why.contains("the value of the header 'Authorization' cannot be sent") && !why.contains("s3cret"), why);
+    parse(one.formatted("\"Authorization\":\"Bearer {{input.token}}\",\"X-Count\":3"));
+  }
+
   @Test void refusesAParameterItsStepTypeWouldNotRead() {
     String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"%s\",\"params\":%s}]}";
     // Ignored, this wait would never give up and this call would go out without what it was meant to carry.

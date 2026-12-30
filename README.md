@@ -79,7 +79,7 @@ baton --version
 
 | Step type | What it does |
 |---|---|
-| `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. |
+| `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. |
 | `wait` | Pauses until a named signal arrives. The signal's payload becomes the step's output. Optional `params.timeout_ms`, after which the step fails. |
 | `sleep` | Pauses for `duration_ms`. |
 | `transform` | Builds a value from the run's data. |

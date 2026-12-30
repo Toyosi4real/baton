@@ -429,6 +429,26 @@ class ApiTest {
     }
   }
 
+  @Test void anHttpStepIsNotSentWithoutAHeaderItsWorkflowAskedFor() throws Exception {
+    AtomicLong calls = new AtomicLong();
+    HttpServer open = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    open.createContext("/", x -> { calls.incrementAndGet(); x.sendResponseHeaders(204, -1); x.close(); });
+    open.start();
+    try {
+      post("/api/workflows", "{\"name\":\"h\",\"steps\":[{\"id\":\"call\",\"type\":\"http\",\"retry\":{\"max_attempts\":3,\"backoff_ms\":10},\"params\":{\"url\":\"http://127.0.0.1:"
+          + open.getAddress().getPort() + "/\",\"headers\":{\"X-Tenant\":\"{{input.tenant}}\"}}}]}");
+      for (String[] c : new String[][] {{"{\"tenant\":\"a\\nb\"}", "the value of the header 'X-Tenant' cannot be sent"}, {"{}", "the header 'X-Tenant' has no value"}}) {
+        JsonNode call = awaitRun(post("/api/workflows/h/runs", "{\"input\":" + c[0] + "}").body().get("id").asText(), "FAILED").get("steps").get(0);
+        assertTrue(call.get("error").asText().startsWith(c[1]), call.get("error").asText());
+        assertEquals(1, call.get("attempts").size());
+      }
+      assertEquals(0, calls.get());
+      awaitRun(post("/api/workflows/h/runs", "{\"input\":{\"tenant\":\"a\"}}").body().get("id").asText(), "COMPLETED");
+    } finally {
+      open.stop(0);
+    }
+  }
+
   @Test void anHttpStepStopsReadingAResponseThatIsTooLarge() throws Exception {
     final long most = 64L << 20;
     AtomicLong sent = new AtomicLong();

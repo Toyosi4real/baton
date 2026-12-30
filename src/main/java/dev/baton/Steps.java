@@ -86,6 +86,25 @@ public final class Steps {
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException("params.method must be GET, POST, PUT, PATCH or DELETE");
       if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");
+      p.path("headers").fields().forEachRemaining(h -> {
+        // Only the name can be judged when the value is still to be filled in.
+        boolean later = h.getValue().isTextual() && h.getValue().textValue().contains("{{");
+        header(HttpRequest.newBuilder(), h.getKey(), later ? com.fasterxml.jackson.databind.node.TextNode.valueOf("x") : h.getValue());
+      });
+    }
+
+    /** Sets a header, or says which one cannot be sent: leaving it out quietly would make the call without its credentials. */
+    private static void header(HttpRequest.Builder b, String name, JsonNode value) {
+      try { b.setHeader(name, "x"); } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException("the header '" + name + "' cannot be set on an http step: "
+            + (Set.of("connection", "content-length", "expect", "host", "upgrade").contains(name.toLowerCase(Locale.ROOT)) ? "it is worked out from the call itself" : "that is not a header name"));
+      }
+      if (value.isNull() || value.isContainerNode())
+        throw new IllegalArgumentException("the header '" + name + "' has " + (value.isNull() ? "no value" : "an object or a list for a value") + "; it must be text, a number, or true or false");
+      // The value is not repeated: it may be a secret, and the error is kept with the run.
+      try { b.setHeader(name, value.asText()); } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException("the value of the header '" + name + "' cannot be sent: it has a line break or another character that is not allowed in a header");
+      }
     }
 
     /**
@@ -109,9 +128,8 @@ public final class Steps {
       JsonNode body = p.get("body");
       boolean hasBody = body != null && !body.isNull();
       if (hasBody) b.header("Content-Type", "application/json");
-      p.path("headers").fields().forEachRemaining(h -> {
-        try { b.setHeader(h.getKey(), h.getValue().asText()); } catch (IllegalArgumentException ignored) { /* restricted header */ }
-      });
+      try { p.path("headers").fields().forEachRemaining(h -> header(b, h.getKey(), h.getValue())); }
+      catch (IllegalArgumentException e) { throw new Fatal(e.getMessage()); }
       b.method(method, hasBody ? HttpRequest.BodyPublishers.ofString(body.isTextual() ? body.textValue() : Json.text(body))
                                : HttpRequest.BodyPublishers.noBody());
       // Read as a stream and stop just past the limit, so a huge or endless response cannot fill the memory.
