@@ -196,6 +196,27 @@ class EngineTest {
     }
   }
 
+  @Test void anHttpStepWaitsForAnAnswerAsLongAsItsOwnTimeLimit() throws Exception {
+    // It used to give up after 30 seconds whatever the step allowed, so a slow report could never be fetched.
+    java.util.concurrent.ConcurrentHashMap<String, Long> seen = new java.util.concurrent.ConcurrentHashMap<>();
+    Steps.Handler look = ctx -> { seen.put(ctx.stepId() + (ctx.undo() ? "/undo" : ""), ctx.timeoutMs()); return null; };
+    try (Engine e = new Engine(null, 8, 100, Map.of("look", look))) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","compensation":"manual","steps":[
+            {"id":"slow","type":"look","timeout_ms":120000,"undo":{"type":"look","timeout_ms":45000}},
+            {"id":"plain","type":"look","needs":["slow"]},
+            {"id":"stop","type":"simulate","needs":["plain"],"params":{"fatal":true}}]}"""));
+      String id = start(e, "w", "{}");
+      await(e, id, "FAILED");
+      e.compensate(id);
+      await(e, id, "COMPENSATED");
+    }
+    assertEquals(Map.of("slow", 120_000L, "plain", 0L, "slow/undo", 45_000L), seen);
+    assertEquals(java.time.Duration.ofMinutes(2), Steps.Http.patience(new Steps.Ctx("r", "s", 1, Json.obj(), false, 120_000)));
+    assertEquals(java.time.Duration.ofSeconds(5), Steps.Http.patience(new Steps.Ctx("r", "s", 1, Json.obj(), false, 5_000)));
+    assertEquals(java.time.Duration.ofSeconds(30), Steps.Http.patience(new Steps.Ctx("r", "s", 1, Json.obj())));
+  }
+
   @Test void whenDecidesWhichBranchRuns() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("""

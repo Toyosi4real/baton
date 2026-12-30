@@ -25,9 +25,14 @@ public final class Steps {
     public Fatal(String message) { super(message); }
   }
 
-  /** What a handler is given: the step's parameters with placeholders already filled in. */
-  public record Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo) {
-    public Ctx(String runId, String stepId, int attempt, JsonNode params) { this(runId, stepId, attempt, params, false); }
+  /**
+   * What a handler is given: the step's parameters with placeholders already filled in.
+   *
+   * @param timeoutMs the step's own time limit, after which the engine stops waiting for it; 0 if it has none
+   */
+  public record Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo, long timeoutMs) {
+    public Ctx(String runId, String stepId, int attempt, JsonNode params) { this(runId, stepId, attempt, params, false, 0); }
+    public Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo) { this(runId, stepId, attempt, params, undo, 0); }
 
     /**
      * The same for every attempt of this step in this run, so the receiver can ignore repeats.
@@ -71,6 +76,12 @@ public final class Steps {
       if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");
     }
 
+    /**
+     * How long to wait for the answer: as long as the step's own time limit when it has one, so a call that is
+     * allowed two minutes is not given up on after thirty seconds, and thirty seconds when it has none.
+     */
+    static Duration patience(Ctx ctx) { return ctx.timeoutMs() > 0 ? Duration.ofMillis(ctx.timeoutMs()) : Duration.ofSeconds(30); }
+
     @Override public JsonNode run(Ctx ctx) throws Exception {
       JsonNode p = ctx.params();
       URI uri;
@@ -81,7 +92,7 @@ public final class Steps {
         if (uri.getHost() == null) throw new IllegalArgumentException();
       } catch (IllegalArgumentException e) { throw new Fatal("'" + p.path("url").asText() + "' is not an http or https URL"); }
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
-      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))
+      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(patience(ctx))
           .header("Idempotency-Key", ctx.idempotencyKey());
       JsonNode body = p.get("body");
       boolean hasBody = body != null && !body.isNull();

@@ -602,7 +602,7 @@ public final class Engine implements AutoCloseable {
 
   /** Runs one attempt of a step on its own thread, then records how it went. */
   private void execute(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
-    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, params), s.timeoutMs());
+    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, params, false, s.timeoutMs()), s.timeoutMs());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
     lock.lock();
@@ -699,7 +699,7 @@ public final class Engine implements AutoCloseable {
   /** Runs one attempt of a step's undo on its own thread, then records how it went. */
   private void executeUndo(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
     Defs.Undo undo = s.undo();
-    Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true), undo.timeoutMs());
+    Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true, undo.timeoutMs()), undo.timeoutMs());
     if (o == null) return;  // stopped, or the engine is closing; nothing is recorded, so a restart runs the undo again
 
     lock.lock();
