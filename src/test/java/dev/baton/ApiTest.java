@@ -56,7 +56,7 @@ class ApiTest {
   @Test void aKnownPathSentTheWrongWayAnswers405WithTheMethodsItTakes() throws Exception {
     String[][] cases = {
         {"DELETE", "/api/runs", "GET, HEAD"}, {"GET", "/api/runs/run_x/cancel", "POST"}, {"PUT", "/api/workflows", "GET, HEAD, POST"},
-        {"DELETE", "/api/workflows/w/runs", "POST"}, {"POST", "/api/stats", "GET, HEAD"}, {"GET", "/api/admin/compact", "POST"},
+        {"DELETE", "/api/workflows/w/runs", "POST"}, {"POST", "/api/stats", "GET, HEAD"}, {"PUT", "/api/workflows/w", "GET, HEAD, DELETE"}, {"GET", "/api/admin/compact", "POST"},
         {"GET", "/api/admin/keys/key_1", "DELETE"}, {"GET", "/api/admin/engine/pause", "POST"}, {"POST", "/api/admin/audit", "GET, HEAD"},
         {"POST", "/app.js", "GET, HEAD"}};
     for (String[] c : cases) {

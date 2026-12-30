@@ -505,7 +505,7 @@ const RunPage = {
     const head = h('div', { class: 'run-head' },
       pill(shown(r)), h('h1', {}, r.id),
       h('div', { class: 'meta' },
-        h('span', {}, h('a', { href: `#/workflows/${r.workflow}?version=${r.version}`, title: 'The version this run started on' }, h('b', {}, r.workflow), ` v${r.version}`)),
+        h('span', {}, r.workflow_deleted ? h('span', { title: 'This workflow has been deleted' }, h('b', {}, r.workflow), ` v${r.version} (deleted)`) : h('a', { href: `#/workflows/${r.workflow}?version=${r.version}`, title: 'The version this run started on' }, h('b', {}, r.workflow), ` v${r.version}`)),
         h('span', { title: new Date(r.started_at).toLocaleString() }, 'Started ', h('b', {}, at(r.started_at))),
         h('span', {}, inProgress(r) ? 'Running for ' : 'Took ', h('b', {}, dur(r.duration_ms))),
         h('span', {}, h('b', {}, `${r.steps_done}/${r.steps_total}`), ' steps'),
@@ -735,7 +735,12 @@ const WorkflowPage = {
     put($('#wf'),
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, w.name, ' ', h('span', { class: 'badge', style: 'vertical-align:middle' }, `v${w.version}`)), h('p', {}, w.description || '')),
         h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, pick, h('a', { class: 'btn', href: `#/runs?workflow=${w.name}` }, 'See its runs'),
-          h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}${old ? `&version=${w.version}` : ''}` }, old ? `Bring back as version ${w.latest_version + 1}` : 'Edit as new version'))),
+          h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}${old ? `&version=${w.version}` : ''}` }, old ? `Bring back as version ${w.latest_version + 1}` : 'Edit as new version'),
+          !old && h('button', { class: 'btn danger', type: 'button', onclick: () => ask({
+            title: `Delete ${w.name}?`,
+            body: h('p', {}, `No run of it can be started any more${w.versions > 1 ? `, and all ${w.versions} versions go` : ''}. Runs that have finished are kept, and can still be read, retried and undone. While a run of it is in progress it cannot be deleted.`),
+            confirm: 'Delete workflow', danger: true,
+            run: async () => { await api(`/workflows/${w.name}`, { method: 'DELETE' }); toast(`${w.name} deleted`); location.hash = '#/workflows'; } }) }, 'Delete…'))),
       old && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${w.version}. `), `New runs start on version ${w.latest_version}; runs that began on this one finish on it. `, h('a', { class: 'inline', href: `#/workflows/${w.name}` }, 'See the newest')),
       h('div', { class: 'run-grid' },
         h('div', { class: 'stack' },
@@ -991,7 +996,7 @@ const Admin = {
   drawAudit(d) {
     $('#audit-count').textContent = d.audit_total ? `${plural(d.audit_total, 'action')}, newest first` : '';
     put($('#audit'), (d.audit.length ? d.audit.map((a) => h('div', { class: 'row' },
-      h('span', { class: `dot ${/pause|revoke|purge|cancel/.test(a.action) ? 's-WAITING' : 's-RUNNING'}` }),
+      h('span', { class: `dot ${/pause|revoke|purge|cancel|delete/.test(a.action) ? 's-WAITING' : 's-RUNNING'}` }),
       h('div', { class: 'grow' }, h('div', { class: 't', title: a.text }, a.text), h('div', { class: 's' }, `by ${a.by}`)),
       h('span', { class: 'when', title: new Date(a.ts).toLocaleString() }, ago(a.ts, d.now))))
       : [h('div', { class: 'empty' }, h('b', {}, 'Nothing yet'), 'Every change made on this page is listed here, with who made it.')]),

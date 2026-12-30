@@ -172,7 +172,7 @@ A key is made on the Admin page with a name saying who or what it is for. It is 
 
 **Status and audit trail**
 
-Status shows the version, how long the engine has been up, the Java version, the machine, how many steps are running out of how many may, memory, and what the last start found in the journal: how many runs it resumed and how many steps it had to restart. The audit trail lists every action taken on this page or through `/api/admin`, newest first, with the time and the name of the key that made it. The newest 2,000 are kept.
+Status shows the version, how long the engine has been up, the Java version, the machine, how many steps are running out of how many may, memory, and what the last start found in the journal: how many runs it resumed and how many steps it had to restart. The audit trail lists every action taken on this page or through `/api/admin`, and every workflow deleted, newest first, with the time and the name of the key that made it. The newest 2,000 are kept.
 
 **How it stays set.** A pause, a limit, a key and a deletion are events in the same journal as everything else, written before they take effect and applied by the same code when the journal is read again. When the journal is compacted, the settings are written once as they stand and the actions that led to them are kept as the audit trail.
 
@@ -205,6 +205,7 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `GET` `POST /api/workflows` | List; save a new version |
 | `POST /api/workflows/validate` | Check a definition without saving |
 | `GET /api/workflows/{name}?version=` | The newest version, or the one asked for |
+| `DELETE /api/workflows/{name}` | Delete a workflow with all its versions. 409 while runs of it are in progress. Its finished runs are kept, and can still be read, retried and undone; saving a workflow of that name again carries on numbering its versions while any of those runs is remembered |
 | `POST /api/workflows/{name}/runs` | Start a run: `input`, optional `key`. 201, or 200 if the key was already used |
 | `GET /api/runs?status=&workflow=&q=&limit=&offset=` | List runs, newest first; `limit` is up to 500, and `offset` passes over that many to read further back. `status` is `running`, `waiting`, `completed`, `failed`, `cancelled`, `compensating`, `compensated` or `compensation_failed`, or several separated by commas |
 | `GET /api/runs/{id}` | Steps, attempts, outputs and event history. For a run that was undone, `compensation` (why, the order, how many are done, what failed) and an `undo_state` on each step with every attempt |

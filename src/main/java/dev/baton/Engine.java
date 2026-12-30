@@ -184,6 +184,7 @@ public final class Engine implements AutoCloseable {
   private final Journal journal;
   private final Map<String, Steps.Handler> handlers = new LinkedHashMap<>();
   private final Map<String, TreeMap<Integer, Defs.Workflow>> workflows = new TreeMap<>();
+  private final Map<String, TreeMap<Integer, Defs.Workflow>> deleted = new TreeMap<>();   // kept while a remembered run is on one of their versions
   private final List<ObjectNode> defEvents = new ArrayList<>();
   private final LinkedHashMap<String, Run> runs = new LinkedHashMap<>();
   private final Map<String, String> byKey = new HashMap<>();
@@ -358,7 +359,9 @@ public final class Engine implements AutoCloseable {
     long ts = e.path("ts").asLong();
     if (t.equals("workflow_saved")) {
       Defs.Workflow w = Defs.parse(e.get("def"), e.get("version").asInt(), handlers, false);
-      workflows.computeIfAbsent(w.name(), k -> new TreeMap<>()).put(w.version(), w);
+      // Saved again after it was deleted, a workflow has its old versions back: runs may still be on them.
+      TreeMap<Integer, Defs.Workflow> old = deleted.remove(w.name());
+      workflows.computeIfAbsent(w.name(), k -> old != null ? old : new TreeMap<>()).put(w.version(), w);
       defEvents.add(e);
       return;
     }
@@ -366,7 +369,8 @@ public final class Engine implements AutoCloseable {
     if (t.equals("audit")) { remember(e); return; }
     if (t.equals("settings")) { applySettings(e); return; }
     if (t.equals("run_started")) {
-      TreeMap<Integer, Defs.Workflow> versions = workflows.get(e.get("workflow").asText());
+      String name = e.get("workflow").asText();
+      TreeMap<Integer, Defs.Workflow> versions = workflows.containsKey(name) ? workflows.get(name) : deleted.get(name);
       Defs.Workflow w = versions == null ? null : versions.get(e.get("version").asInt());
       if (w == null) return;
       String key = e.path("key").isTextual() ? e.get("key").textValue() : null;
@@ -1085,6 +1089,12 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try {
       List<byte[]> records = new ArrayList<>();
+      // The definition of a deleted workflow goes with the last run that needs it to be read back.
+      java.util.Set<String> used = new java.util.HashSet<>();
+      for (Run r : runs.values()) used.add(r.def.name());
+      List<String> gone = deleted.keySet().stream().filter(n -> !used.contains(n)).toList();
+      gone.forEach(deleted::remove);
+      defEvents.removeIf(e -> gone.contains(e.path("def").path("name").asText()));
       for (ObjectNode e : defEvents) records.add(Json.bytes(e));
       // Past actions are kept as a record only; what they set is written once, as it stands now.
       for (ObjectNode e : audit) records.add(Json.bytes(e.deepCopy().put("t", "audit").without("hash")));
@@ -1135,7 +1145,8 @@ public final class Engine implements AutoCloseable {
     try {
       Defs.Workflow parsed = Defs.parse(def, 1, handlers);
       TreeMap<Integer, Defs.Workflow> versions = workflows.get(parsed.name());
-      int version = versions == null ? 1 : versions.lastKey() + 1;
+      TreeMap<Integer, Defs.Workflow> before = versions != null ? versions : deleted.get(parsed.name());
+      int version = before == null ? 1 : before.lastKey() + 1;
       if (versions != null && versions.lastEntry().getValue().raw().equals(def)) return workflowJson(versions.lastEntry().getValue(), versions.size());
       ObjectNode e = Json.obj().put("t", "workflow_saved").put("version", version);
       e.set("def", def.deepCopy());
@@ -1378,6 +1389,7 @@ public final class Engine implements AutoCloseable {
       case "engine.resume" -> { paused = false; pausedAt = 0; pausedBy = null; }
       case "workflow.pause" -> pausedWorkflows.put(d.path("workflow").asText(), Json.obj().put("at", e.path("ts").asLong()).put("by", e.path("by").asText()));
       case "workflow.resume" -> pausedWorkflows.remove(d.path("workflow").asText());
+      case "workflow.delete" -> dropWorkflow(d.path("workflow").asText());
       case "limits.set" -> {
         Integer max = d.path("max_steps").isInt() ? d.get("max_steps").intValue() : null;
         if (d.path("workflow").isTextual()) limitWorkflow(d.get("workflow").textValue(), max);
@@ -1401,6 +1413,13 @@ public final class Engine implements AutoCloseable {
     }
   }
 
+  private void dropWorkflow(String name) {
+    TreeMap<Integer, Defs.Workflow> versions = workflows.remove(name);
+    if (versions != null) deleted.put(name, versions);
+    pausedWorkflows.remove(name);
+    limitWorkflow(name, null);
+  }
+
   private void limitAll(Integer max) {
     maxSteps = max;
     slots.limit(max == null ? workers : max);
@@ -1418,6 +1437,7 @@ public final class Engine implements AutoCloseable {
     ObjectNode pw = e.putObject("paused_workflows");
     pausedWorkflows.forEach((name, v) -> pw.set(name, v));
     if (maxSteps != null) e.put("max_steps", maxSteps);
+    if (!deleted.isEmpty()) { ArrayNode del = e.putArray("deleted_workflows"); deleted.keySet().forEach(del::add); }
     ObjectNode wl = e.putObject("workflow_limits");
     workflowLimits.forEach(wl::put);
     ArrayNode ks = e.putArray("keys");
@@ -1430,6 +1450,7 @@ public final class Engine implements AutoCloseable {
   private void applySettings(ObjectNode e) {
     paused = e.path("paused").asBoolean(false);
     pausedAt = e.path("paused_at").asLong(0);
+    for (JsonNode name : e.path("deleted_workflows")) dropWorkflow(name.asText());
     pausedBy = e.path("paused_by").isTextual() ? e.get("paused_by").textValue() : null;
     pausedWorkflows.clear();
     e.path("paused_workflows").fields().forEachRemaining(en -> pausedWorkflows.put(en.getKey(), (ObjectNode) en.getValue()));
@@ -1521,6 +1542,30 @@ public final class Engine implements AutoCloseable {
     }
     sync();
     return Json.obj().put("workflow", name).put("paused", false);
+  }
+
+  /**
+   * Deletes a workflow, so that no run of it can be started. The runs that are remembered stay, and can still be
+   * read, retried and undone; the definition is kept for them, and leaves the journal with the last of them.
+   */
+  public ObjectNode deleteWorkflow(String name, String by) {
+    ObjectNode out;
+    lock.lock();
+    try {
+      if (!workflows.containsKey(name)) throw new NotFound("there is no workflow called '" + name + "'");
+      int active = 0, kept = 0;
+      for (Run r : runs.values())
+        if (r.def.name().equals(name)) { if (r.status == RunStatus.RUNNING || r.status == RunStatus.COMPENSATING) active++; else kept++; }
+      if (active > 0)
+        throw new Conflict("the workflow '" + name + "' has " + count(active, "run") + " in progress, so it was not deleted; cancel "
+            + (active == 1 ? "it or let it" : "them or let them") + " finish first, and pause the workflow to have no more started meanwhile");
+      admin("workflow.delete", by, "Deleted the workflow '" + name + "'", Json.obj().put("workflow", name));
+      out = Json.obj().put("workflow", name).put("deleted", true).put("runs_kept", kept);
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return out;
   }
 
   /**
@@ -1991,6 +2036,7 @@ public final class Engine implements AutoCloseable {
       Run r = need(id);
       ObjectNode o = summary(r).put("now", now());
       if (paused) o.put("engine_paused", true);
+      if (!workflows.containsKey(r.def.name())) o.put("workflow_deleted", true);
       if (r.def.timeoutMs() > 0) o.put("timeout_ms", r.def.timeoutMs());
       if (r.status == RunStatus.RUNNING && r.deadline() > 0) o.put("deadline", r.deadline());
       o.put("compensation_mode", r.def.autoCompensate() ? "automatic" : "manual");
@@ -2150,7 +2196,7 @@ public final class Engine implements AutoCloseable {
       Collections.reverse(all);
       for (String name : workflows.keySet()) perWf.put(name, new long[4]);
       for (Run r : all) {
-        long[] w = perWf.computeIfAbsent(r.def.name(), k -> new long[4]);
+        long[] w = perWf.getOrDefault(r.def.name(), new long[4]);   // a deleted workflow's runs count in the totals only
         w[0]++;
         switch (r.status) {
           case RUNNING -> { running++; w[1]++; }

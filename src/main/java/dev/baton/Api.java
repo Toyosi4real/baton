@@ -78,7 +78,7 @@ public final class Api implements AutoCloseable {
           return;
         }
         String[] p = path.substring(5).split("/");
-        if (p[0].equals("admin")) admin(x, p, who); else route(x, p);
+        if (p[0].equals("admin")) admin(x, p, who); else route(x, p, who);
       } catch (Engine.NotFound e) {
         json(x, 404, error(e.getMessage()));
       } catch (Engine.Conflict e) {
@@ -102,7 +102,7 @@ public final class Api implements AutoCloseable {
     }
   }
 
-  private void route(HttpExchange x, String[] p) throws IOException {
+  private void route(HttpExchange x, String[] p, String who) throws IOException {
     // HEAD is GET without the body, which send() leaves out; a monitor that probes with it should not be told 404.
     String m = x.getRequestMethod().equals("HEAD") ? "GET" : x.getRequestMethod();
     Map<String, String> q = query(x);
@@ -129,6 +129,7 @@ public final class Api implements AutoCloseable {
         json(x, 200, engine.workflow(p[1], q.containsKey("version") ? number(q, "version", 0, 1, Integer.MAX_VALUE) : null));
         return;
       }
+      if (p.length == 2 && m.equals("DELETE") && !p[1].equals("validate")) { json(x, 200, engine.deleteWorkflow(p[1], who)); return; }
       if (p.length == 3 && p[2].equals("runs") && m.equals("POST")) {
         JsonNode b = optionalBody(x);
         if (!b.isObject()) throw new IllegalArgumentException("send an object such as {\"input\": {...}}");
@@ -301,7 +302,7 @@ public final class Api implements AutoCloseable {
     int n = p.length;
     return switch (p[0]) {
       case "stats", "metrics", "events" -> n == 1 ? READ : null;
-      case "workflows" -> n == 1 ? BOTH : n == 2 ? (p[1].equals("validate") ? WRITE : READ) : n == 3 && p[2].equals("runs") ? WRITE : null;
+      case "workflows" -> n == 1 ? BOTH : n == 2 ? (p[1].equals("validate") ? WRITE : "GET, HEAD, DELETE") : n == 3 && p[2].equals("runs") ? WRITE : null;
       case "runs" -> n <= 2 ? READ : n == 3 && java.util.Set.of("cancel", "compensate", "retry", "signal").contains(p[2]) ? WRITE : null;
       case "admin" -> n == 1 ? READ : switch (p[1]) {
         case "keys" -> n == 2 ? BOTH : n == 3 ? "DELETE" : null;

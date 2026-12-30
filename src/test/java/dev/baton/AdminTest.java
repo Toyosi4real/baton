@@ -477,6 +477,51 @@ class AdminTest {
     }
   }
 
+  @Test void aDeletedWorkflowTakesNoNewRunsAndItsOldOnesCanStillBeReadAndRetriedAlsoAfterCompactionAndARestart() throws Exception {
+    String def = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"},{\"id\":\"b\",\"type\":\"simulate\",\"needs\":[\"a\"],\"params\":{\"fail_first\":1}}]}";
+    String id;
+    try (Engine e = new Engine(dir, 4, 100, null)) {
+      e.saveWorkflow(Json.parse(def));
+      e.saveWorkflow(Json.parse("{\"name\":\"held\",\"steps\":[{\"id\":\"ask\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
+      id = e.start("w", Json.obj(), "k1").run().get("id").asText();
+      while (!e.run(id).get("status").asText().equals("FAILED")) Thread.sleep(5);
+      String held = e.start("held", Json.obj(), null).run().get("id").asText();
+      assertTrue(assertThrows(Engine.Conflict.class, () -> e.deleteWorkflow("held", "ada")).getMessage().startsWith("the workflow 'held' has 1 run in progress, so it was not deleted; cancel it or let it finish first"));
+      e.cancel(held);
+      e.pauseWorkflow("w", "ada");
+      e.setLimit("w", 2, "ada");
+      assertEquals(1, e.deleteWorkflow("w", "ada").get("runs_kept").asInt());
+      assertThrows(Engine.NotFound.class, () -> e.start("w", Json.obj(), null));
+      assertThrows(Engine.NotFound.class, () -> e.workflow("w"));
+      assertThrows(Engine.NotFound.class, () -> e.deleteWorkflow("w", "ada"));
+      assertEquals("workflow.delete", actions(e).get(0));
+    }
+    for (boolean compact : new boolean[] {false, true, false}) {
+      try (Engine e = new Engine(dir, 4, 100, null)) {
+        assertFalse(e.hasWorkflow("w"));
+        assertEquals("FAILED", e.run(id).get("status").asText());
+        assertTrue(e.run(id).get("workflow_deleted").asBoolean());
+        if (compact) e.compact();
+      }
+    }
+    try (Engine e = new Engine(dir, 4, 100, null)) {
+      e.retry(id);
+      while (!e.run(id).get("status").asText().equals("COMPLETED")) Thread.sleep(5);
+      // Saved again it carries on numbering, so version 1 is still what the old run was on; the pause and the limit went with the deletion.
+      assertEquals(2, e.saveWorkflow(Json.parse(def)).get("version").asInt());
+      assertFalse(e.run(id).has("workflow_deleted"));
+      assertTrue(e.limits().get("workflows").get("w").get("max_steps").isNull());
+      assertEquals(id, e.start("w", Json.obj(), "k1").run().get("id").asText());
+      e.deleteWorkflow("w", "ada");
+      e.purge(0, "ada");   // also rewrites the journal
+      assertFalse(Files.readString(dir.resolve("journal.log"), java.nio.charset.StandardCharsets.ISO_8859_1).contains("fail_first"), "the definition outlived the last run that needed it");
+    }
+    try (Engine e = new Engine(dir, 4, 100, null)) {
+      assertFalse(e.hasWorkflow("w"));
+      assertEquals(1, e.saveWorkflow(Json.parse(def)).get("version").asInt());
+    }
+  }
+
   @Test void runsAreDeletedEvenWhenTheJournalCannotBeRewrittenWithoutThem() throws Exception {
     Files.createDirectories(dir.resolve("journal.log.tmp").resolve("in the way"));
     try (Engine e = new Engine(dir, 4, 100, null)) {
