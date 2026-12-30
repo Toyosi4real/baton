@@ -183,6 +183,33 @@ class ApiTest {
     assertEquals(3, get("/api/stats").body().get("totals").get("compensated").asInt());
   }
 
+  @Test void anOpenServerRefusesChangesSentByAPageOnAnotherSite() throws Exception {
+    try (Engine open = new Engine(null, 4, 100, null); Api openApi = new Api(open, "127.0.0.1", 0, null, false, "test")) {
+      String at = "127.0.0.1:" + openApi.port(), url = "http://" + at + "/api/workflows";
+      String def = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}";
+      java.util.function.BiFunction<String, String, HttpResponse<String>> send = (method, origin) -> {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(url)).header("Content-Type", "text/plain");
+        if (origin != null) b.header("Origin", origin);
+        b.method(method, method.equals("GET") ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(def));
+        try { return http.send(b.build(), HttpResponse.BodyHandlers.ofString()); } catch (Exception e) { throw new AssertionError(e); }
+      };
+      HttpResponse<String> refused = send.apply("POST", "https://elsewhere.example");
+      assertEquals(403, refused.statusCode());
+      assertTrue(refused.body().contains("a page on another site (https://elsewhere.example)"), refused.body());
+      assertEquals(403, send.apply("POST", "null").statusCode());
+      assertEquals(403, send.apply("POST", "http://127.0.0.1:1").statusCode());
+      assertFalse(open.hasWorkflow("w"));
+      // Reading is not refused, and neither is the console itself or a client that is not a browser.
+      assertEquals(200, send.apply("GET", "https://elsewhere.example").statusCode());
+      assertEquals(201, send.apply("POST", "http://" + at).statusCode());
+      assertEquals(201, send.apply("POST", null).statusCode());
+    }
+    // A request that carries a key was written by someone who has it, wherever it was sent from.
+    HttpRequest withKey = HttpRequest.newBuilder(URI.create(base + "/api/workflows/validate")).header("Origin", "https://elsewhere.example")
+        .header("Authorization", "Bearer s3cret").POST(HttpRequest.BodyPublishers.ofString("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}")).build();
+    assertEquals(200, http.send(withKey, HttpResponse.BodyHandlers.ofString()).statusCode());
+  }
+
   @Test void aBodyThatIsNotJsonIsRefusedWithWhereItWentWrong() throws Exception {
     String cut = post("/api/workflows", "{\"name\":\"w\",\n \"steps\":[1,").body().get("error").asText();
     assertTrue(cut.startsWith("not valid JSON: ") && cut.endsWith("(line 2, column 13)"), cut);

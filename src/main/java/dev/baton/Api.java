@@ -63,6 +63,11 @@ public final class Api implements AutoCloseable {
           json(x, 401, error("this server needs a key: send 'Authorization: Bearer <key>'"));
           return;
         }
+        if (who.equals(NO_KEY) && fromAnotherSite(x)) {
+          json(x, 403, error("this request was sent by a page on another site (" + x.getRequestHeaders().getFirst("Origin")
+              + "), and this server asks for no key, so it was refused; use the console at this address, or create an access key and send it"));
+          return;
+        }
         String[] p = path.substring(5).split("/");
         if (p[0].equals("admin")) admin(x, p, who); else route(x, p);
       } catch (Engine.NotFound e) {
@@ -256,9 +261,27 @@ public final class Api implements AutoCloseable {
     }
   }
 
+  private static final String NO_KEY = "no key";
+
+  /**
+   * Whether a browser sent this for a page that was not served from here, and it would change something.
+   * While no key is needed, nothing else stops any web page the user has open from posting to this address:
+   * saving a workflow that calls internal URLs, or creating the first key and locking everyone out.
+   * A browser always says where such a request comes from; curl and other clients send no Origin and are not affected.
+   */
+  private static boolean fromAnotherSite(HttpExchange x) {
+    String m = x.getRequestMethod();
+    if (m.equals("GET") || m.equals("HEAD")) return false;
+    String origin = x.getRequestHeaders().getFirst("Origin");
+    if (origin == null) return false;
+    String host = x.getRequestHeaders().getFirst("Host");
+    int at = origin.indexOf("://");
+    return host == null || at < 0 || !origin.substring(at + 3).equalsIgnoreCase(host);
+  }
+
   /** Who is calling, as the audit trail will name them; null if a key is needed and the right one was not sent. */
   private String caller(HttpExchange x) {
-    if (key == null && !engine.hasKeys()) return "no key";
+    if (key == null && !engine.hasKeys()) return NO_KEY;
     String h = x.getRequestHeaders().getFirst("Authorization");
     if (h == null || !h.startsWith("Bearer ")) return null;
     String sent = h.substring(7);
