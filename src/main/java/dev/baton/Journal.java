@@ -36,6 +36,7 @@ final class Journal implements AutoCloseable {
   private FileLock fileLock;
   private boolean dirty;
   private long droppedBytes;
+  private Path setAside;
 
   private Journal(Path path) { this.path = path; }
 
@@ -58,21 +59,36 @@ final class Journal implements AutoCloseable {
 
   private void replay(Consumer<byte[]> each) throws IOException {
     long good = 0, size = ch.size();
+    boolean damaged = false;
     ByteBuffer head = ByteBuffer.allocate(8);
     while (good + 8 <= size) {
       head.clear();
       readFully(ch, head, good);
       head.flip();
       int len = head.getInt(), crc = head.getInt();
-      if (len <= 0 || len > MAX_RECORD || good + 8 + len > size) break;
+      if (len <= 0 || len > MAX_RECORD) { damaged = true; break; }
+      if (good + 8 + len > size) break;   // the write of this record never finished
       ByteBuffer body = ByteBuffer.allocate(len);
       readFully(ch, body, good + 8);
-      if (crcOf(body.array()) != crc) break;
+      if (crcOf(body.array()) != crc) { damaged = true; break; }
       each.accept(body.array());
       good += 8 + len;
     }
     droppedBytes = size - good;
-    if (droppedBytes > 0) { raf.setLength(good); raf.getFD().sync(); }
+    if (droppedBytes > 0) {
+      // A record that is all there but wrong is damage, not a crash in mid-write, and good records may follow it.
+      // What is cut off is kept beside the journal, so it can still be examined, rather than destroyed.
+      if (damaged) {
+        setAside = path.resolveSibling(path.getFileName() + ".damaged-" + System.currentTimeMillis());
+        try (FileChannel out = FileChannel.open(setAside, CREATE, WRITE, TRUNCATE_EXISTING)) {
+          long at = good;
+          while (at < size) at += ch.transferTo(at, size - at, out);
+          out.force(true);
+        }
+      }
+      raf.setLength(good);
+      raf.getFD().sync();
+    }
     raf.seek(good);
   }
 
@@ -117,6 +133,9 @@ final class Journal implements AutoCloseable {
 
   /** Bytes thrown away when the file was opened because a write had not finished. */
   long droppedBytes() { return droppedBytes; }
+
+  /** Where those bytes were kept, if they were dropped because a record was damaged; null if nothing was, or only an unfinished write. */
+  Path setAside() { return setAside; }
 
   /** Hands the record to the operating system. It is on disk only after {@link #sync()}. */
   synchronized void append(byte[] payload) {

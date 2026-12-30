@@ -61,6 +61,34 @@ class JournalTest {
     assertEquals(24, dropped[0]);
   }
 
+  @Test void whatFollowsADamagedRecordIsSetAsideNotDestroyed() throws IOException {
+    Path file = dir.resolve("journal.log");
+    try (Journal j = Journal.open(file, r -> { })) { j.append(b("aaaa")); j.append(b("bbbb")); j.append(b("cccc")); }
+    byte[] all = Files.readAllBytes(file);
+    all[12 + 8 + 1] ^= 0x40;
+    Files.write(file, all);
+    Path kept;
+    try (Journal j = Journal.open(file, r -> { })) {
+      kept = j.setAside();
+      assertTrue(kept.getFileName().toString().startsWith("journal.log.damaged-"), kept.toString());
+      j.append(b("dddd"));
+    }
+    // The third record was never damaged; it is still there to be read by hand, byte for byte.
+    assertEquals(java.util.HexFormat.of().formatHex(all, 12, 36), java.util.HexFormat.of().formatHex(Files.readAllBytes(kept)));
+    assertEquals(List.of("aaaa", "dddd"), readAll(file, null));
+
+    // A write that a crash cut short is only that: there is nothing behind it worth keeping, and no file is made.
+    Path torn = dir.resolve("torn").resolve("journal.log");
+    try (Journal j = Journal.open(torn, r -> { })) { j.append(b("first")); j.append(b("second record")); }
+    byte[] whole = Files.readAllBytes(torn);
+    Files.write(torn, java.util.Arrays.copyOf(whole, whole.length - 5));
+    try (Journal j = Journal.open(torn, r -> { })) {
+      assertEquals(16, j.droppedBytes());
+      assertEquals(null, j.setAside());
+    }
+    try (var files = Files.list(torn.getParent())) { assertEquals(1, files.count()); }
+  }
+
   @Test void rewriteReplacesTheContents() throws IOException {
     Path file = dir.resolve("journal.log");
     try (Journal j = Journal.open(file, r -> { })) {

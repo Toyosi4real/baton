@@ -940,7 +940,7 @@ const Admin = {
     $('#status-sub').textContent = s.demo ? 'Sample data is on' : '';
     const found = `${plural(r.workflows, 'workflow')} and ${plural(r.runs, 'run')} in the journal`
       + (r.resumed_runs ? `; resumed ${r.resumed_runs} in progress${r.restarted_steps ? `, restarting ${plural(r.restarted_steps, 'step')} that had been cut off` : ''}` : '; nothing was in progress')
-      + (r.dropped_bytes ? `; dropped ${bytes(r.dropped_bytes)} of an unfinished write` : '')
+      + (r.damaged_file ? `; a record was damaged, and the ${bytes(r.dropped_bytes)} from it on were set aside in ${r.damaged_file}` : r.dropped_bytes ? `; dropped ${bytes(r.dropped_bytes)} of an unfinished write` : '')
       + (r.paused ? '; the engine was paused, and stayed paused' : '');
     $('#status').replaceChildren(h('dl', { class: 'kv wide' },
       h('dt', {}, 'Version'), h('dd', {}, `Baton ${s.version}`),

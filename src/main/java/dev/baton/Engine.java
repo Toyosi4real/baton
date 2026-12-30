@@ -1542,6 +1542,7 @@ public final class Engine implements AutoCloseable {
           .put("heap_used_bytes", rt.totalMemory() - rt.freeMemory()).put("heap_max_bytes", rt.maxMemory());
       out.putObject("recovery").put("workflows", loadedWorkflows).put("runs", loadedRuns).put("resumed_runs", recoveredRuns)
           .put("restarted_steps", interruptedSteps).put("dropped_bytes", journal.droppedBytes()).put("paused", pausedAtOpen);
+      if (journal.setAside() != null) ((ObjectNode) out.get("recovery")).put("damaged_file", journal.setAside().toString());
       out.set("audit", audit(100));
       out.put("audit_total", audit.size());
       return out;
@@ -1895,7 +1896,8 @@ public final class Engine implements AutoCloseable {
       sb.append(workflows.size()).append(workflows.size() == 1 ? " workflow, " : " workflows, ").append(runs.size()).append(runs.size() == 1 ? " run" : " runs");
       if (recoveredRuns > 0) sb.append("; resumed ").append(recoveredRuns).append(" in progress");
       if (interruptedSteps > 0) sb.append(" (").append(interruptedSteps).append(interruptedSteps == 1 ? " step" : " steps").append(" restarted)");
-      if (journal.droppedBytes() > 0) sb.append("; dropped ").append(journal.droppedBytes()).append(" bytes of an unfinished write");
+      if (journal.setAside() != null) sb.append("; found a damaged record and set aside ").append(journal.droppedBytes()).append(" bytes from it on, in ").append(journal.setAside().getFileName());
+      else if (journal.droppedBytes() > 0) sb.append("; dropped ").append(journal.droppedBytes()).append(" bytes of an unfinished write");
       return sb.toString();
     } finally {
       lock.unlock();

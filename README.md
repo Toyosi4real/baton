@@ -244,7 +244,7 @@ curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline"}'
 
 Each run is a list of events: `run_started`, `step_started`, `step_failed`, `step_completed`, `signal`, `run_finished` and a few more. Undoing has its own: `compensation_started` (with the order), `undo_started`, `undo_failed`, `undo_completed` and `compensation_resumed`. One function applies an event to the run in memory, and it is the only code that changes state. Live operation and recovery both go through it, so a restarted engine is in exactly the state the journal describes.
 
-The journal is a file of records, each `[length][crc32][payload]`. A record cut short or damaged by a crash fails its check on the next start; it and anything after it are dropped. Only one process may open a data folder.
+The journal is a file of records, each `[length][crc32][payload]`. A record cut short by a crash fails its check on the next start and is dropped. A record that is complete but damaged ends the journal there as well, and since good records may follow it, everything from it on is first copied to `journal.log.damaged-<time>` beside the journal, and the start-up message and the Admin page say so. Only one process may open a data folder.
 
 **Steps run at least once.** The journal is flushed to disk every 20 ms, and before any API call that changes something returns. If the process dies after a step did its work but before that result reached the disk, the step runs again on restart. Write steps so that repeating them is safe; the `http` step's idempotency key is there for that. An attempt that was cut off by a stop does not count against the step's retry limit.
 
@@ -271,7 +271,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-105 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+106 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
 
