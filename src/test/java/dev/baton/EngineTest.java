@@ -131,6 +131,15 @@ class EngineTest {
     }
   }
 
+  @Test void aStepTypeThatThrowsAnErrorFailsTheStepInsteadOfLeavingItRunning() throws Exception {
+    Steps.Handler broken = ctx -> { throw new AssertionError("the handler's own check failed"); };
+    try (Engine e = new Engine(null, 8, 100, Map.of("broken", broken))) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"broken\"}]}"));
+      JsonNode r = await(e, start(e, "w", "{}"), "FAILED");
+      assertTrue(r.get("error").asText().contains("the handler's own check failed"), r.get("error").asText());
+    }
+  }
+
   @Test void aStepThatTakesTooLongIsStopped() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("""

@@ -548,7 +548,8 @@ public final class Engine implements AutoCloseable {
     } catch (Steps.Fatal f) {
       err = f.getMessage();
       fatal = true;
-    } catch (Exception | LinkageError ex) {
+    } catch (Exception | Error ex) {
+      // An Error too: left uncaught it would end this thread with nothing recorded, and the step would stay running for ever.
       err = message(ex);
     } finally {
       if (held) slots.leave(workflow);
