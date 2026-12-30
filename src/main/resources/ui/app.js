@@ -515,6 +515,7 @@ const RunPage = {
         r.deadline && h('span', { title: `The workflow gives a run ${dur(r.timeout_ms)}` }, 'Must finish in ', h('b', {}, dur(Math.max(0, r.deadline - r.now)))),
         r.key && h('span', {}, 'Key ', h('b', { class: 'mono' }, r.key))),
       h('div', { class: 'actions' },
+        !inProgress(r) && !r.workflow_deleted && h('a', { class: 'btn', href: `#/workflows/${r.workflow}?input_of=${r.id}`, title: 'Opens the start form with this run\'s input filled in' }, 'Start another like it'),
         r.status === 'FAILED' && h('button', { class: 'btn primary', type: 'button', 'data-focus': 'run-retry', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry from failed step'),
         (r.status === 'FAILED' || r.status === 'CANCELLED') && r.can_undo && h('button', { class: 'btn', type: 'button', 'data-focus': 'run-undo', onclick: () => act(() => api(`/runs/${r.id}/compensate`, { method: 'POST' }), 'Undoing the completed steps') }, undoGlyph(13), 'Undo completed steps'),
         r.status === 'COMPENSATION_FAILED' && h('button', { class: 'btn primary', type: 'button', 'data-focus': 'run-resume', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Undoing again from where it stopped') }, 'Resume undo'),
@@ -714,19 +715,22 @@ const WorkflowPage = {
   mount(main, params, name) {
     this.name = name; this.loaded = false;
     this.version = /^\d+$/.test(params.get('version') || '') ? Number(params.get('version')) : null;
+    this.inputOf = params.get('input_of');
     main.replaceChildren(h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, name)), h('div', { id: 'wf' }, h('div', { class: 'empty' }, 'Loading…')));
   },
   fail(e) { $('#wf').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This workflow is not available'), e.message))); },
   async update() {
     if (this.loaded) return;   // nothing here changes with runs; do not disturb the form
     const w = await api(`/workflows/${this.name}${this.version ? `?version=${this.version}` : ''}`);
+    // The input of an earlier run can be started from again, as it was or changed first.
+    const like = this.inputOf && await api(`/runs/${encodeURIComponent(this.inputOf)}`).catch((e) => { if (e.message === 'key needed') throw e; toast(e.message, true); return null; });
     this.loaded = true;
     // An older version is shown to be read, or to be saved again as the newest; runs always start on the newest.
     const old = w.version !== w.latest_version;
     const pick = w.versions > 1 && h('select', { class: 'version-pick', 'aria-label': 'Version', onchange: (e) => { location.hash = `#/workflows/${w.name}${Number(e.target.value) === w.latest_version ? '' : `?version=${e.target.value}`}`; } },
       Array.from({ length: w.latest_version }, (_, i) => w.latest_version - i).map((v) => h('option', { value: v, selected: v === w.version }, `Version ${v}${v === w.latest_version ? ' (newest)' : ''}`)));
     const undoable = w.steps.filter((x) => x.undo);
-    const input = h('textarea', { rows: 7, spellcheck: 'false', 'aria-label': 'Input (JSON)' }, JSON.stringify(w.example_input ?? {}, null, 2));
+    const input = h('textarea', { rows: 7, spellcheck: 'false', 'aria-label': 'Input (JSON)' }, JSON.stringify(like ? like.input : w.example_input ?? {}, null, 2));
     const key = h('input', { type: 'text', placeholder: 'Optional, e.g. order-A1042' });
     const start = () => act(async () => {
       let parsed;
@@ -756,6 +760,7 @@ const WorkflowPage = {
         !old && h('div', { class: 'stack side' },
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Start a run')),
             h('div', { class: 'card-body', style: 'display:grid;gap:12px' },
+              like && h('p', { class: 'hint', style: 'margin:0' }, 'Filled in with the input of ', h('a', { class: 'inline mono', href: `#/runs/${like.id}` }, like.id), like.key && `, which was started with the key ${like.key}. A new run needs a key of its own, or none`, '.'),
               h('label', { class: 'field' }, 'Input (JSON)', input),
               h('label', { class: 'field' }, 'Key - a second start with the same key returns the first run', key),
               h('button', { class: 'btn primary', type: 'button', onclick: start }, 'Start run'))))));
