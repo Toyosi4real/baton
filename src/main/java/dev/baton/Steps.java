@@ -77,6 +77,8 @@ public final class Steps {
       try {
         uri = URI.create(p.path("url").asText());
         if (uri.getScheme() == null || !(uri.getScheme().equals("http") || uri.getScheme().equals("https"))) throw new IllegalArgumentException();
+        // A placeholder that filled in as nothing can leave a URL with no host, which no number of attempts will fix.
+        if (uri.getHost() == null) throw new IllegalArgumentException();
       } catch (IllegalArgumentException e) { throw new Fatal("'" + p.path("url").asText() + "' is not an http or https URL"); }
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(30))

@@ -140,6 +140,17 @@ class EngineTest {
     }
   }
 
+  @Test void anHttpStepWhoseUrlNamesNoHostFailsAtOnce() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","steps":[{"id":"call","type":"http","retry":{"max_attempts":3,"backoff_ms":10},
+            "params":{"url":"http://{{input.host}}/orders"}}]}"""));
+      JsonNode r = await(e, start(e, "w", "{\"host\":\"\"}"), "FAILED");
+      assertEquals(1, step(r, "call").get("attempts").size());
+      assertTrue(r.get("error").asText().contains("'http:///orders' is not an http or https URL"), r.get("error").asText());
+    }
+  }
+
   @Test void aStepThatTakesTooLongIsStopped() throws Exception {
     try (Engine e = memory()) {
       e.saveWorkflow(Json.parse("""
