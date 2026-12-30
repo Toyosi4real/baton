@@ -40,6 +40,11 @@ function ago(ts, now) {
   return new Date(ts).toLocaleDateString();
 }
 const num = (n) => Number(n).toLocaleString('en-US');
+/** A moment as a time of day, with the date in front once it is not today: "14:02:11" tells nothing about a run from last week. */
+function at(ts) {
+  const d = new Date(ts);
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString() : `${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })}, ${d.toLocaleTimeString()}`;
+}
 const WORDS = { RUNNING: 'Running', WAITING: 'Waiting', RETRYING: 'Retrying', COMPLETED: 'Completed', FAILED: 'Failed', CANCELLED: 'Cancelled', PENDING: 'Not started', SKIPPED: 'Skipped',
   COMPENSATING: 'Undoing', COMPENSATED: 'Undone', COMPENSATION_FAILED: 'Undo failed' };
 const pill = (status, text) => h('span', { class: `pill s-${status}` }, text || WORDS[status] || status);
@@ -412,7 +417,7 @@ function undoSeg(run, i) {
 const EVENT_TEXT = {
   run_started: () => ['Run started', 'RUNNING'],
   step_started: (e) => [`${e.step} started${e.attempt > 1 ? ` (attempt ${e.attempt})` : ''}`, 'RUNNING'],
-  step_waiting: (e) => [e.kind === 'timer' ? `${e.step} is sleeping until ${new Date(e.until).toLocaleTimeString()}` : `${e.step} is waiting for the '${e.signal}' signal`, 'WAITING'],
+  step_waiting: (e) => [e.kind === 'timer' ? `${e.step} is sleeping until ${at(e.until)}` : `${e.step} is waiting for the '${e.signal}' signal`, 'WAITING'],
   step_completed: (e) => [`${e.step} completed`, 'COMPLETED'],
   step_failed: (e) => [`${e.step} ${e.interrupted ? 'was interrupted' : 'failed'}: ${e.error}${e.retry_at ? e.interrupted ? ' - running it again' : ` - trying again in ${dur(e.retry_at - e.ts)}` : ''}`, e.retry_at ? 'RETRYING' : 'FAILED'],
   step_skipped: (e) => [`${e.step} skipped - ${e.reason}`, 'SKIPPED'],
@@ -462,7 +467,7 @@ const RunPage = {
       pill(shown(r)), h('h1', {}, r.id),
       h('div', { class: 'meta' },
         h('span', {}, h('a', { href: `#/workflows/${r.workflow}?version=${r.version}`, title: 'The version this run started on' }, h('b', {}, r.workflow), ` v${r.version}`)),
-        h('span', {}, 'Started ', h('b', {}, new Date(r.started_at).toLocaleTimeString())),
+        h('span', { title: new Date(r.started_at).toLocaleString() }, 'Started ', h('b', {}, at(r.started_at))),
         h('span', {}, inProgress(r) ? 'Running for ' : 'Took ', h('b', {}, dur(r.duration_ms))),
         h('span', {}, h('b', {}, `${r.steps_done}/${r.steps_total}`), ' steps'),
         r.key && h('span', {}, 'Key ', h('b', { class: 'mono' }, r.key))),
