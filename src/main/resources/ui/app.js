@@ -397,7 +397,7 @@ const Runs = {
     }
     const paged = d.matched > d.runs.length, from = this.offset + 1, to = this.offset + d.runs.length;
     const turn = (label, by, off) => h('button', { class: 'btn small', type: 'button', 'data-focus': `page-${label}`, disabled: off, onclick: () => { this.offset = Math.max(0, this.offset + by); window.scrollTo(0, 0); refresh(0); } }, label);
-    $('#runs-foot').replaceChildren(
+    put($('#runs-foot'),
       h('span', {}, paged ? (this.offset ? `Showing ${num(from)} to ${num(to)} of ${num(d.matched)} matching runs, newest first` : `Showing the newest ${d.runs.length} of ${num(d.matched)} matching runs`) : `${num(d.matched)} ${d.matched === 1 ? 'run' : 'runs'}`),
       paged && h('span', { class: 'pager' }, turn('Newer', -this.PAGE, this.offset === 0), turn('Older', this.PAGE, to >= d.matched)));
   },
@@ -691,7 +691,7 @@ const WorkflowPage = {
       if (!run.created) toast('A run with this key already exists; showing it.');
       location.hash = `#/runs/${run.id}`;
     });
-    $('#wf').replaceChildren(
+    put($('#wf'),
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, w.name, ' ', h('span', { class: 'badge', style: 'vertical-align:middle' }, `v${w.version}`)), h('p', {}, w.description || '')),
         h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, pick, h('a', { class: 'btn', href: `#/runs?workflow=${w.name}` }, 'See its runs'),
           h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}${old ? `&version=${w.version}` : ''}` }, old ? `Bring back as version ${w.latest_version + 1}` : 'Edit as new version'))),
@@ -745,7 +745,7 @@ const Editor = {
         location.hash = `#/workflows/${w.name}`;
       } catch (e) { msg.replaceChildren(h('div', { class: 'err' }, e.message)); }
     };
-    main.replaceChildren(
+    put(main,
       h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, from ? `New version of ${from}` : 'New')),
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. Give a step an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
       fromVersion && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${fromVersion}, as it was. `), 'Saving it makes it the newest version; the versions since are kept.'),
