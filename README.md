@@ -271,7 +271,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-107 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+108 tests: the condition language and placeholders, every validation rule, journal recovery from torn and corrupted tails, ordering, parallel steps, retries and backoff timing, time limits, branching, signals (including ones that arrive early), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
 
@@ -303,7 +303,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
 - An `http` step can call any address the server can reach, including internal ones. Only let trusted people save workflows.
 - Keys are sent in clear text; put TLS in front for anything beyond a private network. Every key can do everything, the Admin page included; there are no roles.
-- Until a key exists (or `--key` is given), anyone who can reach the port can use the API, and can create the first key. The server listens on 127.0.0.1 unless told otherwise. While it is open like this, a change sent by a web page from another site is refused with `403`, so a page open in the same browser cannot drive the engine; the console itself, and clients such as curl, are not affected.
+- Until a key exists (or `--key` is given), anyone who can reach the port can use the API, and can create the first key. The server listens on 127.0.0.1 unless told otherwise, and warns at start-up when `--host` makes it reachable from other machines with no key. While it is open like this, a change sent by a web page from another site is refused with `403`, so a page open in the same browser cannot drive the engine; the console itself, and clients such as curl, are not affected.
 - Pausing a workflow refuses new runs of it; it does not hold back the runs already started. Pausing the engine does.
 
 ## Licence

@@ -38,6 +38,15 @@ class MainTest {
     return shown.toString(StandardCharsets.UTF_8).strip();
   }
 
+  @Test void listeningBeyondThisMachineWithNoKeyIsWarnedAbout() {
+    for (String host : new String[] {"127.0.0.1", "localhost", "::1", "127.8.9.1"}) assertEquals(null, Main.exposure(host, false), host);
+    for (String host : new String[] {"0.0.0.0", "::", "192.168.1.20", "10.0.0.5"}) {
+      String warning = Main.exposure(host, false);
+      assertTrue(warning != null && warning.contains("listening on " + host + " with no key") && warning.contains("--key <secret>"), host + ": " + warning);
+      assertEquals(null, Main.exposure(host, true), "a key is asked for, so there is nothing to warn about");
+    }
+  }
+
   @Test void helpCanBeAskedForAfterACommand() {
     assertTrue(printed(false, 0, "serve", "--help").contains("serve options:"));
     assertTrue(printed(false, 0, "validate", "-h").contains("serve options:"));

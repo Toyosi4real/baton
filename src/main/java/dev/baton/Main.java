@@ -138,6 +138,21 @@ public final class Main {
     throw new Usage(flag + " must be a whole number from " + min + " to " + max + ", got '" + value + "'");
   }
 
+  /**
+   * What to warn about when the server can be reached from other machines and asks for no key, or null when
+   * there is nothing to say: it is then open to anyone on the network, Admin page and http steps included.
+   */
+  static String exposure(String host, boolean keyNeeded) {
+    if (keyNeeded) return null;
+    try {
+      if (java.net.InetAddress.getByName(host).isLoopbackAddress()) return null;
+    } catch (java.net.UnknownHostException e) {
+      return null;   // the server could not have started on it either
+    }
+    return "listening on " + host + " with no key, so anyone who can reach this machine can start runs, save workflows that call "
+        + "any URL it can reach, and use the Admin page; start with --key <secret>, or create an access key on the Admin page now";
+  }
+
   private static int serve(String[] args) {
     int port = 7800, workers = 64, retain = 2000;
     String host = "127.0.0.1", key = null;
@@ -193,6 +208,8 @@ public final class Main {
         + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
     if (key != null) System.out.println("the API requires the key given with --key" + (engine.hasKeys() ? ", or an access key" : ""));
     else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");
+    String exposed = exposure(host, key != null || engine.hasKeys());
+    if (exposed != null) System.err.println("baton: warning: " + exposed);
     Thread demoThread = demo ? Demo.start(engine, api.port()) : null;
 
     Thread main = Thread.currentThread();
