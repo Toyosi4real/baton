@@ -47,6 +47,14 @@ class MainTest {
     }
   }
 
+  @Test void theStartUpKeyCanComeFromTheEnvironment() {
+    assertEquals("from-env", Main.startUpKey(null, "from-env"));
+    assertEquals("from-option", Main.startUpKey("from-option", "from-env"));
+    assertEquals(null, Main.startUpKey(null, null));
+    // A secret that did not arrive must not start the server open.
+    assertTrue(assertThrows(RuntimeException.class, () -> Main.startUpKey(null, "")).getMessage().startsWith("BATON_KEY is set but empty"));
+  }
+
   @Test void helpCanBeAskedForAfterACommand() {
     assertTrue(printed(false, 0, "serve", "--help").contains("serve options:"));
     assertTrue(printed(false, 0, "validate", "-h").contains("serve options:"));

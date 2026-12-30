@@ -168,7 +168,7 @@ For one workflow: retry every failed run from the step that failed, or cancel ev
 
 **Access keys**
 
-A key is made on the Admin page with a name saying who or what it is for. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call that reads or changes anything needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up keeps working beside these, which is also the way back in if every key has been lost.
+A key is made on the Admin page with a name saying who or what it is for. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call that reads or changes anything needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up, or in the `BATON_KEY` environment variable, which unlike an option does not show in the machine's list of processes, keeps working beside these, which is also the way back in if every key has been lost.
 
 **Status and audit trail**
 

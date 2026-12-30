@@ -29,6 +29,8 @@ public final class Main {
         --memory         keep everything in memory, write nothing
         --key <secret>   require 'Authorization: Bearer <secret>' on the API;
                          access keys made on the Admin page work as well
+                         (or set BATON_KEY, which other users of this machine
+                         cannot read from the list of processes)
         --workers <n>    steps that may run at the same moment (default 64)
         --retain <n>     finished runs to keep (default 2000)
         --drain <s>      when stopped, how long to let the steps that are
@@ -155,6 +157,14 @@ public final class Main {
         + "any URL it can reach, and use the Admin page; start with --key <secret>, or create an access key on the Admin page now";
   }
 
+  /** The start-up key: the one given with --key, or else the BATON_KEY environment variable, or null for neither. */
+  static String startUpKey(String option, String variable) {
+    if (option != null || variable == null) return option;
+    // Set and empty is a secret that failed to arrive; starting without a key would leave the server open.
+    if (variable.isBlank()) throw new Usage("BATON_KEY is set but empty; give it a value, or unset it to start without a key");
+    return variable;
+  }
+
   private static int serve(String[] args) {
     int port = 7800, workers = 64, retain = 2000, drain = 5;
     String host = "127.0.0.1", key = null;
@@ -181,6 +191,9 @@ public final class Main {
         default -> throw new Usage("unknown option '" + a + "' (see baton --help)");
       }
     }
+
+    boolean fromVariable = key == null;
+    key = startUpKey(key, System.getenv("BATON_KEY"));
 
     if (!memory && Files.exists(data) && !Files.isDirectory(data)) {
       System.err.println("baton: --data must be a folder, and " + data.toAbsolutePath() + " is a file");
@@ -211,7 +224,7 @@ public final class Main {
     System.out.println("loaded " + engine.openingReport());
     System.out.println("baton " + VERSION + " listening on http://" + host + ":" + api.port() + "  ("
         + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
-    if (key != null) System.out.println("the API requires the key given with --key" + (engine.hasKeys() ? ", or an access key" : ""));
+    if (key != null) System.out.println("the API requires the key given " + (fromVariable ? "in BATON_KEY" : "with --key") + (engine.hasKeys() ? ", or an access key" : ""));
     else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");
     String exposed = exposure(host, key != null || engine.hasKeys());
     if (exposed != null) System.err.println("baton: warning: " + exposed);
