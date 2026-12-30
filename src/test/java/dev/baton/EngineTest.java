@@ -248,12 +248,33 @@ class EngineTest {
       assertEquals("approve", ask.get("signal").asText());
       assertEquals(1, e.waiting().size());
       assertEquals("approve", e.run(id).get("waiting_for").asText());
-      e.signal(id, "something-else", null);   // not what the step waits for
+      // A name no step waits for was accepted, kept and never used, and the sender was told it had worked.
+      String why = assertThrows(IllegalArgumentException.class, () -> e.signal(id, "aprove", null)).getMessage();
+      assertEquals("no step of this run waits for a signal called 'aprove'; it waits for 'approve'", why);
       assertEquals("RUNNING", e.run(id).get("status").asText());
+      assertEquals(0, e.run(id).get("history").findValues("name").size());
       e.signal(id, "approve", Json.parse("{\"by\":\"dana\"}"));
       JsonNode r = await(e, id, "COMPLETED");
       assertEquals("dana", step(r, "act").get("output").get("by").asText());
       assertEquals(0, e.waiting().size());
+    }
+  }
+
+  @Test void aSignalNoStepCouldTakeIsRefused() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"plain\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"params\":{\"latency_ms\":5000}}]}"));
+      String plain = start(e, "plain", "{}");
+      assertEquals("no step of this run waits for a signal, so 'go' could not be delivered",
+          assertThrows(IllegalArgumentException.class, () -> e.signal(plain, "go", null)).getMessage());
+      // A name built from the run's data is not known until the step starts, so anything is kept for it.
+      e.saveWorkflow(Json.parse("""
+          {"name":"named","steps":[{"id":"nap","type":"sleep","params":{"duration_ms":150}},
+            {"id":"ask","type":"wait","needs":["nap"],"params":{"signal":"paid-{{input.order}}"}},
+            {"id":"also","type":"wait","params":{"signal":"checked"}}]}"""));
+      String named = start(e, "named", "{\"order\":\"A7\"}");
+      e.signal(named, "paid-A7", Json.obj().put("ok", true));
+      e.signal(named, "checked", null);
+      assertTrue(step(await(e, named, "COMPLETED"), "ask").get("output").get("ok").asBoolean());
     }
   }
 

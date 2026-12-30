@@ -206,7 +206,7 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `POST /api/workflows/{name}/runs` | Start a run: `input`, optional `key`. 201, or 200 if the key was already used |
 | `GET /api/runs?status=&workflow=&q=&limit=&offset=` | List runs, newest first; `limit` is up to 500, and `offset` passes over that many to read further back. `status` is `running`, `waiting`, `completed`, `failed`, `cancelled`, `compensating`, `compensated` or `compensation_failed`, or several separated by commas |
 | `GET /api/runs/{id}` | Steps, attempts, outputs and event history. For a run that was undone, `compensation` (why, the order, how many are done, what failed) and an `undo_state` on each step with every attempt |
-| `POST /api/runs/{id}/signal` | `name`, `payload` |
+| `POST /api/runs/{id}/signal` | `name`, `payload`. A signal that arrives before its step is kept for it; a name that no `wait` step of the run uses is refused with 400 and the names it does wait for |
 | `POST /api/runs/{id}/cancel` | Stop a run. Its completed steps are undone if the workflow undoes automatically; `{"undo": true}` or `{"undo": false}` overrides that. On a run that is undoing, stops the undoing |
 | `POST /api/runs/{id}/retry` | Continue a failed run from the failure, or a run whose undoing failed from the undo that failed |
 | `POST /api/runs/{id}/compensate` | Undo the completed steps of a failed or cancelled run that still has them |

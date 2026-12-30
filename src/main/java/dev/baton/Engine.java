@@ -989,6 +989,7 @@ public final class Engine implements AutoCloseable {
       if (payload != null && Json.bytes(payload).length > MAX_OUTPUT_BYTES)
         throw new IllegalArgumentException("the signal's payload is larger than 256 KB, the most a step's output can be");
       if (run.status != RunStatus.RUNNING) throw new Conflict("this run " + said(run.status) + " and no longer accepts signals");
+      unheard(run, name);
       ObjectNode e = ev("signal", run).put("name", name);
       e.set("payload", payload == null ? NullNode.instance : payload);
       emit(e);
@@ -1000,6 +1001,23 @@ public final class Engine implements AutoCloseable {
     }
     sync();
     return out;
+  }
+
+  /**
+   * Refuses a signal that no step of the run could ever take. It would be kept and never used, and whoever sent
+   * 'aprove' would be told it had worked while the run went on waiting for 'approve'.
+   */
+  private static void unheard(Run run, String name) {
+    List<String> names = new ArrayList<>();
+    for (Defs.Step s : run.def.steps()) {
+      if (!s.type().equals("wait")) continue;
+      String waited = s.params().path("signal").asText();
+      if (waited.equals(name) || waited.contains("{{")) return;   // a name built from the run's data is only known when the step starts
+      if (!names.contains(waited)) names.add(waited);
+    }
+    if (names.isEmpty()) throw new IllegalArgumentException("no step of this run waits for a signal, so '" + name + "' could not be delivered");
+    throw new IllegalArgumentException("no step of this run waits for a signal called '" + name + "'; it waits for "
+        + String.join(" and ", names.stream().map(n -> "'" + n + "'").toList()));
   }
 
   /** Stops a run. Its completed steps are undone if the workflow undoes automatically. */
