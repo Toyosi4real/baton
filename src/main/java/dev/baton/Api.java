@@ -85,6 +85,8 @@ public final class Api implements AutoCloseable {
         json(x, 409, error(e.getMessage()));
       } catch (Engine.Closed e) {
         json(x, 503, error("the engine is shutting down, so nothing was changed"));
+      } catch (java.io.UncheckedIOException e) {
+        json(x, 503, error(e instanceof Engine.JournalDown ? e.getMessage() : "the engine cannot write its journal: " + e.getMessage()));
       } catch (TooLarge e) {
         json(x, 413, error("the request body is larger than 1 MB"));
       } catch (IllegalArgumentException e) {
@@ -206,6 +208,7 @@ public final class Api implements AutoCloseable {
     gauge(sb, "baton_run_duration_p95_seconds", "Duration that 95% of those runs did not exceed.", t.get("p95_ms").asLong() / 1000.0);
     gauge(sb, "baton_engine_paused", "1 while an administrator has the engine paused.", st.get("paused").asBoolean() ? 1 : 0);
     gauge(sb, "baton_journal_bytes", "Size of the journal file.", st.get("storage").get("journal_bytes").asLong());
+    gauge(sb, "baton_journal_failing", "1 while the journal cannot be written, so nothing is recorded and no run moves on.", st.get("storage").has("journal_error") ? 1 : 0);
     gauge(sb, "baton_journal_events", "Events the engine remembers.", st.get("storage").get("events").asLong());
     gauge(sb, "baton_uptime_seconds", "Time since the engine started.", st.get("uptime_ms").asLong() / 1000.0);
     return sb.toString();

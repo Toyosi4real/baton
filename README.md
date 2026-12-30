@@ -211,11 +211,11 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `POST /api/runs/{id}/retry` | Continue a failed run from the failure, or a run whose undoing failed from the undo that failed |
 | `POST /api/runs/{id}/compensate` | Undo the completed steps of a failed or cancelled run that still has them |
 | `GET /api/stats` | Counts, durations, waiting runs, failing steps |
-| `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused. Run counts are of the runs the engine remembers, so they are gauges |
+| `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written. Run counts are of the runs the engine remembers, so they are gauges |
 | `GET /api/events` | Server-sent stream that says when something changed |
 | `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
-Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down. With `--key`, or once an access key has been created, every call except `/api/meta` needs `Authorization: Bearer <key>`.
+Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal. With `--key`, or once an access key has been created, every call except `/api/meta` needs `Authorization: Bearer <key>`.
 
 The calls behind the Admin page:
 
@@ -250,6 +250,8 @@ The journal is a file of records, each `[length][crc32][payload]`. A record cut 
 **Steps run at least once.** The journal is flushed to disk every 20 ms, and before any API call that changes something returns. If the process dies after a step did its work but before that result reached the disk, the step runs again on restart. Write steps so that repeating them is safe; the `http` step's idempotency key is there for that. An attempt that was cut off by a stop does not count against the step's retry limit.
 
 The same holds while a run is being undone. A restart in the middle carries on with the undo it had reached: undos whose result is in the journal are not run again, the one that was cut off is, and the ones not yet started still happen, in the order first recorded.
+
+**When the journal cannot be written**, because the disk is full for instance, nothing changes: a change asked for through the API is answered with 503 and the reason, and no run moves on. A step that finishes meanwhile keeps its result and offers it again every half second, so it is not done a second time. The engine carries on by itself, without a restart, once there is room; until then `/api/stats` has the reason under `storage.journal_error` and `/api/metrics` has `baton_journal_failing 1`.
 
 Finished runs beyond `--retain` are forgotten, oldest first, and the journal is rewritten without them once they make up more than half of it.
 

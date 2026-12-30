@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -71,6 +72,12 @@ public final class Engine implements AutoCloseable {
   public static final class Closed extends IllegalStateException {
     private static final long serialVersionUID = 1L;
     Closed() { super("the engine has been closed, so nothing was changed"); }
+  }
+
+  /** The journal cannot be written, as when the disk is full. The message says whether the change was recorded. */
+  public static final class JournalDown extends UncheckedIOException {
+    private static final long serialVersionUID = 1L;
+    JournalDown(String m, IOException cause) { super(m, cause); }
   }
 
   /** The result of asking for a run to start: the run, and whether this call created it. */
@@ -195,6 +202,13 @@ public final class Engine implements AutoCloseable {
   private int recoveredRuns, interruptedSteps;
   private boolean closed;
 
+  // While the journal cannot be written nothing changes, since a change is only made once it is written down.
+  private static final long JOURNAL_RETRY_MS = 500;
+  private volatile String journalError;        // why the last write failed; null while writes succeed
+  private boolean errorOnAppend;      // whether that was in adding a record, rather than in getting records onto the disk
+  private boolean heldUp;             // an event could not be written, so some run may be waiting to be looked at again
+  private long probedAt;
+
   // What an administrator has set. Like everything else it changes only in apply(), from an event in the journal.
   private boolean paused;
   private long pausedAt;
@@ -229,6 +243,13 @@ public final class Engine implements AutoCloseable {
       loadedRuns = runs.size();
       pausedAtOpen = paused;
       recover();
+    } catch (RuntimeException e) {
+      // As when the disk is full: nobody has this engine to close it, and the folder would stay locked until the process ended.
+      closed = true;
+      timers.shutdownNow();
+      exec.shutdownNow();
+      journal.close();
+      throw e;
     } finally {
       lock.unlock();
     }
@@ -250,10 +271,76 @@ public final class Engine implements AutoCloseable {
     // After close() the journal takes nothing and no step can be started: better to say so than to change memory alone.
     if (closed) throw new Closed();
     e.put("ts", now());
-    journal.append(Json.bytes(e));
+    try {
+      journal.append(Json.bytes(e));
+    } catch (UncheckedIOException ex) {
+      // Nothing was applied. Runs are looked at again once the journal takes a record, or one would stay where it is until a restart.
+      heldUp = true;
+      String why = journalFailed(ex, true);
+      throw new JournalDown("the engine cannot write its journal (" + why + "), so this was not recorded; it is accepted again once the journal can be written", ex.getCause());
+    }
+    journalWorks(true);
     apply(e);
     liveEvents++;
     synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+  }
+
+  /** Keeps why the journal could not be written, and says so once rather than at every attempt. Caller holds the lock. */
+  private String journalFailed(UncheckedIOException ex, boolean append) {
+    IOException c = ex.getCause();
+    String why = c == null || c.getMessage() == null ? String.valueOf(c) : c.getMessage();
+    if (journalError == null) {
+      System.err.println("baton: cannot write the journal (" + why + "); nothing more is recorded, and no run moves on, until it can be written again");
+      synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+    }
+    journalError = why;
+    errorOnAppend = append;
+    return why;
+  }
+
+  /** The journal did what it had failed to do. Getting old records onto the disk does not show that a new one fits. */
+  private void journalWorks(boolean append) {
+    if (journalError == null || errorOnAppend != append) return;
+    journalError = null;
+    System.err.println("baton: the journal is being written again");
+    synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+  }
+
+  /** Does what follows an event already recorded. If the journal shuts on the way, the rest is picked up when it opens again. */
+  private void follow(Runnable next) {
+    try { next.run(); } catch (JournalDown e) { /* heldUp is set */ }
+  }
+
+  /** Moves on every run that may have been held up while the journal could not be written. Caller holds the lock. */
+  private void pickUp() {
+    heldUp = false;
+    for (Run run : new ArrayList<>(runs.values())) {
+      if (run.status == RunStatus.RUNNING) {
+        for (Map.Entry<String, StepState> en : run.steps.entrySet()) {
+          StepState st = en.getValue();
+          String step = en.getKey();
+          // Its start was recorded and then nothing more could be: no thread has it, so it is run again.
+          if (st.status == StepStatus.RUNNING && !inflight.containsKey(run.id + "/" + step)) {
+            emit(ev("step_failed", run).put("step", step).put("attempt", st.attempt)
+                .put("error", "interrupted while the journal could not be written").put("interrupted", true).put("retry_at", now()));
+          }
+          // A timer that came due found the journal shut and was dropped. One still to come is still set.
+          if ((st.status == StepStatus.RETRYING || st.status == StepStatus.WAITING) && st.wakeAt > 0 && st.wakeAt <= now()) schedule(run.id, step, 0);
+        }
+        for (String name : new ArrayList<>(run.signals.keySet())) deliver(run, name);
+        advance(run);
+      } else if (run.status == RunStatus.COMPENSATING) {
+        for (String step : run.undoOrder) {
+          UndoState u = run.steps.get(step).undo;
+          if (u.status == UndoStatus.RUNNING && !inflight.containsKey(run.id + "/" + step + "/undo")) {
+            emit(ev("undo_failed", run).put("step", step).put("attempt", u.attempt)
+                .put("error", "interrupted while the journal could not be written").put("interrupted", true).put("retry_at", now()));
+          }
+          if (u.status == UndoStatus.RETRYING && u.wakeAt <= now()) scheduleUndo(run.id, step, 0);
+        }
+        advanceUndo(run);
+      }
+    }
   }
 
   /** The only place state changes. Used for live events and for replaying the journal. */
@@ -605,27 +692,35 @@ public final class Engine implements AutoCloseable {
     Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, params, false, s.timeoutMs()), s.timeoutMs());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
-    lock.lock();
-    try {
-      if (closed) return;
-      Run run = runs.get(runId);
-      if (run == null || run.status != RunStatus.RUNNING) return;
-      StepState st = run.steps.get(s.id());
-      if (st.status != StepStatus.RUNNING || st.attempt != attempt) return;
-      inflight.remove(runId + "/" + s.id());
-      if (o.err() == null) {
-        ObjectNode e = ev("step_completed", run).put("step", s.id()).put("attempt", attempt);
-        e.set("output", o.out());
-        emit(e);
-      } else {
-        int failures = st.failures + 1;
-        long retryAt = !o.fatal() && failures < s.retry().maxAttempts() ? now() + s.retry().delayAfter(failures) : 0;
-        emit(ev("step_failed", run).put("step", s.id()).put("attempt", attempt).put("error", o.err()).put("retry_at", retryAt));
-        if (retryAt > 0) schedule(runId, s.id(), retryAt - now());
+    // The step did its work, so its result is held and offered to the journal until it is taken: dropped, the step
+    // would stay running until a restart, and then be done a second time.
+    while (true) {
+      lock.lock();
+      try {
+        if (closed) return;
+        Run run = runs.get(runId);
+        if (run == null || run.status != RunStatus.RUNNING) return;
+        StepState st = run.steps.get(s.id());
+        if (st.status != StepStatus.RUNNING || st.attempt != attempt) return;
+        if (o.err() == null) {
+          ObjectNode e = ev("step_completed", run).put("step", s.id()).put("attempt", attempt);
+          e.set("output", o.out());
+          emit(e);
+        } else {
+          int failures = st.failures + 1;
+          long retryAt = !o.fatal() && failures < s.retry().maxAttempts() ? now() + s.retry().delayAfter(failures) : 0;
+          emit(ev("step_failed", run).put("step", s.id()).put("attempt", attempt).put("error", o.err()).put("retry_at", retryAt));
+          if (retryAt > 0) schedule(runId, s.id(), retryAt - now());
+        }
+        inflight.remove(runId + "/" + s.id());
+        follow(() -> advance(run));
+        return;
+      } catch (JournalDown ex) {
+        // tried again below
+      } finally {
+        lock.unlock();
       }
-      advance(run);
-    } finally {
-      lock.unlock();
+      try { Thread.sleep(JOURNAL_RETRY_MS); } catch (InterruptedException ie) { return; }
     }
   }
 
@@ -649,7 +744,7 @@ public final class Engine implements AutoCloseable {
     ArrayNode steps = e.putArray("steps");
     order.forEach(steps::add);
     emit(e);
-    advanceUndo(run);
+    follow(() -> advanceUndo(run));
   }
 
   /**
@@ -702,27 +797,33 @@ public final class Engine implements AutoCloseable {
     Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true, undo.timeoutMs()), undo.timeoutMs());
     if (o == null) return;  // stopped, or the engine is closing; nothing is recorded, so a restart runs the undo again
 
-    lock.lock();
-    try {
-      if (closed) return;
-      Run run = runs.get(runId);
-      if (run == null || run.status != RunStatus.COMPENSATING) return;
-      UndoState u = run.steps.get(s.id()).undo;
-      if (u == null || u.status != UndoStatus.RUNNING || u.attempt != attempt) return;
-      inflight.remove(runId + "/" + s.id() + "/undo");
-      if (o.err() == null) {
-        ObjectNode e = ev("undo_completed", run).put("step", s.id()).put("attempt", attempt);
-        e.set("output", o.out());
-        emit(e);
-      } else {
-        int failures = u.failures + 1;
-        long retryAt = !o.fatal() && failures < undo.retry().maxAttempts() ? now() + undo.retry().delayAfter(failures) : 0;
-        emit(ev("undo_failed", run).put("step", s.id()).put("attempt", attempt).put("error", o.err()).put("retry_at", retryAt));
-        if (retryAt > 0) scheduleUndo(runId, s.id(), retryAt - now());
+    while (true) {   // as for a step: the result is kept until the journal takes it
+      lock.lock();
+      try {
+        if (closed) return;
+        Run run = runs.get(runId);
+        if (run == null || run.status != RunStatus.COMPENSATING) return;
+        UndoState u = run.steps.get(s.id()).undo;
+        if (u == null || u.status != UndoStatus.RUNNING || u.attempt != attempt) return;
+        if (o.err() == null) {
+          ObjectNode e = ev("undo_completed", run).put("step", s.id()).put("attempt", attempt);
+          e.set("output", o.out());
+          emit(e);
+        } else {
+          int failures = u.failures + 1;
+          long retryAt = !o.fatal() && failures < undo.retry().maxAttempts() ? now() + undo.retry().delayAfter(failures) : 0;
+          emit(ev("undo_failed", run).put("step", s.id()).put("attempt", attempt).put("error", o.err()).put("retry_at", retryAt));
+          if (retryAt > 0) scheduleUndo(runId, s.id(), retryAt - now());
+        }
+        inflight.remove(runId + "/" + s.id() + "/undo");
+        follow(() -> advanceUndo(run));
+        return;
+      } catch (JournalDown ex) {
+        // tried again below
+      } finally {
+        lock.unlock();
       }
-      advanceUndo(run);
-    } finally {
-      lock.unlock();
+      try { Thread.sleep(JOURNAL_RETRY_MS); } catch (InterruptedException ie) { return; }
     }
   }
 
@@ -747,6 +848,8 @@ public final class Engine implements AutoCloseable {
       Filled filled = fill(s.undo().params(), run);
       if (filled.error() == null) dispatchUndo(run, s, u.attempt + 1, filled.params());
       else { failUnfilled(run, stepId, u.attempt + 1, filled.error(), true); advanceUndo(run); }
+    } catch (JournalDown ex) {
+      // picked up again once the journal can be written
     } catch (RuntimeException ex) {
       System.err.println("baton: timer for the undo of " + runId + "/" + stepId + " failed: " + ex);
     } finally {
@@ -794,6 +897,8 @@ public final class Engine implements AutoCloseable {
         if (filled.error() == null) dispatch(run, s, st.attempt + 1, filled.params());
         else { failUnfilled(run, stepId, st.attempt + 1, filled.error(), false); advance(run); }
       }
+    } catch (JournalDown ex) {
+      // picked up again once the journal can be written
     } catch (RuntimeException ex) {
       System.err.println("baton: timer for " + runId + "/" + stepId + " failed: " + ex);
     } finally {
@@ -868,9 +973,22 @@ public final class Engine implements AutoCloseable {
 
   private void flush() {
     try {
-      journal.sync();
+      sync();
+      lock.lock();
+      try {
+        if (!closed && journalError != null && errorOnAppend && now() - probedAt >= JOURNAL_RETRY_MS) {
+          probedAt = now();
+          // Asked of the journal itself: an engine with nothing to write would otherwise go on saying that it cannot.
+          if (journal.accepts()) journalWorks(true);
+        }
+        if (!closed && heldUp && journalError == null) follow(this::pickUp);
+      } finally {
+        lock.unlock();
+      }
       // Rewrite the journal once more than half of it describes runs that have been forgotten.
       if (droppedEvents > 5000 && droppedEvents > liveEvents) compact();
+    } catch (JournalDown e) {
+      // said once by journalFailed, not fifty times a second for as long as it lasts
     } catch (RuntimeException e) {
       System.err.println("baton: could not write the journal: " + e);
     }
@@ -895,7 +1013,25 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Returns once everything recorded so far is on disk. */
-  public void sync() { journal.sync(); }
+  public void sync() {
+    boolean wrote;
+    try {
+      wrote = journal.sync();
+    } catch (UncheckedIOException e) {
+      lock.lock();
+      try {
+        throw new JournalDown("the engine could not confirm that its journal is on disk (" + journalFailed(e, false)
+            + "); check whether this took effect before sending it again", e.getCause());
+      } finally {
+        lock.unlock();
+      }
+    }
+    if (!wrote || journalError == null) return;
+    lock.lock();
+    try { journalWorks(false); } finally { lock.unlock(); }
+  }
+
+  Journal journal() { return journal; }
 
   // ---------------------------------------------------------------- commands
 
@@ -955,7 +1091,7 @@ public final class Engine implements AutoCloseable {
       if (key != null) e.put("key", key);
       emit(e);
       Run run = runs.get(id);
-      advance(run);
+      follow(() -> advance(run));   // the run is recorded: refusing the call now would have it started twice
       res = new Started(summary(run), true);
     } finally {
       lock.unlock();
@@ -993,8 +1129,7 @@ public final class Engine implements AutoCloseable {
       ObjectNode e = ev("signal", run).put("name", name);
       e.set("payload", payload == null ? NullNode.instance : payload);
       emit(e);
-      deliver(run, name);
-      advance(run);
+      follow(() -> { deliver(run, name); advance(run); });
       out = summary(run);
     } finally {
       lock.unlock();
@@ -1044,23 +1179,28 @@ public final class Engine implements AutoCloseable {
   }
 
   private void cancel(Run run, Boolean undo) {
-    if (run.status == RunStatus.COMPENSATING) {
-      stopInflight(run);
-      for (String id : run.undoOrder) {
-        UndoState u = run.steps.get(id).undo;
-        if (u.status == UndoStatus.RUNNING || u.status == UndoStatus.RETRYING)
-          emit(ev("undo_failed", run).put("step", id).put("attempt", u.attempt)
-              .put("error", "stopped before it finished").put("interrupted", true).put("retry_at", 0));
-      }
-      emit(ev("run_finished", run).put("status", "COMPENSATION_FAILED").put("error", "the undoing was stopped before it finished"));
-      evict();
-    } else if (run.status != RunStatus.RUNNING) {
+    RunStatus before = run.status;
+    if (before != RunStatus.COMPENSATING && before != RunStatus.RUNNING)
       throw new Conflict("this run has already " + (run.status == RunStatus.CANCELLED ? "been cancelled" : "finished"));
-    } else {
-      stopInflight(run);
-      List<String> order = (undo != null ? undo : run.def.autoCompensate()) ? undoOrder(run) : List.of();
-      if (!order.isEmpty()) compensate(run, "CANCELLED", null, order);
-      else { emit(ev("run_finished", run).put("status", "CANCELLED")); evict(); }
+    List<String> running = inflight.keySet().stream().filter(k -> k.startsWith(run.id + "/")).toList();
+    try {
+      if (before == RunStatus.COMPENSATING) {
+        for (String id : run.undoOrder) {
+          UndoState u = run.steps.get(id).undo;
+          if (u.status == UndoStatus.RUNNING || u.status == UndoStatus.RETRYING)
+            emit(ev("undo_failed", run).put("step", id).put("attempt", u.attempt)
+                .put("error", "stopped before it finished").put("interrupted", true).put("retry_at", 0));
+        }
+        emit(ev("run_finished", run).put("status", "COMPENSATION_FAILED").put("error", "the undoing was stopped before it finished"));
+        evict();
+      } else {
+        List<String> order = (undo != null ? undo : run.def.autoCompensate()) ? undoOrder(run) : List.of();
+        if (!order.isEmpty()) compensate(run, "CANCELLED", null, order);
+        else { emit(ev("run_finished", run).put("status", "CANCELLED")); evict(); }
+      }
+    } finally {
+      // Only once the cancel is recorded: a step interrupted by one that was refused would be left with no thread and no result.
+      if (run.status != before) for (String k : running) { Future<?> f = inflight.remove(k); if (f != null) f.cancel(true); }
     }
   }
 
@@ -1086,14 +1226,14 @@ public final class Engine implements AutoCloseable {
   private void retry(Run run) {
     if (run.status == RunStatus.COMPENSATION_FAILED) {
       emit(ev("compensation_resumed", run));
-      advanceUndo(run);
+      follow(() -> advanceUndo(run));
     } else if (run.status == RunStatus.COMPENSATED) {
       throw new Conflict("this run's completed steps have been undone, so there is nothing to continue from; start a new run");
     } else if (run.status != RunStatus.FAILED) {
       throw new Conflict("only a failed run can be retried; this one " + said(run.status));
     } else {
       emit(ev("run_retried", run));
-      advance(run);
+      follow(() -> advance(run));
     }
   }
 
@@ -1240,16 +1380,18 @@ public final class Engine implements AutoCloseable {
     try {
       if (!paused) throw new Conflict("the engine is not paused");
       admin("engine.resume", by, "Resumed the engine", null);
-      for (Run run : new ArrayList<>(runs.values())) {
-        if (run.status == RunStatus.RUNNING) {
-          // A retry whose time came during the pause was left alone; its timer is set again and fires at once.
-          run.steps.forEach((id, st) -> { if (st.status == StepStatus.RETRYING) schedule(run.id, id, st.wakeAt - now()); });
-          advance(run);
-        } else if (run.status == RunStatus.COMPENSATING) {
-          for (String id : run.undoOrder) if (run.steps.get(id).undo.status == UndoStatus.RETRYING) scheduleUndo(run.id, id, run.steps.get(id).undo.wakeAt - now());
-          advanceUndo(run);
+      follow(() -> {
+        for (Run run : new ArrayList<>(runs.values())) {
+          if (run.status == RunStatus.RUNNING) {
+            // A retry whose time came during the pause was left alone; its timer is set again and fires at once.
+            run.steps.forEach((id, st) -> { if (st.status == StepStatus.RETRYING) schedule(run.id, id, st.wakeAt - now()); });
+            advance(run);
+          } else if (run.status == RunStatus.COMPENSATING) {
+            for (String id : run.undoOrder) if (run.steps.get(id).undo.status == UndoStatus.RETRYING) scheduleUndo(run.id, id, run.steps.get(id).undo.wakeAt - now());
+            advanceUndo(run);
+          }
         }
-      }
+      });
     } finally {
       lock.unlock();
     }
@@ -1559,6 +1701,7 @@ public final class Engine implements AutoCloseable {
         .put("forgotten_events", droppedEvents).put("oldest_ts", oldest == Long.MAX_VALUE ? 0 : oldest)
         .put("runs", runs.size()).put("finished_runs", finished.size()).put("retained_runs_limit", retain);
     if (journal.onDisk()) o.put("path", journal.location());
+    if (journalError != null) o.put("journal_error", journalError);
     return o;
   }
 
@@ -1965,6 +2108,7 @@ public final class Engine implements AutoCloseable {
       out.set("recent_failures", failures);
       out.putObject("storage").put("journal_bytes", journal.size()).put("events", liveEvents).put("retained_runs_limit", retain)
           .put("recovered_runs", recoveredRuns).put("interrupted_steps", interruptedSteps).put("dropped_bytes", journal.droppedBytes());
+      if (journalError != null) ((ObjectNode) out.get("storage")).put("journal_error", journalError);
       return out.deepCopy();
     } finally {
       lock.unlock();

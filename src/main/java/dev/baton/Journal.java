@@ -157,14 +157,35 @@ final class Journal implements AutoCloseable {
     }
   }
 
+  /**
+   * Whether there is room for a record again: writes a few kilobytes and takes them back. Should the process die in
+   * between, they begin like a record that was never finished, which the next start drops.
+   */
+  synchronized boolean accepts() {
+    if (ch == null) return true;
+    try {
+      if (tornAt >= 0) { cutBackTo(tornAt); tornAt = -1; }
+      long start = raf.getFilePointer();
+      try {
+        raf.write(ByteBuffer.allocate(4096).putInt(MAX_RECORD).array());
+      } finally {
+        try { cutBackTo(start); } catch (IOException e) { tornAt = start; }
+      }
+      return tornAt < 0;
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
   private void cutBackTo(long length) throws IOException {
     raf.setLength(length);
     raf.seek(length);
   }
 
-  synchronized void sync() {
-    if (ch == null || !dirty) return;
-    try { raf.getFD().sync(); dirty = false; } catch (IOException e) { throw new UncheckedIOException(e); }
+  /** @return whether there was anything to put on disk */
+  synchronized boolean sync() {
+    if (ch == null || !dirty) return false;
+    try { raf.getFD().sync(); dirty = false; return true; } catch (IOException e) { throw new UncheckedIOException(e); }
   }
 
   /** Replaces the whole file with these records. The new file is complete on disk before it takes the old one's name. */

@@ -10,6 +10,7 @@ import java.nio.file.Path;
  */
 final class FullDisk extends RandomAccessFile {
   volatile boolean full;
+  volatile int fullAfter;   // fills up by itself once this many more records are written; 0 for never
 
   private FullDisk(Path file) throws IOException { super(file.toFile(), "rw"); }
 
@@ -25,7 +26,11 @@ final class FullDisk extends RandomAccessFile {
   }
 
   @Override public void write(byte[] b) throws IOException {
-    if (!full) { super.write(b); return; }
+    if (!full) {
+      super.write(b);
+      if (fullAfter > 0 && --fullAfter == 0) full = true;
+      return;
+    }
     super.write(b, 0, b.length / 2);
     throw new IOException("No space left on device");
   }
