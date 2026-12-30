@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -474,6 +475,17 @@ class AdminTest {
       assertEquals("COMPLETED", e.run(later).get("status").asText());
       assertEquals(1, e.listRuns(null, null, null, 500).get("total").asInt());
     }
+  }
+
+  @Test void runsAreDeletedEvenWhenTheJournalCannotBeRewrittenWithoutThem() throws Exception {
+    Files.createDirectories(dir.resolve("journal.log.tmp").resolve("in the way"));
+    try (Engine e = new Engine(dir, 4, 100, null)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}"));
+      String id = e.start("w", Json.obj(), null).run().get("id").asText();
+      while (!e.run(id).get("status").asText().equals("COMPLETED")) Thread.sleep(5);
+      assertEquals(1, e.purge(0, "ada").get("deleted").asInt());
+    }
+    try (Engine e = new Engine(dir, 4, 100, null)) { assertEquals(0, e.listRuns(null, null, null, 10).get("total").asInt()); }
   }
 
   @Test void compactingOnRequestShrinksTheJournalAndIsRecorded() throws Exception {

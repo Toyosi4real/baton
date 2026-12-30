@@ -124,6 +124,33 @@ class JournalTest {
     assertEquals(List.of("kept 1", "kept 2", "after"), readAll(file, null));
   }
 
+  @Test void aRewriteAfterAWriteThatLeftHalfARecordKeepsEveryRecord() throws IOException {
+    Path file = dir.resolve("journal.log");
+    java.io.RandomAccessFile[] replaced = new java.io.RandomAccessFile[1];
+    try (Journal j = Journal.open(file, r -> { })) {
+      j.append(b("one"));
+      FullDisk disk = FullDisk.under(j, file, replaced);
+      disk.full = disk.stuck = true;
+      assertThrows(java.io.UncheckedIOException.class, () -> j.append(b("a record that only half fits")));
+      disk.full = disk.stuck = false;
+      replaced[0].close();   // the rewrite takes the lock afresh
+      j.rewrite(List.of(b("kept 1"), b("kept 2")));
+      j.append(b("after"));
+    }
+    assertEquals(List.of("kept 1", "kept 2", "after"), readAll(file, null));
+  }
+
+  @Test void aRewriteThatFailsLeavesTheJournalWorking() throws IOException {
+    Path file = dir.resolve("journal.log");
+    Files.createDirectories(dir.resolve("journal.log.tmp").resolve("in the way"));
+    try (Journal j = Journal.open(file, r -> { })) {
+      j.append(b("one"));
+      assertThrows(java.io.UncheckedIOException.class, () -> j.rewrite(List.of(b("kept"))));
+      j.append(b("two"));
+    }
+    assertEquals(List.of("one", "two"), readAll(file, null));
+  }
+
   @Test void anInterruptedWriterDoesNotBreakTheJournal() throws Exception {
     Path file = dir.resolve("journal.log");
     try (Journal j = Journal.open(file, r -> { })) {

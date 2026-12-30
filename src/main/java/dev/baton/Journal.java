@@ -188,21 +188,33 @@ final class Journal implements AutoCloseable {
     try { raf.getFD().sync(); dirty = false; return true; } catch (IOException e) { throw new UncheckedIOException(e); }
   }
 
-  /** Replaces the whole file with these records. The new file is complete on disk before it takes the old one's name. */
+  /**
+   * Replaces the whole file with these records. The new file is complete on disk before it takes the old one's name.
+   * If it cannot be written or cannot take the name, the journal goes on in the old one as if this had not been asked.
+   */
   synchronized void rewrite(List<byte[]> records) {
     if (ch == null) return;
+    Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
     try {
-      Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
       try (FileChannel out = FileChannel.open(tmp, CREATE, WRITE, TRUNCATE_EXISTING)) {
         for (byte[] r : records) { ByteBuffer buf = frame(r); while (buf.hasRemaining()) out.write(buf); }
         out.force(true);
       }
+      // A part record at the end of the old file has to go before it is closed; it could not be found again afterwards.
+      if (tornAt >= 0) { cutBackTo(tornAt); tornAt = -1; }
       raf.close();
-      Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-      openFile();
-      raf.seek(raf.length());
-      dirty = false;
-    } catch (IOException e) { throw new UncheckedIOException(e); }
+      try {
+        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        dirty = false;
+      } finally {
+        openFile();
+        raf.seek(raf.length());
+      }
+    } catch (IOException e) {
+      // What was written of the new file is no use, and on a full disk it is taking the room the journal needs.
+      try { Files.deleteIfExists(tmp); } catch (IOException ignored) { /* the next rewrite starts it afresh */ }
+      throw new UncheckedIOException(e);
+    }
   }
 
   synchronized long size() {

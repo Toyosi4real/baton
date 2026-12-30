@@ -86,7 +86,7 @@ public final class Api implements AutoCloseable {
       } catch (Engine.Closed e) {
         json(x, 503, error("the engine is shutting down, so nothing was changed"));
       } catch (java.io.UncheckedIOException e) {
-        json(x, 503, error(e instanceof Engine.JournalDown ? e.getMessage() : "the engine cannot write its journal: " + e.getMessage()));
+        json(x, 503, error(e instanceof Engine.JournalDown ? e.getMessage() : "the journal could not be rewritten, and is as it was: " + e.getCause()));
       } catch (TooLarge e) {
         json(x, 413, error("the request body is larger than 1 MB"));
       } catch (IllegalArgumentException e) {

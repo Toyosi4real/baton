@@ -208,6 +208,7 @@ public final class Engine implements AutoCloseable {
   private boolean errorOnAppend;      // whether that was in adding a record, rather than in getting records onto the disk
   private boolean heldUp;             // an event could not be written, so some run may be waiting to be looked at again
   private long probedAt;
+  private long compactAfter;          // a rewrite that failed is not tried again before this
 
   // What an administrator has set. Like everything else it changes only in apply(), from an event in the journal.
   private boolean paused;
@@ -986,7 +987,14 @@ public final class Engine implements AutoCloseable {
         lock.unlock();
       }
       // Rewrite the journal once more than half of it describes runs that have been forgotten.
-      if (droppedEvents > 5000 && droppedEvents > liveEvents) compact();
+      if (droppedEvents > 5000 && droppedEvents > liveEvents && now() >= compactAfter) {
+        try {
+          compact();
+        } catch (UncheckedIOException e) {
+          compactAfter = now() + 60_000;   // not again fifty times a second: each try writes the whole journal out
+          System.err.println("baton: could not rewrite the journal without the runs that have been forgotten, and will try again in a minute: " + e.getCause());
+        }
+      }
     } catch (JournalDown e) {
       // said once by journalFailed, not fifty times a second for as long as it lasts
     } catch (RuntimeException e) {
@@ -1635,7 +1643,10 @@ public final class Engine implements AutoCloseable {
       out = Json.obj().put("days", days).put("before", before).put("deleted", n);
       if (n > 0) {
         admin("runs.purge", by, "Deleted " + count(n, "finished run") + (days == 0 ? "" : " older than " + count(days, "day")), out.deepCopy());
-        if (rewrite && journal.onDisk()) compact();
+        // The deletion is in the journal and stands. The rewrite only gives its room back, and is made later if it fails now.
+        if (rewrite && journal.onDisk()) {
+          try { compact(); } catch (UncheckedIOException e) { System.err.println("baton: could not rewrite the journal after deleting runs: " + e.getCause()); }
+        }
       }
       out.put("finished", finished.size());
     } finally {

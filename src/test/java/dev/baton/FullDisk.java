@@ -10,6 +10,7 @@ import java.nio.file.Path;
  */
 final class FullDisk extends RandomAccessFile {
   volatile boolean full;
+  volatile boolean stuck;   // refuses to be cut shorter as well, so half a record stays where it is
   volatile int fullAfter;   // fills up by itself once this many more records are written; 0 for never
 
   private FullDisk(Path file) throws IOException { super(file.toFile(), "rw"); }
@@ -23,6 +24,11 @@ final class FullDisk extends RandomAccessFile {
       journal.raf = disk;
     }
     return disk;
+  }
+
+  @Override public void setLength(long length) throws IOException {
+    if (stuck) throw new IOException("Input/output error");
+    super.setLength(length);
   }
 
   @Override public void write(byte[] b) throws IOException {
