@@ -340,4 +340,15 @@ class DefsTest {
     parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://[::1]:80/a%20b?q={{input.q}}\"}}]}");
     parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://[::1]:80/a%20b\"}}]}");
   }
+
+  @Test void aBackoffLongerThanAMinuteIsNotCutShortByTheUsualCap() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"retry\":{%s}}]}";
+    Defs.Retry five = parse(one.formatted("\"backoff_ms\":300000")).step("a").retry();
+    assertEquals(300_000, five.delayAfter(1));
+    assertEquals(300_000, five.delayAfter(2));
+    Defs.Retry usual = parse(one.formatted("")).step("a").retry();
+    assertEquals(java.util.List.of(3L, 1000L, 2000L, 60_000L), java.util.List.of((long) usual.maxAttempts(), usual.delayAfter(1), usual.delayAfter(2), usual.delayAfter(20)));
+    assertTrue(reason(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")).contains("max_backoff_ms (2000) is less than backoff_ms (5000)"));
+    Defs.parse(Json.parse(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")), 1, Steps.builtins(), false);
+  }
 }

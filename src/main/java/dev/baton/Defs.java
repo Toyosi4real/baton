@@ -356,7 +356,10 @@ public final class Defs {
     double mult = r.path("multiplier").asDouble(2);
     if (!r.path("multiplier").isMissingNode() && (!r.get("multiplier").isNumber() || mult < 1 || mult > 10))
       throw new Invalid("step '" + id + "': retry.multiplier must be a number from 1 to 10");
-    long cap = longField(r, "max_backoff_ms", 60_000, 0, 86_400_000, id);
+    // The usual cap is there to stop the waits growing, not to shorten the first one that was asked for.
+    long cap = longField(r, "max_backoff_ms", Math.max(60_000, backoff), 0, 86_400_000, id);
+    if (checkParams && cap < backoff)
+      throw new Invalid("step '" + id + "': retry.max_backoff_ms (" + cap + ") is less than backoff_ms (" + backoff + "), so the wait asked for would never be used");
     return new Retry(max, backoff, mult, cap);
   }
 

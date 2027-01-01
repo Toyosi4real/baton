@@ -85,6 +85,17 @@ baton --version
 | `transform` | Builds a value from the run's data. |
 | `simulate` | Waits, then succeeds or fails at a set rate. For demos and tests. |
 
+A `retry` has these fields, all of them optional:
+
+| Field | What it sets | Left out |
+|---|---|---|
+| `max_attempts` | How many times the step is tried in all, 1 to 50 | 3 |
+| `backoff_ms` | How long to wait after the first failure, up to an hour | 1000 |
+| `multiplier` | What each wait is multiplied by to give the next, 1 to 10 | 2 |
+| `max_backoff_ms` | The longest wait, up to a day | 60000, or `backoff_ms` if that is longer |
+
+A step with no `retry` is tried once.
+
 ## Undoing a run
 
 Some work cannot be left half done. If the card was charged and then no courier could be booked, the charge has to be refunded and the stock released. Give a step an `undo` and the engine does this itself; this is often called compensation, or the saga pattern.
