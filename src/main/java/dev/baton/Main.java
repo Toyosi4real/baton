@@ -142,6 +142,9 @@ public final class Main {
     throw new Usage(flag + " must be a whole number from " + min + " to " + max + ", got '" + value + "'");
   }
 
+  /** The server's address as a URL. An IPv6 one goes in brackets, or its last part would read as the port. */
+  static String address(String host, int port) { return "http://" + (host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host) + ":" + port; }
+
   /**
    * What to warn about when the server can be reached from other machines and asks for no key, or null when
    * there is nothing to say: it is then open to anyone on the network, Admin page and http steps included.
@@ -222,7 +225,7 @@ public final class Main {
       return 1;
     }
     System.out.println("loaded " + engine.openingReport());
-    System.out.println("baton " + VERSION + " listening on http://" + host + ":" + api.port() + "  ("
+    System.out.println("baton " + VERSION + " listening on " + address(host, api.port()) + "  ("
         + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
     if (key != null) System.out.println("the API requires the key given " + (fromVariable ? "in BATON_KEY" : "with --key") + (engine.hasKeys() ? ", or an access key" : ""));
     else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");

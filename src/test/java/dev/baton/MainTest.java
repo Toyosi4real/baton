@@ -91,4 +91,10 @@ class MainTest {
     Path file = Files.writeString(dir.resolve("bom.json"), "\uFEFF{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
     assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", file.toString()));
   }
+
+  @Test void anIpv6AddressIsPrintedAsOneThatCanBeOpened() {
+    assertEquals("http://[::1]:7800", Main.address("::1", 7800));
+    assertEquals("http://[::1]:7800", Main.address("[::1]", 7800));
+    assertEquals("http://127.0.0.1:80", Main.address("127.0.0.1", 80));
+  }
 }
