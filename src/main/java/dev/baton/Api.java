@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -474,6 +475,16 @@ public final class Api implements AutoCloseable {
     send(x, status, b);
   }
 
+  /** Whether an If-None-Match has this tag in it: it may list several, and a proxy that compressed the file marks its tag as weak with W/. */
+  private static boolean names(List<String> header, String tag) {
+    if (header == null) return false;
+    for (String line : header) for (String one : line.split(",")) {
+      String t = one.strip();
+      if (t.equals("*") || (t.startsWith("W/") ? t.substring(2) : t).equals(tag)) return true;
+    }
+    return false;
+  }
+
   /** Sends the headers and the body; a HEAD request gets the same headers, the length included, and no body. */
   private static void send(HttpExchange x, int status, byte[] b) throws IOException {
     if (x.getRequestMethod().equals("HEAD")) {
@@ -523,7 +534,7 @@ public final class Api implements AutoCloseable {
       String tag = tags.computeIfAbsent(f[0], k -> '"' + HexFormat.of().formatHex(sha256(b), 0, 12) + '"');
       x.getResponseHeaders().set("ETag", tag);
       x.getResponseHeaders().set("Cache-Control", "no-cache");
-      if (tag.equals(x.getRequestHeaders().getFirst("If-None-Match"))) { x.sendResponseHeaders(304, -1); return; }
+      if (names(x.getRequestHeaders().get("If-None-Match"), tag)) { x.sendResponseHeaders(304, -1); return; }
       x.getResponseHeaders().set("Content-Type", f[1]);
       x.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
       x.getResponseHeaders().set("Content-Security-Policy", CONSOLE_POLICY);

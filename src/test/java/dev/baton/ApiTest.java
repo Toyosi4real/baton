@@ -777,4 +777,11 @@ class ApiTest {
     assertEquals(StandardCharsets.UTF_8, Steps.charset("text/plain; charset=no-such-thing"));
     assertEquals(StandardCharsets.UTF_8, Steps.charset("text/html"));
   }
+
+  @Test void aConsoleFileIsNotSentAgainToABrowserThatHasIt() throws Exception {
+    String tag = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).build(), HttpResponse.BodyHandlers.ofString()).headers().firstValue("ETag").orElseThrow();
+    for (String has : new String[] {tag, "W/" + tag, "\"older\", " + tag, "*"})
+      assertEquals(304, http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("If-None-Match", has).build(), HttpResponse.BodyHandlers.ofString()).statusCode(), has);
+    assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("If-None-Match", "\"older\"").build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+  }
 }
