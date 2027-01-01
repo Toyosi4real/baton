@@ -102,9 +102,11 @@ function tip(target, build) {
     if (!tipEl) { tipEl = h('div', { class: 'tip' }); document.body.append(tipEl); }
     tipEl.replaceChildren(...build());
     tipEl.hidden = false;
+    tipEl.style.left = '0';   // measured where it has the whole width of the window
     const w = tipEl.offsetWidth;
     tipEl.style.left = `${Math.min(window.innerWidth - w - 8, Math.max(8, e.clientX - w / 2))}px`;
-    tipEl.style.top = `${e.clientY - tipEl.offsetHeight - 12}px`;
+    // Above the pointer, or under it when there is no room above.
+    tipEl.style.top = `${e.clientY - tipEl.offsetHeight - 12 < 8 ? e.clientY + 18 : e.clientY - tipEl.offsetHeight - 12}px`;
   });
   target.addEventListener('mouseleave', () => { if (tipEl) tipEl.hidden = true; });
 }
