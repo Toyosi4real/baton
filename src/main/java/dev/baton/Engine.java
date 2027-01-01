@@ -2292,7 +2292,7 @@ public final class Engine implements AutoCloseable {
       long now = now();
       final int minutes = 30;
       long[] completed = new long[minutes], failed = new long[minutes];
-      int running = 0, done = 0, fail = 0, cancelled = 0, retries = 0, undoing = 0, undone = 0, undoFailed = 0;
+      int running = 0, done = 0, fail = 0, cancelled = 0, retries = 0, undoing = 0, undone = 0, undoFailed = 0, waitingRuns = 0;
       List<Long> durations = new ArrayList<>();
       Map<String, long[]> perWf = new TreeMap<>();            // total, active, completed, failed
       Map<String, List<Long>> perWfDur = new HashMap<>();
@@ -2305,7 +2305,7 @@ public final class Engine implements AutoCloseable {
         long[] w = perWf.getOrDefault(r.def.name(), new long[4]);   // a deleted workflow's runs count in the totals only
         w[0]++;
         switch (r.status) {
-          case RUNNING -> { running++; w[1]++; }
+          case RUNNING -> { running++; w[1]++; if (waitingOnSignal(r)) waitingRuns++; }
           case COMPLETED -> {
             done++; w[2]++;
             durations.add(r.endedAt - r.startedAt);
@@ -2346,7 +2346,7 @@ public final class Engine implements AutoCloseable {
       ArrayNode failures = Json.arr();
       for (Run r : failedRuns.subList(0, Math.min(8, failedRuns.size()))) failures.add(summary(r));
       ObjectNode out = Json.obj().put("now", now).put("uptime_ms", now - openedAt).put("paused", paused);
-      out.putObject("totals").put("runs", all.size()).put("running", running).put("completed", done).put("failed", fail)
+      out.putObject("totals").put("runs", all.size()).put("running", running).put("waiting", waitingRuns).put("completed", done).put("failed", fail)
           .put("cancelled", cancelled).put("compensating", undoing).put("compensated", undone).put("compensation_failed", undoFailed).put("retries", retries)
           .put("p50_ms", percentile(durations, 0.5)).put("p95_ms", percentile(durations, 0.95));
       ObjectNode series = out.putObject("series").put("minutes", minutes);

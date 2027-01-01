@@ -210,7 +210,7 @@ public final class Api implements AutoCloseable {
     sb.append("# HELP baton_runs Runs the engine remembers, by status.\n# TYPE baton_runs gauge\n");
     for (String status : new String[] {"running", "completed", "failed", "cancelled", "compensating", "compensated", "compensation_failed"})
       sb.append("baton_runs{status=\"").append(status).append("\"} ").append(t.get(status).asLong()).append('\n');
-    gauge(sb, "baton_runs_waiting", "Runs held up by a signal that has not come.", st.get("waiting").size());
+    gauge(sb, "baton_runs_waiting", "Runs held up by a signal that has not come.", st.get("totals").get("waiting").asInt());
     sb.append("# HELP baton_workflow_runs Runs the engine remembers, by workflow and outcome.\n# TYPE baton_workflow_runs gauge\n");
     for (JsonNode w : st.get("workflows"))
       for (String state : new String[] {"active", "completed", "failed"})

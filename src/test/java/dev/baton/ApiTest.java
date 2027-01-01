@@ -795,4 +795,14 @@ class ApiTest {
     assertTrue(refused.headers().firstValue("Content-Encoding").isEmpty());
     assertTrue(!refused.headers().firstValue("ETag").equals(packed.headers().firstValue("ETag")));
   }
+
+  @Test void aRunThatWaitsForTwoSignalsIsOneRunInTheMetrics() throws Exception {
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}},{\"id\":\"b\",\"type\":\"wait\",\"params\":{\"signal\":\"ok\"}}]}");
+    post("/api/workflows/w/runs", "{}");
+    HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/metrics")).header("Authorization", "Bearer s3cret").build();
+    String text = "";
+    for (int i = 0; i < 500 && !text.contains("\nbaton_runs_waiting 1\n"); i++) { text = http.send(req, HttpResponse.BodyHandlers.ofString()).body(); Thread.sleep(5); }
+    assertEquals(2, engine.waiting().size());
+    assertTrue(text.contains("\nbaton_runs_waiting 1\n"), text);
+  }
 }
