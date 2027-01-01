@@ -3,11 +3,13 @@ package dev.baton;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,6 +17,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** The kinds of work a step can do. "sleep" and "wait" are handled by the engine itself. */
 public final class Steps {
@@ -122,6 +125,31 @@ public final class Steps {
      */
     static Duration patience(Ctx ctx) { return ctx.timeoutMs() > 0 ? Duration.ofMillis(ctx.timeoutMs()) : Duration.ofSeconds(30); }
 
+    Duration usual = Duration.ofSeconds(30);   // not final, so a test need not wait that long
+
+    /**
+     * Reads an answer, up to just past the limit, in the time that is left. The request's own time limit may end when
+     * the headers have come (it depends on the Java version), and a server can go quiet after sending them.
+     */
+    private static byte[] read(InputStream in, Duration left) throws IOException {
+      AtomicBoolean late = new AtomicBoolean();
+      Thread watch = Thread.ofVirtual().start(() -> {
+        try { Thread.sleep(left.isNegative() ? Duration.ZERO : left); } catch (InterruptedException e) { return; }
+        late.set(true);
+        try { in.close(); } catch (IOException e) { /* the reader is let go either way */ }
+      });
+      try (in) {
+        byte[] bytes = in.readNBytes(MAX_BODY + 1);
+        // Closed under its reader, the stream can end as if that were all of it.
+        if (late.get()) throw new HttpTimeoutException("the answer stalled");
+        return bytes;
+      } catch (IOException e) {
+        throw late.get() ? new HttpTimeoutException("the answer stalled") : e;
+      } finally {
+        watch.interrupt();
+      }
+    }
+
     @Override public JsonNode run(Ctx ctx) throws Exception {
       JsonNode p = ctx.params();
       URI uri;
@@ -132,7 +160,9 @@ public final class Steps {
         if (uri.getHost() == null) throw new IllegalArgumentException();
       } catch (IllegalArgumentException e) { throw new Fatal("'" + p.path("url").asText() + "' is not an http or https URL"); }
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
-      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(patience(ctx))
+      Duration patience = ctx.timeoutMs() > 0 ? patience(ctx) : usual;
+      long began = System.nanoTime();
+      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(patience)
           .header("Idempotency-Key", ctx.idempotencyKey());
       JsonNode body = p.get("body");
       boolean hasBody = body != null && !body.isNull();
@@ -143,8 +173,7 @@ public final class Steps {
                                : HttpRequest.BodyPublishers.noBody());
       // Read as a stream and stop just past the limit, so a huge or endless response cannot fill the memory.
       HttpResponse<InputStream> res = client.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
-      byte[] bytes;
-      try (InputStream in = res.body()) { bytes = in.readNBytes(MAX_BODY + 1); }
+      byte[] bytes = read(res.body(), patience.minusNanos(System.nanoTime() - began));
       int code = res.statusCode();
       String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
       if (code == 408 || code == 429 || code >= 500) {

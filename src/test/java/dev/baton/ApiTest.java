@@ -681,4 +681,28 @@ class ApiTest {
     assertTrue(r.body().contains("the request body is not UTF-8 text"), r.body());
     assertEquals(201, post("/api/workflows/w/runs", "{\"input\":{\"name\":\"Zoë\"}}").status());
   }
+
+  @Test void anHttpStepGivesUpOnAnAnswerThatBeginsAndThenStalls() throws Exception {
+    HttpServer stalling = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    java.util.concurrent.CountDownLatch over = new java.util.concurrent.CountDownLatch(1);
+    stalling.setExecutor(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor());
+    stalling.createContext("/", x -> {
+      x.sendResponseHeaders(200, 1000);
+      x.getResponseBody().write("the first part".getBytes(StandardCharsets.UTF_8));
+      x.getResponseBody().flush();
+      try { over.await(); } catch (InterruptedException e) { /* the test is over */ }
+      x.close();
+    });
+    stalling.start();
+    try {
+      Steps.Http step = new Steps.Http();
+      step.usual = java.time.Duration.ofMillis(300);
+      JsonNode params = Json.obj().put("url", "http://127.0.0.1:" + stalling.getAddress().getPort() + "/");
+      org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5), () ->
+          org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> step.run(new Steps.Ctx("run_x", "call", 1, params))));
+    } finally {
+      over.countDown();
+      stalling.stop(0);
+    }
+  }
 }
