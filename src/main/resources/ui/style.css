@@ -248,6 +248,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .kv { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 7px 12px; font-size: 12.5px; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .section-label { font-size: 11.5px; font-weight: 600; color: var(--muted); margin: 16px 0 7px; }
+.section-label.with-copy { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.btn.copy { height: 22px; padding: 0 7px; font-size: 11.5px; margin: -4px -6px -4px 0; }
 pre.json { margin: 0; padding: 11px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; font: 12px/1.55 var(--mono); overflow: auto; max-height: 260px; white-space: pre; }
 pre.json .k { color: var(--accent); } pre.json .s { color: var(--completed); } pre.json .n { color: var(--waiting); } pre.json .b { color: var(--running); }
 .err { padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--failed) 11%, transparent); border: 1px solid color-mix(in srgb, var(--failed) 35%, transparent); font-size: 12.5px; overflow-wrap: anywhere; }

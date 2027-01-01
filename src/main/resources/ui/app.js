@@ -91,6 +91,13 @@ function jsonView(value) {
   return pre;
 }
 
+/** A heading over JSON with a button that copies the whole of it, which the box under it may not show. */
+const copyButton = (value, name) => h('button', { class: 'btn ghost small copy', type: 'button', 'data-focus': `copy-${name}`, 'aria-label': `Copy ${name}`, onclick: async () => {
+  try { await navigator.clipboard.writeText(JSON.stringify(value, null, 2)); toast(`Copied ${name}`); }
+  catch { toast('The browser did not allow copying; select the text instead.', true); }
+} }, 'Copy');
+const labelled = (label, value, name) => [h('div', { class: 'section-label with-copy' }, label, copyButton(value, name)), jsonView(value)];
+
 function toast(message, bad) {
   const t = h('div', { class: `toast${bad ? ' bad' : ''}` }, message);
   $('#toasts').append(t);
@@ -620,7 +627,7 @@ const RunPage = {
       h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'History'), h('span', { class: 'sub' }, `${plural(r.history.length, 'event')}, newest first`)), history));
 
     const side = h('div', { class: 'stack side' }, this.inspector(r, sel),
-      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Run input')), h('div', { class: 'card-body' }, jsonView(r.input))));
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Run input'), copyButton(r.input, 'the run input')), h('div', { class: 'card-body' }, jsonView(r.input))));
 
     const hadFocus = this.form && this.form.el.contains(document.activeElement) ? document.activeElement : null;
     const scroll = root.querySelector('.history') ? root.querySelector('.history').scrollTop : 0;
@@ -671,8 +678,8 @@ const RunPage = {
         x.undo_state && this.undoPanel(r, x),
         x.attempts.length > 1 && [h('div', { class: 'section-label' }, 'Attempts'),
           h('div', { class: 'attempts' }, x.attempts.map((a) => h('div', { class: 'attempt' }, h('span', { class: 'n' }, `#${a.n}`), h('span', { class: 'm' }, a.error || (a.end ? 'succeeded' : 'in progress')), h('span', { class: 'muted' }, dur((a.end || r.now) - a.start)))))],
-        x.resolved_params !== undefined && Object.keys(x.resolved_params || {}).length > 0 && [h('div', { class: 'section-label' }, 'Parameters, as this run filled them in'), jsonView(x.resolved_params)],
-        x.output !== undefined && [h('div', { class: 'section-label' }, 'Output'), jsonView(x.output)],
+        x.resolved_params !== undefined && Object.keys(x.resolved_params || {}).length > 0 && labelled('Parameters, as this run filled them in', x.resolved_params, 'the parameters'),
+        x.output !== undefined && labelled('Output', x.output, 'the output'),
         !x.undo_state && this.undoPanel(r, x),
         x.status === 'PENDING' && h('p', { class: 'muted', style: 'margin:14px 0 0' }, 'This step has not started. It runs once the steps before it finish.'),
         x.status === 'SKIPPED' && h('p', { class: 'muted', style: 'margin:14px 0 0' }, 'Skipped because its condition was false. Steps after it still run.')));
@@ -708,8 +715,8 @@ RunPage.undoPanel = function (r, x) {
     u.status === 'PENDING' && h('p', { class: 'muted' }, r.status === 'COMPENSATING' ? 'Its turn comes when the undos before it have finished.' : 'Not undone: an undo before it did not finish, so this step is still in place.'),
     u.attempts.length > 1 && [h('div', { class: 'section-label' }, 'Undo attempts'),
       h('div', { class: 'attempts' }, u.attempts.map((a) => h('div', { class: 'attempt' }, h('span', { class: 'n' }, `#${a.n}`), h('span', { class: 'm' }, a.error || (a.end ? 'succeeded' : 'in progress')), h('span', { class: 'muted' }, dur((a.end || r.now) - a.start)))))],
-    u.resolved_params !== undefined && Object.keys(u.resolved_params || {}).length > 0 && [h('div', { class: 'section-label' }, 'Undo parameters, as this run filled them in'), jsonView(u.resolved_params)],
-    u.output !== undefined && [h('div', { class: 'section-label' }, 'What the undo returned'), jsonView(u.output)]);
+    u.resolved_params !== undefined && Object.keys(u.resolved_params || {}).length > 0 && labelled('Undo parameters, as this run filled them in', u.resolved_params, 'the undo parameters'),
+    u.output !== undefined && labelled('What the undo returned', u.output, 'what the undo returned'));
 };
 
 // ---------------------------------------------------------------- workflows
