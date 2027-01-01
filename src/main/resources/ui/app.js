@@ -74,7 +74,7 @@ const undoGlyph = (size) => s('svg', { class: 'undo-glyph', viewBox: '0 0 12 12'
 const undoIcon = (attrs = {}) => s('path', { d: 'M4.2 2.2 1.6 4.8l2.6 2.6M1.9 4.8h5.2a3.1 3.1 0 0 1 0 6.2H4.6', fill: 'none', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', ...attrs });
 
 /** Said wherever work is being held back because an administrator paused the engine. */
-const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}, 'The engine is paused. '), `Nothing new starts until it is resumed. ${rest} `, h('a', { class: 'inline', href: '#/admin' }, 'Open Admin'));
+const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}, 'The engine is paused. '), `Nothing new starts until it is resumed. ${rest} `, can('admin') && h('a', { class: 'inline', href: '#/admin' }, 'Open Admin'));
 
 /** Said while the journal cannot be written: nothing on the page can change until it can. */
 const journalBanner = (why) => h('div', { class: 'banner s-FAILED', role: 'alert' }, h('b', {}, 'The journal cannot be written. '), `${why}. No run moves on and every change is refused, so that nothing is done that is not recorded. The engine carries on by itself once there is room or the disk answers again.`);
@@ -142,7 +142,7 @@ function tip(target, build) {
 
 // ---------------------------------------------------------------- talking to the engine
 
-const state = { key: sessionStorage.getItem('baton-key') || '', meta: null, page: null, visit: 0, selected: null, drafts: {} };
+const state = { key: sessionStorage.getItem('baton-key') || '', role: null, meta: null, page: null, visit: 0, selected: null, drafts: {} };
 
 async function api(path, opts = {}) {
   const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}) };
@@ -154,6 +154,20 @@ async function api(path, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `the engine answered ${res.status}`);
   return data;
+}
+
+const ROLES = ['read', 'operate', 'admin'];
+/** Whether the key this console is signed in with may do what takes this role. The server decides; this is only so that no button is shown that it would refuse. */
+const can = (role) => !state.role || ROLES.indexOf(state.role) >= ROLES.indexOf(role);
+
+/** Asks what this console may do, and shows it: no Admin page to who cannot open it, and a word beside the theme button. */
+async function learnRole() {
+  state.role = (await api('/me')).role;
+  document.querySelector('#nav a[data-r="admin"]').hidden = !can('admin');
+  const badge = $('#role-badge');
+  badge.hidden = can('admin');
+  badge.textContent = state.role === 'read' ? 'Read only' : 'Operator';
+  badge.title = state.role === 'read' ? 'This key can look at everything but the Admin page, and change nothing' : 'This key can start and steer runs, but not change workflows or open the Admin page';
 }
 
 /** As api(), for what a page is drawn from. The answer to a page the reader has since left is thrown away, not drawn over the one they are on. */
@@ -186,6 +200,7 @@ async function listen() {
       const res = await fetch('/api/events', { signal: dead.signal, headers: state.key ? { Authorization: `Bearer ${state.key}` } : {} });
       if (!res.ok || !res.body) throw new Error('no stream');
       setLive(true);
+      if (!state.role) learnRole().then(() => refresh(0)).catch(() => {});   // the engine could not be reached when the page was opened
       const reader = res.body.getReader();
       while (true) {
         const { done, value } = await reader.read();
@@ -363,7 +378,7 @@ const Overview = {
     $('#wait-count').replaceChildren(d.waiting_count > 6 ? h('a', { class: 'inline', href: '#/runs?status=waiting', 'data-focus': 'all-waiting' }, `See all ${num(d.waiting_count)}`) : d.waiting_count ? `${d.waiting_count} open` : '');
     $('#waiting').replaceChildren(...(d.waiting.length ? d.waiting.slice(0, 6).map((w) => h('div', { class: 'row' },
       h('a', { class: 'grow', href: `#/runs/${w.run}` }, h('div', { class: 't' }, `${w.workflow} · ${w.step}`), h('div', { class: 's' }, `${inputSummary(w.input) || w.run} · waiting ${dur(d.now - w.since)}`)),
-      h('div', { class: 'actions' }, w.signal === 'approve'
+      can('operate') && h('div', { class: 'actions' }, w.signal === 'approve'
         ? [h('button', { class: 'btn small primary', type: 'button', 'data-focus': `approve-${w.run}-${w.step}`, onclick: () => act(() => api(`/runs/${w.run}/signal`, { method: 'POST', body: { name: 'approve', payload: { approved: true, by: 'console' } } }), 'Approved') }, 'Approve'),
            h('button', { class: 'btn small', type: 'button', 'data-focus': `reject-${w.run}-${w.step}`, onclick: () => act(() => api(`/runs/${w.run}/signal`, { method: 'POST', body: { name: 'approve', payload: { approved: false, by: 'console' } } }), 'Rejected') }, 'Reject')]
         : h('a', { class: 'btn small', href: `#/runs/${w.run}` }, `Send '${w.signal}'`))))
@@ -374,7 +389,7 @@ const Overview = {
       const stuckUndo = r.status === 'COMPENSATION_FAILED', why = stuckUndo ? r.compensation.error : r.error;
       return h('div', { class: 'row' },
         h('a', { class: 'grow', href: `#/runs/${r.id}` }, h('div', { class: 't' }, r.workflow, stuckUndo && h('span', { class: 'tag bad' }, 'Undo failed')), h('div', { class: 's', title: why }, `${why || 'failed'} · ${ago(r.ended_at, d.now)}`)),
-        h('div', { class: 'actions' }, stuckUndo
+        can('operate') && h('div', { class: 'actions' }, stuckUndo
           ? h('button', { class: 'btn small', type: 'button', 'data-focus': `again-${r.id}`, onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Undoing again from where it stopped') }, 'Resume undo')
           : h('button', { class: 'btn small', type: 'button', 'data-focus': `again-${r.id}`, onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry')));
     })
@@ -574,7 +589,7 @@ const RunPage = {
         h('span', {}, h('b', {}, `${r.steps_done}/${r.steps_total}`), ' steps'),
         r.deadline && h('span', { title: `The workflow gives a run ${dur(r.timeout_ms)}` }, 'Must finish in ', h('b', {}, dur(Math.max(0, r.deadline - r.now)))),
         r.key && h('span', {}, 'Key ', h('b', { class: 'mono' }, r.key))),
-      h('div', { class: 'actions' },
+      can('operate') && h('div', { class: 'actions' },
         !inProgress(r) && !r.workflow_deleted && h('a', { class: 'btn', href: `#/workflows/${r.workflow}?input_of=${r.id}`, title: 'Opens the start form with this run\'s input filled in' }, 'Start another like it'),
         r.status === 'FAILED' && h('button', { class: 'btn primary', type: 'button', 'data-focus': 'run-retry', onclick: () => act(() => api(`/runs/${r.id}/retry`, { method: 'POST' }), 'Retrying from the failed step') }, 'Retry from failed step'),
         (r.status === 'FAILED' || r.status === 'CANCELLED') && r.can_undo && h('button', { class: 'btn', type: 'button', 'data-focus': 'run-undo', onclick: () => act(() => api(`/runs/${r.id}/compensate`, { method: 'POST' }), 'Undoing the completed steps') }, undoGlyph(13), 'Undo completed steps'),
@@ -588,11 +603,11 @@ const RunPage = {
     const still = c ? c.order.filter((id) => stepOf(steps, id).undo_state.status !== 'COMPLETED') : [];
     const banner = r.status === 'COMPENSATING' ? h('div', { class: 'banner s-COMPENSATING' }, h('b', {}, 'Undoing. '), `${cause}. Its completed steps are being undone, newest first: ${c.done} of ${c.total} done.`)
       : r.status === 'COMPENSATED' ? h('div', { class: 'banner s-COMPENSATED' }, h('b', {}, 'Undone. '), `${cause}. ${c.total === 1 ? `The step it had completed was undone: ${c.order[0]}.` : `What it had completed was undone, newest first: ${list(c.order)}.`}`)
-      : r.status === 'COMPENSATION_FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Undo failed. '), `${c.error.replace(/^t/, 'T')}. Still in place: ${still.length > 12 ? `${still.slice(0, 10).join(', ')} and ${still.length - 10} more` : still.join(', ')}. Resume to carry on from where it stopped.`, h('div', { class: 'why' }, `The run stopped because: ${cause.replace(/^[ST]/, (m) => m.toLowerCase())}.`))
-      : r.status === 'FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Failed. '), r.error, r.can_undo && h('div', { class: 'why' }, 'Its completed steps have not been undone. Retry to carry on from the failure, or undo them.'))
+      : r.status === 'COMPENSATION_FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Undo failed. '), `${c.error.replace(/^t/, 'T')}. Still in place: ${still.length > 12 ? `${still.slice(0, 10).join(', ')} and ${still.length - 10} more` : still.join(', ')}.${can('operate') ? ' Resume to carry on from where it stopped.' : ''}`, h('div', { class: 'why' }, `The run stopped because: ${cause.replace(/^[ST]/, (m) => m.toLowerCase())}.`))
+      : r.status === 'FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Failed. '), r.error, r.can_undo && h('div', { class: 'why' }, `Its completed steps have not been undone.${can('operate') ? ' Retry to carry on from the failure, or undo them.' : ''}`))
       : r.waiting_for ? h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Paused. '), (() => {
         const asks = steps.filter((x) => x.status === 'WAITING' && x.wait_kind === 'signal');
-        return [`Waiting for ${asks.length === 1 ? 'the signal' : 'the signals'} `, asks.map((x, i) => [i > 0 && (i === asks.length - 1 ? ' and ' : ', '), h('button', { class: 'pick inline', type: 'button', 'data-focus': `ask-${x.id}`, onclick: () => this.select(x.id) }, `'${x.signal}'`)]), '. Choose ', asks.length === 1 ? 'it' : 'one', ' to send it from the step panel.'];
+        return [`Waiting for ${asks.length === 1 ? 'the signal' : 'the signals'} `, asks.map((x, i) => [i > 0 && (i === asks.length - 1 ? ' and ' : ', '), h('button', { class: 'pick inline', type: 'button', 'data-focus': `ask-${x.id}`, onclick: () => this.select(x.id) }, `'${x.signal}'`)]), can('operate') ? ['. Choose ', asks.length === 1 ? 'it' : 'one', ' to send it from the step panel.'] : '.'];
       })()) : null;
 
     // The name in a row is a button, for the keyboard; pressing it is a click, which the row around it answers.
@@ -670,7 +685,7 @@ const RunPage = {
     if (hadFocus && hadFocus.isConnected) hadFocus.focus();
   },
   inspector(r, x) {
-    const waitingSignal = x.status === 'WAITING' && x.wait_kind === 'signal';
+    const waitingSignal = x.status === 'WAITING' && x.wait_kind === 'signal' && can('operate');
     const draftKey = `${r.id}/${x.id}`;
     if (waitingSignal && state.drafts[draftKey] == null) state.drafts[draftKey] = x.signal === 'approve' ? '{\n  "approved": true,\n  "by": "console"\n}' : '{}';
     const send = (text) => act(async () => {
@@ -749,7 +764,7 @@ RunPage.undoPanel = function (r, x) {
     const done = x.status === 'COMPLETED', live = inProgress(r);
     const [tag, text] = done && r.status === 'COMPLETED' ? ['Not needed', 'The run completed, so this step was kept.']
       : done && live ? ['Ready', `If the run fails or is cancelled, this step is reversed with a ${x.undo.type} action.`]
-      : done ? ['Not undone', 'The run stopped without undoing its steps, so this one is still in place. "Undo completed steps" reverses it.']
+      : done ? ['Not undone', `The run stopped without undoing its steps, so this one is still in place.${can('operate') ? ' "Undo completed steps" reverses it.' : ''}`]
       : live ? ['Ready', `Once this step completes, a later failure or cancel reverses it with a ${x.undo.type} action.`]
       : ['Not needed', 'Only a step that completed is undone; this one did not.'];
     return h('div', { class: 'undo-box' },
@@ -777,9 +792,9 @@ RunPage.undoPanel = function (r, x) {
 
 const Workflows = {
   mount(main) {
-    main.replaceChildren(
+    put(main,
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Workflows'), h('p', {}, 'A workflow is a set of steps and the order they depend on each other. Saving a change makes a new version; runs in progress keep theirs.')),
-        h('a', { class: 'btn primary', href: '#/workflows/new' }, 'New workflow')),
+        can('admin') && h('a', { class: 'btn primary', href: '#/workflows/new' }, 'New workflow')),
       h('div', { class: 'wf-grid', id: 'wfs' }));
   },
   fail(e) { if (!$('#wfs').hasChildNodes()) $('#wfs').replaceChildren(h('div', { class: 'card empty', style: 'grid-column:1/-1' }, h('b', {}, 'The workflows could not be listed'), e.message)); },
@@ -790,7 +805,7 @@ const Workflows = {
       h('p', {}, w.description || 'No description.'),
       h('div', { class: 'chips' }, w.steps.slice(0, 7).map((x) => h('span', {}, x.id)), w.steps.length > 7 && h('span', {}, `+${w.steps.length - 7}`)),
       h('div', { class: 'foot' }, h('span', {}, h('b', {}, w.steps.length), w.steps.length === 1 ? ' step' : ' steps'), h('span', {}, h('b', {}, num(w.runs)), w.runs === 1 ? ' run' : ' runs'), w.compensation && h('span', { title: 'Steps that are undone if a run fails or is cancelled' }, h('b', {}, w.steps.filter(canUndo).length), ' with undo'), w.active > 0 && h('span', {}, h('span', { class: 'dot s-RUNNING', style: 'margin-right:6px' }), h('b', {}, w.active), ' active'))))
-      : [h('div', { class: 'card empty', style: 'grid-column:1/-1' }, h('b', {}, 'No workflows yet'), 'Create one to start running it.')]));
+      : [h('div', { class: 'card empty', style: 'grid-column:1/-1' }, h('b', {}, 'No workflows yet'), can('admin') ? 'Create one to start running it.' : 'They appear here once someone with an admin key has saved one.')]));
   },
 };
 
@@ -826,8 +841,8 @@ const WorkflowPage = {
     put($('#wf'),
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, w.name, ' ', h('span', { class: 'badge', style: 'vertical-align:middle' }, `v${w.version}`)), h('p', {}, w.description || '')),
         h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, pick, h('a', { class: 'btn', href: `#/runs?workflow=${w.name}` }, 'See its runs'),
-          h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}${old ? `&version=${w.version}` : ''}` }, old ? `Bring back as version ${w.latest_version + 1}` : 'Edit as new version'),
-          !old && h('button', { class: 'btn danger', type: 'button', onclick: () => ask({
+          can('admin') && h('a', { class: 'btn', href: `#/workflows/new?from=${w.name}${old ? `&version=${w.version}` : ''}` }, old ? `Bring back as version ${w.latest_version + 1}` : 'Edit as new version'),
+          !old && can('admin') && h('button', { class: 'btn danger', type: 'button', onclick: () => ask({
             title: `Delete ${w.name}?`,
             body: h('p', {}, `No run of it can be started any more${w.versions > 1 ? `, and all ${w.versions} versions go` : ''}. Runs that have finished are kept, and can still be read, retried and undone. While a run of it is in progress it cannot be deleted.`),
             confirm: 'Delete workflow', danger: true,
@@ -841,7 +856,7 @@ const WorkflowPage = {
                 ? 'A run that fails or is cancelled stops as it is; a person then retries it or asks for its completed steps to be undone.'
                 : 'When a run fails for good or is cancelled, the ones that completed are undone, newest first.'))),
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Definition')), h('div', { class: 'card-body' }, fill(jsonView(w.definition), { style: 'max-height:520px' }, [])))),
-        !old && h('div', { class: 'stack side' },
+        !old && can('operate') && h('div', { class: 'stack side' },
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Start a run')),
             h('div', { class: 'card-body', style: 'display:grid;gap:12px' },
               like && h('p', { class: 'hint', style: 'margin:0' }, 'Filled in with the input of ', h('a', { class: 'inline mono', href: `#/runs/${like.id}` }, like.id), like.key && `, which was started with the key ${like.key}. A new run needs a key of its own, or none`, '.'),
@@ -974,7 +989,10 @@ const Admin = {
             h('div', { class: 'list', id: 'keys' }),
             h('form', { class: 'card-body admin-form key-form', onsubmit: (e) => { e.preventDefault(); this.createKey(); } },
               h('label', { class: 'field' }, 'New key', h('input', { type: 'text', id: 'key-name', maxlength: 60, placeholder: 'Who or what will use it, e.g. deploy pipeline', autocomplete: 'off' })),
-              h('button', { class: 'btn primary', type: 'submit' }, 'Create key'))))));
+              h('label', { class: 'field' }, 'It may', h('select', { id: 'key-role' },
+                h('option', { value: 'read' }, 'Read'), h('option', { value: 'operate' }, 'Operate'), h('option', { value: 'admin', selected: true }, 'Admin'))),
+              h('button', { class: 'btn primary', type: 'submit' }, 'Create key')),
+            h('p', { class: 'hint key-hint' }, 'Read sees workflows and runs. Operate also starts, signals, cancels, retries and undoes runs. Admin also changes workflows and uses this page.')))));
     clearInterval(this.tick);
     this.tick = setInterval(() => refresh(600), 2000);
   },
@@ -983,6 +1001,7 @@ const Admin = {
 
   async update() {
     const d = await load('/admin');
+    if (!this.data) $('#key-role').value = d.access.key_required ? 'read' : 'admin';   // the first key has to be an admin one; after it, the least is offered
     this.data = d;
     put($('#admin-note'), d.storage.journal_error && journalBanner(d.storage.journal_error));
     this.drawEngine(d);
@@ -1160,7 +1179,7 @@ const Admin = {
     const a = d.access;
     $('#key-state').replaceChildren(h('span', { class: `badge${a.key_required ? ' accent' : ''}` }, a.key_required ? 'Key required' : 'Open'));
     $('#keys').replaceChildren(...(d.keys.length ? d.keys.map((k) => h('div', { class: 'row' },
-      h('div', { class: 'grow' }, h('div', { class: 't' }, k.name, a.you === k.name && h('span', { class: 'tag' }, 'This console')),
+      h('div', { class: 'grow' }, h('div', { class: 't' }, k.name, h('span', { class: 'tag' }, k.role === 'read' ? 'Read' : k.role === 'operate' ? 'Operate' : 'Admin'), a.you === k.name && h('span', { class: 'tag' }, 'This console')),
         h('div', { class: 's' }, h('span', { class: 'mono' }, `${k.prefix}…`), ` · made ${ago(k.created_at, d.now)} by ${k.created_by}`)),
       h('div', { class: 'actions' }, h('button', { class: 'btn small danger', type: 'button', 'data-focus': `revoke-${k.id}`, onclick: () => this.revoke(k) }, 'Revoke…'))))
       : [h('div', { class: 'empty small' }, h('b', {}, a.start_up_key ? 'No access keys' : 'The API is open'),
@@ -1169,12 +1188,13 @@ const Admin = {
   },
 
   async createKey() {
-    const input = $('#key-name'), name = input.value.trim(), d = this.data;
+    const input = $('#key-name'), name = input.value.trim(), role = $('#key-role').value, d = this.data;
     if (!name) { toast('Give the key a name first: who or what will use it.', true); input.focus(); return; }
     let made;
-    try { made = await api('/admin/keys', { method: 'POST', body: { name } }); }
+    try { made = await api('/admin/keys', { method: 'POST', body: { name, role } }); }
     catch (e) { if (e.message !== 'key needed') toast(e.message, true); return; }
     input.value = '';
+    $('#key-role').value = 'read';
     // The first key closes the API, this console included, so the console starts using it straight away.
     const first = d && !d.access.key_required;
     if (first) { state.key = made.key; sessionStorage.setItem('baton-key', made.key); }
@@ -1182,7 +1202,7 @@ const Admin = {
       try { await navigator.clipboard.writeText(made.key); copy.textContent = 'Copied'; } catch { copy.textContent = 'Select it and copy'; }
     } }, 'Copy');
     ask({
-      title: `Key for ${made.name}`,
+      title: `${made.role === 'read' ? 'Read key' : made.role === 'operate' ? 'Operate key' : 'Admin key'} for ${made.name}`,
       body: [
         h('p', {}, 'Copy it now. It is not stored anywhere and cannot be shown again; only its fingerprint is kept.'),
         h('div', { class: 'secret' }, h('code', { id: 'new-key' }, made.key), copy),
@@ -1203,16 +1223,31 @@ const Admin = {
 
 // ---------------------------------------------------------------- shell
 
+/** In place of a page that this console's key may not open. */
+const Refused = {
+  mount(main) {
+    main.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This page needs an admin key'),
+      `The key this console is signed in with has the role ${state.role}.`,
+      h('div', { style: 'margin-top:14px' }, h('button', { class: 'btn', type: 'button', onclick: () => showGate(false) }, 'Use another key')))));
+  },
+};
+
 function showGate(wrong) {
   if (state.page && state.page.unmount) state.page.unmount();
   state.page = null;
   state.visit++;
   const input = h('input', { type: 'password', placeholder: 'Key', autocomplete: 'off', 'aria-label': 'Key' });
-  const go = (e) => { e.preventDefault(); state.key = input.value; sessionStorage.setItem('baton-key', state.key); route(); };
+  const go = async (e) => { e.preventDefault(); state.key = input.value; sessionStorage.setItem('baton-key', state.key); await enter(); };
   $('#main').replaceChildren(h('form', { class: 'card gate', onsubmit: go },
     h('h1', {}, 'This engine needs a key'), h('p', { class: 'muted', style: 'margin:0' }, 'Enter an access key made on the Admin page, or the value the server was started with (--key). It is kept for this browser tab only.'),
     wrong && state.key ? h('div', { class: 'err' }, 'That key was not accepted.') : null, input, h('button', { class: 'btn primary', type: 'submit' }, 'Continue')));
   input.focus();
+}
+
+/** Opens the page in the address as far as this console's key allows; asks for a key if it is not accepted. */
+async function enter() {
+  try { await learnRole(); } catch (e) { if (e.message === 'key needed') return; }
+  route();
 }
 
 function route() {
@@ -1223,6 +1258,7 @@ function route() {
   if (parts[0] === 'runs') { page = parts[1] ? RunPage : Runs; arg = parts[1]; }
   else if (parts[0] === 'workflows') { page = parts[1] === 'new' ? Editor : parts[1] ? WorkflowPage : Workflows; arg = parts[1]; }
   else if (parts[0] === 'admin') page = Admin;
+  if ((page === Admin || page === Editor) && !can('admin')) page = Refused;
   if (state.page && state.page.unmount) state.page.unmount();
   document.querySelectorAll('#nav a').forEach((a) => {
     const on = a.dataset.r === (parts[0] || 'overview');
@@ -1255,6 +1291,6 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
     state.meta = await (await fetch('/api/meta')).json();
     $('#demo-badge').hidden = !state.meta.demo;
   } catch { /* the stream below keeps trying */ }
-  if (state.meta && state.meta.needs_key && !state.key) showGate(false); else route();
+  if (state.meta && state.meta.needs_key && !state.key) showGate(false); else await enter();
   listen();
 })();
