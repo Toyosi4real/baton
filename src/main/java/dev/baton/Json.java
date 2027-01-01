@@ -8,7 +8,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.regex.Matcher;
@@ -18,7 +20,14 @@ import java.util.regex.Pattern;
 public final class Json {
   private Json() {}
 
-  public static final ObjectMapper M = new ObjectMapper();
+  /**
+   * Decimals are kept as they were written. Read into a double, 123456789012345678.91 would reach the next step as
+   * another number, and 1e999 as the text "Infinity".
+   */
+  public static final ObjectMapper M = JsonMapper.builder()
+      .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+      .disable(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES)
+      .build();
 
   /** For text a person or a client wrote: whatever plain reading would drop quietly is an error here. */
   private static final ObjectReader STRICT = M.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)

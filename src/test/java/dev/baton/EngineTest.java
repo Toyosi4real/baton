@@ -832,4 +832,19 @@ class EngineTest {
       assertEquals("https://status.example/health", e.workflow("uptime-probe").get("example_input").get("url").asText());
     }
   }
+
+  @Test void aDecimalReachesTheNextStepExactlyAsItWasGiven() throws Exception {
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","steps":[{"id":"a","type":"transform","params":{"output":{"n":"{{input.n}}","text":"total {{input.price}}"}}},
+            {"id":"b","type":"transform","needs":["a"],"when":"steps.a.output.n > 1.5 && input.price == 1.1","params":{"output":"{{steps.a.output}}"}}]}"""));
+      String id = start(e, "w", "{\"n\":123456789012345678.91,\"price\":1.10}");
+      await(e, id, "COMPLETED");
+    }
+    try (Engine e = new Engine(dir, 8, 100, null)) {   // and as it was after it has been through the journal
+      JsonNode out = step(e.run(e.listRuns(null, null, null, 1).get("runs").get(0).get("id").asText()), "b").get("output");
+      assertEquals("{\"n\":123456789012345678.91,\"text\":\"total 1.10\"}", Json.text(out));
+    }
+    assertEquals("[1E+999]", Json.text(Json.parse("[1e999]")));
+  }
 }
