@@ -119,6 +119,7 @@ tr:last-child td { border-bottom: 0; }
 tbody tr.link { cursor: pointer; transition: background .12s; }
 tbody tr.link:hover { background: var(--surface-2); }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td .clip { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; min-width: 100px; max-width: 320px; }
 .table-wrap { overflow-x: auto; }
 .segs { display: flex; gap: 2px; width: 132px; }
 .segs i { flex: 1; height: 6px; border-radius: 3px; background: var(--c, var(--idle)); opacity: .9; }

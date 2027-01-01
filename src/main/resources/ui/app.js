@@ -452,10 +452,10 @@ const Runs = {
           h('td', { class: 'mono' }, h('a', { href: `#/runs/${r.id}` }, r.id)),
           h('td', {}, r.workflow, h('span', { class: 'muted' }, ` v${r.version}`)),
           h('td', { class: 'hide-s' }, h('div', { class: 'segs', title: `${r.steps_done} of ${r.steps_total} steps done` }, r.progress.map((p, i) => h('i', { class: undoSeg(r, i) || `s-${p}` })))),
-          h('td', { class: 'hide-s dim' }, r.status === 'RUNNING' ? r.active.join(', ') || '-' : r.status === 'FAILED' ? h('span', { title: r.error }, (r.error || '').replace(/^step '([^']+)' failed: /, '$1: ').slice(0, 44))
+          h('td', { class: 'hide-s dim' }, r.status === 'RUNNING' ? r.active.join(', ') || '-' : r.status === 'FAILED' ? h('span', { class: 'clip', title: r.error }, (r.error || '').replace(/^step '([^']+)' failed: /, '$1: '))
             : r.status === 'COMPENSATING' ? `undoing ${r.compensation.current || ''}` : r.status === 'COMPENSATED' ? h('span', { title: r.error }, `${r.compensation.total} ${r.compensation.total === 1 ? 'step' : 'steps'} undone`)
-            : r.status === 'COMPENSATION_FAILED' ? h('span', { title: r.compensation.error }, (r.compensation.error || '').replace(/^the undo of step '([^']+)' failed: /, 'undo of $1: ').slice(0, 44)) : '-'),
-          h('td', { class: 'num hide-s muted' }, ago(r.started_at, d.now)),
+            : r.status === 'COMPENSATION_FAILED' ? h('span', { class: 'clip', title: r.compensation.error }, (r.compensation.error || '').replace(/^the undo of step '([^']+)' failed: /, 'undo of $1: ')) : '-'),
+          h('td', { class: 'num hide-s muted', style: 'white-space:nowrap' }, ago(r.started_at, d.now)),
           h('td', { class: 'num mono' }, dur(r.duration_ms)))))));
     }
     const paged = d.matched > d.runs.length, from = this.offset + 1, to = this.offset + d.runs.length;
