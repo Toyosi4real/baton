@@ -1170,6 +1170,8 @@ $('#theme').addEventListener('click', () => {
 // The link that was followed is gone or behind the reader, so the keyboard goes where the new page begins.
 window.addEventListener('hashchange', () => { route(); $('#main').focus({ preventScroll: true }); });
 $('#skip').addEventListener('click', (e) => { e.preventDefault(); $('#main').focus(); });
+// The stream speaks only when something changes, and the clock goes on without it.
+setInterval(() => refresh(600), 30_000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(0); });
 
 (async function boot() {
