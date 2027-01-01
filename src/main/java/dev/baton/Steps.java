@@ -170,6 +170,9 @@ public final class Steps {
       long began = System.nanoTime();
       HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(patience)
           .header("Idempotency-Key", ctx.idempotencyKey());
+      // Over https the version is agreed while connecting. Over http it is asked for with an Upgrade header, which a server
+      // that upgrades for WebSockets only may refuse, or leave unanswered.
+      if (uri.getScheme().equals("http")) b.version(HttpClient.Version.HTTP_1_1);
       JsonNode body = p.get("body");
       boolean hasBody = body != null && !body.isNull();
       if (hasBody) b.header("Content-Type", "application/json");

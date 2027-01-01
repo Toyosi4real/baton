@@ -714,4 +714,19 @@ class ApiTest {
     String error = awaitRun(post("/api/workflows/w/runs", "{}").body().get("id").asText(), "FAILED").get("error").asText();
     assertTrue(error.startsWith("step 'a' failed: could not connect to 127.0.0.1:" + port), error);
   }
+
+  @Test void anHttpStepDoesNotAskAPlainServerToSwitchProtocols() throws Exception {
+    java.util.concurrent.atomic.AtomicReference<com.sun.net.httpserver.Headers> got = new java.util.concurrent.atomic.AtomicReference<>();
+    HttpServer plain = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    plain.createContext("/", x -> { got.set(x.getRequestHeaders()); x.sendResponseHeaders(204, -1); x.close(); });
+    plain.start();
+    try {
+      new Steps.Http().run(new Steps.Ctx("run_x", "call", 1, Json.obj().put("url", "http://127.0.0.1:" + plain.getAddress().getPort() + "/")));
+      assertFalse(got.get().containsKey("Upgrade"), got.get().entrySet().toString());
+      assertFalse(got.get().containsKey("HTTP2-Settings"), got.get().entrySet().toString());
+      assertEquals("run_x/call", got.get().getFirst("Idempotency-Key"));
+    } finally {
+      plain.stop(0);
+    }
+  }
 }
