@@ -14,6 +14,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.channels.UnresolvedAddressException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -23,6 +25,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** The kinds of work a step can do. "sleep" and "wait" are handled by the engine itself. */
 public final class Steps {
@@ -189,7 +193,7 @@ public final class Steps {
       if (uri.getScheme().equals("http")) b.version(HttpClient.Version.HTTP_1_1);
       // As curl does. Left out, as the client does on its own, the call would go without its credentials; a header of the step's own goes before it.
       if (uri.getUserInfo() != null)
-        b.setHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString(uri.getUserInfo().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        b.setHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString(uri.getUserInfo().getBytes(StandardCharsets.UTF_8)));
       JsonNode body = p.get("body");
       boolean hasBody = body != null && !body.isNull();
       if (hasBody) b.header("Content-Type", "application/json");
@@ -221,14 +225,24 @@ public final class Steps {
       if (code < 200 || code >= 300) throw new Fatal("HTTP " + code + " from " + host + said(bytes));
       ObjectNode out = Json.obj().put("status", code);
       if (bytes.length > MAX_BODY) throw new Fatal("the response from " + host + " is larger than 1 MB");
-      String text = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+      String type = res.headers().firstValue("content-type").orElse("").toLowerCase(Locale.ROOT);
+      String text = new String(bytes, charset(type));
       JsonNode parsed = null;
-      if (res.headers().firstValue("content-type").orElse("").contains("json")) {
+      if (type.contains("json")) {
         try { parsed = Json.M.readTree(text); } catch (Exception ignored) { /* keep the text */ }
       }
       if (parsed != null) out.set("body", parsed); else out.put("body", text);
       return out;
     }
+  }
+
+  private static final Pattern CHARSET = Pattern.compile(";\\s*charset\\s*=\\s*\"?([^\\s;\"]+)");
+
+  /** The character set a Content-Type names, or UTF-8 if it names none or one this machine does not have. */
+  static Charset charset(String contentType) {
+    Matcher m = CHARSET.matcher(contentType.toLowerCase(Locale.ROOT));
+    try { return m.find() ? Charset.forName(m.group(1)) : StandardCharsets.UTF_8; }
+    catch (IllegalArgumentException e) { return StandardCharsets.UTF_8; }
   }
 
   /** How long a Retry-After header asks to be left alone for, given as seconds or as a date; 0 if it says neither. */
@@ -244,7 +258,7 @@ public final class Steps {
 
   /** The start of what a server answered with an error, which is usually where it says what was wrong with the request. */
   static String said(byte[] body) {
-    String text = new String(body, 0, Math.min(body.length, 2000), java.nio.charset.StandardCharsets.UTF_8).replaceAll("[\\s\\p{Cntrl}\uFFFD]+", " ").strip();
+    String text = new String(body, 0, Math.min(body.length, 2000), StandardCharsets.UTF_8).replaceAll("[\\s\\p{Cntrl}\uFFFD]+", " ").strip();
     if (text.isEmpty()) return "";
     return ": " + (text.length() > 300 ? text.substring(0, 300) + "…" : text);
   }

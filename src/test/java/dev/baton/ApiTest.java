@@ -750,4 +750,30 @@ class ApiTest {
       plain.stop(0);
     }
   }
+
+  @Test void anHttpAnswerIsReadInItsOwnCharacterSet() throws Exception {
+    HttpServer old = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    old.createContext("/text", x -> {
+      byte[] b = "Zoë, 20 £".getBytes(StandardCharsets.ISO_8859_1);
+      x.getResponseHeaders().set("Content-Type", "text/plain; Charset=\"ISO-8859-1\"");
+      x.sendResponseHeaders(200, b.length);
+      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+    });
+    old.createContext("/json", x -> {
+      byte[] b = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+      x.getResponseHeaders().set("Content-Type", "Application/JSON");
+      x.sendResponseHeaders(200, b.length);
+      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+    });
+    old.start();
+    try {
+      String at = "http://127.0.0.1:" + old.getAddress().getPort();
+      assertEquals("Zoë, 20 £", new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", at + "/text"))).get("body").asText());
+      assertTrue(new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", at + "/json"))).get("body").path("ok").asBoolean());
+    } finally {
+      old.stop(0);
+    }
+    assertEquals(StandardCharsets.UTF_8, Steps.charset("text/plain; charset=no-such-thing"));
+    assertEquals(StandardCharsets.UTF_8, Steps.charset("text/html"));
+  }
 }
