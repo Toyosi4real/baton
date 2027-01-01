@@ -67,6 +67,12 @@ const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}
 /** Said while the journal cannot be written: nothing on the page can change until it can. */
 const journalBanner = (why) => h('div', { class: 'banner s-FAILED', role: 'alert' }, h('b', {}, 'The journal cannot be written. '), `${why}. No run moves on and every change is refused, so that nothing is done that is not recorded. The engine carries on by itself once there is room or the disk answers again.`);
 
+/** What a click anywhere on a row does: go where its link goes, unless the click was on the link itself or was selecting text. */
+const goTo = (hash) => (e) => {
+  if (e.target.closest('a, button') || String(getSelection())) return;
+  if (e.metaKey || e.ctrlKey) window.open(hash, '_blank', 'noopener'); else location.hash = hash;
+};
+
 /** Shows a run as waiting when it is only held up by a signal. */
 const shown = (run) => (run.status === 'RUNNING' && run.waiting_for ? 'WAITING' : run.status);
 
@@ -322,7 +328,7 @@ const Overview = {
       h('thead', {}, h('tr', {}, h('th', {}, 'Workflow'), h('th', { class: 'num' }, 'Runs'), h('th', { class: 'num hide-s' }, 'Active'), h('th', {}, 'Succeeded'), h('th', { class: 'num hide-s' }, 'Typical'), h('th', { class: 'num hide-s' }, 'Slowest 5%'))),
       h('tbody', {}, d.workflows.map((w) => {
         const fin = w.completed + w.failed, rate = fin ? w.completed / fin * 100 : null;
-        return h('tr', { class: 'link', onclick: () => { location.hash = `#/workflows/${w.name}`; } },
+        return h('tr', { class: 'link', onclick: goTo(`#/workflows/${w.name}`) },
           h('td', {}, h('a', { href: `#/workflows/${w.name}` }, h('b', {}, w.name))), h('td', { class: 'num' }, num(w.runs)), h('td', { class: 'num hide-s' }, num(w.active)),
           h('td', {}, rate == null ? h('span', { class: 'muted' }, 'no runs yet') : h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('div', { class: 'bar', style: 'flex:1' }, h('i', { style: `width:${rate}%` })), h('span', { class: 'mono' }, `${rate.toFixed(0)}%`))),
           h('td', { class: 'num hide-s' }, w.completed ? dur(w.p50_ms) : '-'), h('td', { class: 'num hide-s' }, w.completed ? dur(w.p95_ms) : '-'));
@@ -441,7 +447,7 @@ const Runs = {
     } else {
       $('#runs-table').replaceChildren(h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, 'Status'), h('th', {}, 'Run'), h('th', {}, 'Workflow'), h('th', { class: 'hide-s' }, 'Steps'), h('th', { class: 'hide-s' }, 'Now'), h('th', { class: 'num hide-s' }, 'Started'), h('th', { class: 'num' }, 'Duration'))),
-        h('tbody', {}, d.runs.map((r) => h('tr', { class: 'link', onclick: () => { location.hash = `#/runs/${r.id}`; } },
+        h('tbody', {}, d.runs.map((r) => h('tr', { class: 'link', onclick: goTo(`#/runs/${r.id}`) },
           h('td', {}, pill(shown(r))),
           h('td', { class: 'mono' }, h('a', { href: `#/runs/${r.id}` }, r.id)),
           h('td', {}, r.workflow, h('span', { class: 'muted' }, ` v${r.version}`)),
