@@ -15,6 +15,7 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.channels.UnresolvedAddressException;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -113,7 +114,8 @@ public final class Steps {
 
     /** Reads a URL, or says what is wrong with it. No number of attempts would fix it, such as a placeholder that left no host. */
     private static URI address(String url) {
-      String not = "'" + url + "' is not an http or https URL";
+      // The error is kept with the run, so a password in the URL is not repeated in it.
+      String not = "'" + url.replaceFirst("^(https?://)[^/?#]*@", "$1…@") + "' is not an http or https URL";
       URI uri;
       try { uri = new URI(url); } catch (URISyntaxException e) {
         throw new IllegalArgumentException(not + ": " + e.getReason().toLowerCase(Locale.ROOT) + (e.getIndex() < 0 ? "" : " at position " + (e.getIndex() + 1))
@@ -122,7 +124,7 @@ public final class Steps {
       if (uri.getScheme() == null || !(uri.getScheme().equals("http") || uri.getScheme().equals("https"))) throw new IllegalArgumentException(not);
       if (uri.getRawAuthority() == null) throw new IllegalArgumentException(not + ": it names no host");
       if (uri.getHost() == null)
-        throw new IllegalArgumentException(not + " that can be called: the host '" + uri.getRawAuthority() + "' may have only letters, digits, '-' and '.' in it, and then a port");
+        throw new IllegalArgumentException(not + " that can be called: the host '" + uri.getRawAuthority().replaceFirst("^.*@", "") + "' may have only letters, digits, '-' and '.' in it, and then a port");
       return uri;
     }
 
@@ -185,6 +187,9 @@ public final class Steps {
       // Over https the version is agreed while connecting. Over http it is asked for with an Upgrade header, which a server
       // that upgrades for WebSockets only may refuse, or leave unanswered.
       if (uri.getScheme().equals("http")) b.version(HttpClient.Version.HTTP_1_1);
+      // As curl does. Left out, as the client does on its own, the call would go without its credentials; a header of the step's own goes before it.
+      if (uri.getUserInfo() != null)
+        b.setHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString(uri.getUserInfo().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
       JsonNode body = p.get("body");
       boolean hasBody = body != null && !body.isNull();
       if (hasBody) b.header("Content-Type", "application/json");

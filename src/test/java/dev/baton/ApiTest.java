@@ -729,4 +729,25 @@ class ApiTest {
       plain.stop(0);
     }
   }
+
+  @Test void credentialsInAnHttpStepsUrlAreSent() throws Exception {
+    java.util.concurrent.atomic.AtomicReference<String> got = new java.util.concurrent.atomic.AtomicReference<>();
+    HttpServer plain = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    plain.createContext("/", x -> { got.set(x.getRequestHeaders().getFirst("Authorization")); x.sendResponseHeaders(204, -1); x.close(); });
+    plain.start();
+    try {
+      String url = "http://bob:p%40ss@127.0.0.1:" + plain.getAddress().getPort() + "/";
+      new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", url)));
+      assertEquals("Basic " + java.util.Base64.getEncoder().encodeToString("bob:p@ss".getBytes(StandardCharsets.UTF_8)), got.get());
+      com.fasterxml.jackson.databind.node.ObjectNode own = Json.obj().put("url", url);
+      own.putObject("headers").put("authorization", "Bearer token");
+      new Steps.Http().run(new Steps.Ctx("r", "s", 1, own));
+      assertEquals("Bearer token", got.get());
+      String error = org.junit.jupiter.api.Assertions.assertThrows(Steps.Fatal.class, () ->
+          new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", "http://bob:hunter2@host/a b")))).getMessage();
+      assertTrue(error.startsWith("'http://…@host/a b' is not an http or https URL") && !error.contains("hunter2"), error);
+    } finally {
+      plain.stop(0);
+    }
+  }
 }
