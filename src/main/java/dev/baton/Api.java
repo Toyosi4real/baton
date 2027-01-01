@@ -449,12 +449,17 @@ public final class Api implements AutoCloseable {
     }
   }
 
+  private static String text(byte[] b) {
+    try { return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(b)).toString(); }
+    catch (java.nio.charset.CharacterCodingException e) { throw new IllegalArgumentException("the request body is not UTF-8 text"); }
+  }
+
   private static JsonNode body(HttpExchange x) throws IOException {
-    return Json.parse(new String(read(x), StandardCharsets.UTF_8));
+    return Json.parse(text(read(x)));
   }
 
   private static JsonNode optionalBody(HttpExchange x) throws IOException {
-    String s = new String(read(x), StandardCharsets.UTF_8);
+    String s = text(read(x));
     return s.isBlank() ? Json.obj() : Json.parse(s);
   }
 

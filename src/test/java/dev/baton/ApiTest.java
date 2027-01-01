@@ -671,4 +671,14 @@ class ApiTest {
     assertTrue(post("/api/workflows/w/runs", "{} {}").body().get("error").asText().contains("something after the end of it (line 1, column "));
     assertEquals(201, post("/api/workflows/w/runs", "{\"input\":{}}\n\n").status());
   }
+
+  @Test void aBodyThatIsNotUtf8IsRefused() throws Exception {
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
+    byte[] latin1 = "{\"input\":{\"name\":\"Zoë\"}}".getBytes(StandardCharsets.ISO_8859_1);
+    HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/workflows/w/runs")).header("Authorization", "Bearer s3cret")
+        .POST(HttpRequest.BodyPublishers.ofByteArray(latin1)).build(), HttpResponse.BodyHandlers.ofString());
+    assertEquals(400, r.statusCode());
+    assertTrue(r.body().contains("the request body is not UTF-8 text"), r.body());
+    assertEquals(201, post("/api/workflows/w/runs", "{\"input\":{\"name\":\"Zoë\"}}").status());
+  }
 }
