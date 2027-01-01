@@ -421,8 +421,8 @@ public final class Api implements AutoCloseable {
   private String caller(HttpExchange x) {
     if (key == null && !engine.hasKeys()) return NO_KEY;
     String h = x.getRequestHeaders().getFirst("Authorization");
-    if (h == null || !h.startsWith("Bearer ")) return null;
-    String sent = h.substring(7);
+    if (h == null || !h.regionMatches(true, 0, "Bearer ", 0, 7)) return null;   // the scheme's name may be in any case
+    String sent = h.substring(7).strip();
     // Both checks are always made, so the time taken does not say which kind of key was nearly right.
     boolean startUp = key != null & MessageDigest.isEqual(sent.getBytes(StandardCharsets.UTF_8), (key == null ? "" : key).getBytes(StandardCharsets.UTF_8));
     String name = engine.keyName(sent);

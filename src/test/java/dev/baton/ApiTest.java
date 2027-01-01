@@ -653,4 +653,11 @@ class ApiTest {
     assertEquals(0, get("/api/admin/keys").body().get("keys").size());
     assertEquals(400, post("/api/admin/bulk", "{\"action\":\"retry_failed\",\"workflow\":\"w\",\"limit\":5}").status());
   }
+
+  @Test void theNameOfTheAuthorizationSchemeMayBeInAnyCase() throws Exception {
+    for (String[] c : new String[][] {{"bearer s3cret", "200"}, {"BEARER s3cret", "200"}, {"Bearer  s3cret", "200"}, {"bearer S3CRET", "401"}, {"Basic s3cret", "401"}, {"Bearer", "401"}}) {
+      HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/stats")).header("Authorization", c[0]).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(Integer.parseInt(c[1]), r.statusCode(), c[0]);
+    }
+  }
 }
