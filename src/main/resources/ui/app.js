@@ -110,12 +110,15 @@ function toast(message, bad) {
   setTimeout(() => t.remove(), bad ? 6000 : 3200);
 }
 
-let tipEl;
+let tipEl, tipFor;
+/** What is taken off the page under the pointer never says that the pointer has left it. */
+const dropTip = () => { if (tipEl && tipFor && !tipFor.isConnected) tipEl.hidden = true; };
 function tip(target, build) {
   target.addEventListener('mousemove', (e) => {
     if (!tipEl) { tipEl = h('div', { class: 'tip' }); document.body.append(tipEl); }
     tipEl.replaceChildren(...build());
     tipEl.hidden = false;
+    tipFor = target;
     tipEl.style.left = '0';   // measured where it has the whole width of the window
     const w = tipEl.offsetWidth;
     tipEl.style.left = `${Math.min(window.innerWidth - w - 8, Math.max(8, e.clientX - w / 2))}px`;
@@ -203,6 +206,7 @@ function refresh(delay) {
     const focused = document.activeElement, key = focusKey(focused), visit = state.visit;
     try { if (state.page && state.page.update && !document.hidden) await state.page.update(); }
     catch (e) { if (visit === state.visit && e.message !== 'key needed' && state.page && state.page.fail) state.page.fail(e); }
+    dropTip();
     if (key && !focused.isConnected && document.activeElement === document.body) {
       const same = $('#main').querySelector(key);
       if (same) same.focus({ preventScroll: true });
