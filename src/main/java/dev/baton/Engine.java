@@ -2096,6 +2096,7 @@ public final class Engine implements AutoCloseable {
       for (Run r : all) {
         if (workflow != null && !workflow.isBlank() && !r.def.name().equals(workflow)) continue;
         if (q != null && !r.id.contains(q) && !(r.key != null && r.key.toLowerCase(Locale.ROOT).contains(q))
+            && !(r.error != null && r.error.toLowerCase(Locale.ROOT).contains(q)) && !(r.undoError != null && r.undoError.toLowerCase(Locale.ROOT).contains(q))
             && !(r.input != null && Json.text(r.input).toLowerCase(Locale.ROOT).contains(q))) continue;
         boolean waiting = waitingOnSignal(r);
         c.merge(r.status.name(), 1, Integer::sum);

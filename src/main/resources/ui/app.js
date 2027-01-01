@@ -375,7 +375,7 @@ const Runs = {
       h('div', { class: 'toolbar' },
         h('div', { class: 'tabs', id: 'status-tabs', role: 'tablist', 'aria-label': 'Status', onkeydown: (e) => this.arrow(e) }),
         h('select', { id: 'wf-filter', 'aria-label': 'Workflow', onchange: (e) => { f.workflow = e.target.value; this.show(); } }, h('option', { value: '' }, 'All workflows')),
-        h('input', { class: 'search', type: 'search', placeholder: 'Search id, key or input', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; this.show(); } })),
+        h('input', { class: 'search', type: 'search', placeholder: 'Search id, key, input or error', 'aria-label': 'Search runs', value: f.q, oninput: (e) => { f.q = e.target.value; this.show(); } })),
       h('section', { class: 'card' }, h('div', { class: 'table-wrap', id: 'runs-table' })),
       h('div', { class: 'foot-note', id: 'runs-foot' }));
     api('/workflows').then((d) => {

@@ -954,4 +954,16 @@ class EngineTest {
       assertEquals(oldest, recent.get(0).get("id").asText());
     }
   }
+
+  @Test void runsAreFoundByTheirError() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"params\":{\"fatal\":true,\"error\":\"{{input.why}}\"}}]}"));
+      String one = start(e, "w", "{\"why\":\"Payments refused the card\"}"), two = start(e, "w", "{\"why\":\"no courier\"}");
+      await(e, one, "FAILED");
+      await(e, two, "FAILED");
+      JsonNode found = e.listRuns(null, null, "step 'a' failed: payments", 10);
+      assertEquals(1, found.get("matched").asInt());
+      assertEquals(one, found.get("runs").get(0).get("id").asText());
+    }
+  }
 }
