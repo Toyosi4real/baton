@@ -45,7 +45,8 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * A step may say how to undo itself. When a run fails for good or is cancelled,
  * the undo of every step that completed is run, one at a time, newest completion
- * first. That is recorded and resumed in the same way as everything else, so an
+ * first. A step that was cut off while it ran may have done its work all the same, so it is undone as well, before
+ * the others. That is recorded and resumed in the same way as everything else, so an
  * undo whose result reached the journal is never run a second time.
  *
  * A 'map' step does one thing for each item of a list. Each item is recorded, retried, resumed and undone as a
@@ -142,6 +143,7 @@ public final class Engine implements AutoCloseable {
     String error;
     boolean interrupted;
     boolean repeated;   // it succeeded, and the step is to run again all the same
+    boolean begun, left;   // for a step with an undo: whether its handler has been entered, and has come back. Not in the journal
     Attempt(int n, long start) { this.n = n; this.start = start; }
   }
 
@@ -159,6 +161,7 @@ public final class Engine implements AutoCloseable {
     final List<Attempt> attempts = new ArrayList<>();
     long completedSeq;  // its place among the run's completed steps, 1 for the first
     UndoState undo;     // null unless the run is, or was, undoing this step
+    String cutOff;      // why nobody knows whether it took effect, if its run ended while that was so
     List<StepState> items;   // for a 'map' step that has begun: one for each item of its list, in order; otherwise null
 
     boolean repeating() { return status == StepStatus.WAITING && "repeat".equals(waitKind); }
@@ -552,6 +555,7 @@ public final class Engine implements AutoCloseable {
         } else {
           r.error = error;
         }
+        markCutOff(r, e);
         stopSteps(r, ts);
         stopClock(r);
         finished.add(r.id);
@@ -565,6 +569,7 @@ public final class Engine implements AutoCloseable {
         r.undoStartedAt = ts;
         r.undoEndedAt = 0;
         r.undoError = null;
+        markCutOff(r, e);
         stopSteps(r, ts);
         stopClock(r);
         List<String> order = new ArrayList<>();
@@ -641,6 +646,7 @@ public final class Engine implements AutoCloseable {
             s.timesBefore = s.times;
             s.output = null;
             s.error = null;
+            s.cutOff = null;   // it runs again, and its attempts still say that one was interrupted
             s.endedAt = 0;
           }
         }
@@ -656,6 +662,10 @@ public final class Engine implements AutoCloseable {
     return out;
   }
 
+  private static void markCutOff(Run r, ObjectNode e) {
+    e.path("cut_off").fields().forEachRemaining(en -> { StepState s = r.state(en.getKey()); if (s != null) s.cutOff = en.getValue().asText(); });
+  }
+
   /** Marks every step that has not finished as cancelled: nothing more of the run's own work will happen. */
   private void stopSteps(Run r, long ts) {
     for (Map.Entry<String, StepState> en : r.all()) {
@@ -663,7 +673,11 @@ public final class Engine implements AutoCloseable {
       unset(r.id + "/" + en.getKey());
       if (s.undo != null) unset(r.id + "/" + en.getKey() + "/undo");
       if (s.status == StepStatus.PENDING || s.status == StepStatus.RUNNING || s.status == StepStatus.WAITING || s.status == StepStatus.RETRYING) {
-        if (!s.attempts.isEmpty() && s.attempts.get(s.attempts.size() - 1).end == 0) s.attempts.get(s.attempts.size() - 1).end = ts;
+        if (!s.attempts.isEmpty() && s.attempts.get(s.attempts.size() - 1).end == 0) {
+          Attempt a = s.attempts.get(s.attempts.size() - 1);
+          a.end = ts;
+          if (s.status == StepStatus.RUNNING && s.items == null) a.interrupted = true;
+        }
         s.status = StepStatus.CANCELLED;
         if (s.startedAt != 0) s.endedAt = ts;
         s.wakeAt = 0;
@@ -705,9 +719,10 @@ public final class Engine implements AutoCloseable {
       if (en.getValue().status == StepStatus.FAILED) { error = "step '" + en.getKey() + "' failed: " + en.getValue().error; break; }
     String why = error;
     ending(run, () -> {
-      List<String> order = run.def.autoCompensate() ? undoOrder(run) : List.of();
-      if (!order.isEmpty()) compensate(run, "FAILED", why, order);
-      else { emit(ev("run_finished", run).put("status", "FAILED").put("error", why)); evict(); }
+      Map<String, String> cut = cutOff(run, "the run ran out of time");
+      List<String> order = run.def.autoCompensate() ? undoOrder(run, cut) : List.of();
+      if (!order.isEmpty()) compensate(run, "FAILED", why, order, cut);
+      else finish(run, "FAILED", why, cut);
     });
   }
 
@@ -795,13 +810,10 @@ public final class Engine implements AutoCloseable {
       if (running) return;
       stopInflight(run);
       String error = "step '" + failedId + "' failed: " + run.steps.get(failedId).error;
-      List<String> order = run.def.autoCompensate() ? undoOrder(run) : List.of();
-      if (!order.isEmpty()) {
-        compensate(run, "FAILED", error, order);
-      } else {
-        emit(ev("run_finished", run).put("status", "FAILED").put("error", error));
-        evict();
-      }
+      Map<String, String> cut = cutOff(run, "the run failed");
+      List<String> order = run.def.autoCompensate() ? undoOrder(run, cut) : List.of();
+      if (!order.isEmpty()) compensate(run, "FAILED", error, order, cut);
+      else finish(run, "FAILED", error, cut);
     } else if (!running && !waiting && !pending) {
       emit(ev("run_finished", run).put("status", "COMPLETED"));
       evict();
@@ -923,8 +935,7 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Runs a handler under the concurrency limits and its time limit. Null if the thread was interrupted. Whoever gets a result calls {@link #settled} when done with it. */
-  private Outcome call(String workflow, String type, Steps.Ctx ctx, long timeoutMs, Map<String, String> secrets) {
-    Steps.Handler handler = handlers.get(type);
+  private Outcome call(String workflow, Steps.Handler handler, Steps.Ctx ctx, long timeoutMs, Map<String, String> secrets) {
     JsonNode out = null;
     String err = null;
     boolean fatal = false, held = false;
@@ -1001,9 +1012,43 @@ public final class Engine implements AutoCloseable {
     return true;
   }
 
+  /**
+   * The handler of a step that has an undo, noting when it is entered and when it has come back. A run that ends in
+   * between has to undo the step, and not before it has stopped.
+   */
+  private Steps.Handler watched(Steps.Handler handler) {
+    return ctx -> {
+      Attempt a;
+      lock.lock();
+      try {
+        Run run = runs.get(ctx.runId());
+        StepState st = run == null ? null : run.state(ctx.stepId());
+        // The run ended just now, and this step was counted as not begun.
+        if (closed || run == null || run.status != RunStatus.RUNNING || st.status != StepStatus.RUNNING || st.attempt != ctx.attempt()) throw new InterruptedException();
+        a = st.attempts.get(st.attempts.size() - 1);
+        a.begun = true;
+      } finally {
+        lock.unlock();
+      }
+      try {
+        return handler.run(ctx);
+      } finally {
+        lock.lock();
+        try {
+          a.left = true;
+          Run run = runs.get(ctx.runId());
+          if (run != null && run.status == RunStatus.COMPENSATING && run.state(ctx.stepId()).cutOff != null) scheduleUndo(run.id, ctx.stepId(), 0);
+        } finally {
+          lock.unlock();
+        }
+      }
+    };
+  }
+
   /** Runs one attempt of a step on its own thread, then records how it went. */
   private void execute(String runId, String workflow, Defs.Step s, int attempt, int time, Sent sent) {
-    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, sent.params(), false, s.timeoutMs(), time), s.timeoutMs(), sent.secrets());
+    Steps.Handler handler = s.undo() == null ? handlers.get(s.type()) : watched(handlers.get(s.type()));
+    Outcome o = call(workflow, handler, new Steps.Ctx(runId, s.id(), attempt, sent.params(), false, s.timeoutMs(), time), s.timeoutMs(), sent.secrets());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
     try { recordStep(runId, s, attempt, o); } finally { settled(); }
@@ -1070,27 +1115,88 @@ public final class Engine implements AutoCloseable {
 
   // ---------------------------------------------------------------- undoing a run
 
-  /** The completed steps that have an undo still to run, the one that completed last first. */
-  private static List<String> undoOrder(Run run) {
+  /**
+   * The steps that have an undo and may have taken effect without the engine knowing, each with the reason: one that
+   * is running as its run ends, or one that has not succeeded since an attempt at it was cut off. A step that is only
+   * waiting for a place under a limit has not begun, and did nothing.
+   *
+   * @param ending what is ending the run, said of the steps that are running; of a run that has ended already, what was found then stands
+   */
+  private static Map<String, String> cutOff(Run run, String ending) {
+    if (!run.def.hasUndo()) return Map.of();
+    Map<String, String> out = new LinkedHashMap<>();
+    for (Map.Entry<String, StepState> en : run.all()) {
+      StepState st = en.getValue();
+      if (run.status != RunStatus.RUNNING) { if (st.cutOff != null) out.put(en.getKey(), st.cutOff); continue; }
+      if (st.attempts.isEmpty() || st.status == StepStatus.COMPLETED || st.status == StepStatus.FAILED) continue;
+      Defs.Undo undo = run.step(en.getKey()).undo();
+      if (undo == null) continue;
+      String why = null;
+      if (st.status == StepStatus.RUNNING && st.attempts.get(st.attempts.size() - 1).begun) why = "it was running when " + ending;
+      for (int i = st.attempts.size() - 1; i >= 0 && why == null && !st.attempts.get(i).repeated; i--)
+        if (st.attempts.get(i).interrupted) why = "an attempt at it was " + (st.attempts.get(i).error == null ? "interrupted" : st.attempts.get(i).error);
+      if (why != null) out.put(en.getKey(), why + ", so whether it took effect is not known"
+          + (readsOwnOutput(undo, en.getKey()) ? "; it is not undone, because its undo reads what the step returns, and it did not get to return it" : ""));
+    }
+    return out;
+  }
+
+  /** Whether an undo needs what its step returned. There is none from a step that was cut off, and a call made without it could undo the wrong thing. */
+  private static boolean readsOwnOutput(Defs.Undo undo, String id) {
+    String step = Run.mapOf(id) == null ? id : Run.mapOf(id);
+    List<List<String>> refs = new ArrayList<>();
+    Template.refs(undo.params(), refs);
+    return refs.stream().anyMatch(r -> r.size() > 2 && r.get(0).equals("steps") && r.get(1).equals(step) && r.get(2).equals("output"));
+  }
+
+  /** Ends a run that is not to be undone, or has nothing to undo. Caller holds the lock. */
+  private void finish(Run run, String status, String error, Map<String, String> cut) {
+    ObjectNode e = ev("run_finished", run).put("status", status);
+    if (error != null) e.put("error", error);
+    putCutOff(e, cut);
+    emit(e);
+    evict();
+  }
+
+  private static void putCutOff(ObjectNode e, Map<String, String> cut) {
+    if (cut.isEmpty()) return;
+    ObjectNode o = e.putObject("cut_off");
+    cut.forEach(o::put);
+  }
+
+  /**
+   * The steps to undo: those that were cut off, the latest to begin first, and then the completed ones, the one that
+   * completed last first.
+   */
+  private static List<String> undoOrder(Run run, Map<String, String> cut) {
     if (!run.def.hasUndo()) return List.of();
     List<Map.Entry<String, StepState>> out = new ArrayList<>();
     for (Map.Entry<String, StepState> en : run.all()) {
       StepState st = en.getValue();
-      if (st.status == StepStatus.COMPLETED && run.step(en.getKey()).undo() != null && (st.undo == null || st.undo.status != UndoStatus.COMPLETED)) out.add(en);
+      boolean unknown = cut.containsKey(en.getKey());
+      if (!unknown && st.status != StepStatus.COMPLETED) continue;
+      Defs.Undo undo = run.step(en.getKey()).undo();
+      if (undo == null || (st.undo != null && st.undo.status == UndoStatus.COMPLETED) || (unknown && readsOwnOutput(undo, en.getKey()))) continue;
+      out.add(en);
     }
-    out.sort((a, b) -> Long.compare(b.getValue().completedSeq, a.getValue().completedSeq));
+    out.sort(java.util.Comparator.<Map.Entry<String, StepState>>comparingLong(en -> cut.containsKey(en.getKey()) ? Long.MAX_VALUE : en.getValue().completedSeq)
+        .thenComparingLong(en -> cut.containsKey(en.getKey()) ? en.getValue().attempts.get(en.getValue().attempts.size() - 1).start : 0).reversed());
     return out.stream().map(Map.Entry::getKey).toList();
   }
 
   /** Records which steps will be undone and in what order, then starts on the first. Caller holds the lock. */
-  private void compensate(Run run, String reason, String error, List<String> order) {
+  private void compensate(Run run, String reason, String error, List<String> order, Map<String, String> cut) {
     ObjectNode e = ev("compensation_started", run).put("reason", reason);
     if (error != null) e.put("error", error);
     ArrayNode steps = e.putArray("steps");
     order.forEach(steps::add);
+    putCutOff(e, cut);
     emit(e);
     follow(() -> advanceUndo(run));
   }
+
+  /** How long the undo of a step that was cut off waits for a handler that takes no notice of being interrupted. */
+  private static final long STOPPING_MS = 30_000;
 
   /**
    * Starts the next undo, or finishes the run when none is left. One undo runs at a time, and the
@@ -1111,6 +1217,13 @@ public final class Engine implements AutoCloseable {
         }
         case PENDING -> {
           if (paused || draining) return;   // it starts when the engine is resumed
+          StepState st = run.state(id);
+          if (st.cutOff != null) {
+            // Undone while it is still at work, the step could take effect afterwards. It has been interrupted, and says when it has stopped.
+            Attempt a = st.attempts.get(st.attempts.size() - 1);
+            long wait = a.begun && !a.left ? run.undoStartedAt + STOPPING_MS - now() : 0;
+            if (wait > 0) { scheduleUndo(run.id, id, wait); return; }
+          }
           Defs.Step s = run.step(id);
           Filled filled = fill(s.undo().params(), run, s.id());
           if (filled.error() != null) {
@@ -1139,7 +1252,7 @@ public final class Engine implements AutoCloseable {
   /** Runs one attempt of a step's undo on its own thread, then records how it went. */
   private void executeUndo(String runId, String workflow, Defs.Step s, int attempt, Sent sent) {
     Defs.Undo undo = s.undo();
-    Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, sent.params(), true, undo.timeoutMs()), undo.timeoutMs(), sent.secrets());
+    Outcome o = call(workflow, handlers.get(undo.type()), new Steps.Ctx(runId, s.id(), attempt, sent.params(), true, undo.timeoutMs()), undo.timeoutMs(), sent.secrets());
     if (o == null) return;  // stopped, or the engine is closing; nothing is recorded, so a restart runs the undo again
 
     try { recordUndo(runId, s, attempt, o); } finally { settled(); }
@@ -1202,6 +1315,7 @@ public final class Engine implements AutoCloseable {
       Run run = runs.get(runId);
       if (run == null || run.status != RunStatus.COMPENSATING) return;
       UndoState u = run.state(stepId).undo;
+      if (u != null && u.status == UndoStatus.PENDING) { advanceUndo(run); return; }   // the step it undoes has stopped, or been given long enough to
       if (u == null || u.status != UndoStatus.RETRYING) return;
       long now = now();
       if (u.wakeAt > now) { scheduleUndo(runId, stepId, u.wakeAt - now); return; }
@@ -1308,6 +1422,11 @@ public final class Engine implements AutoCloseable {
       }
       if (run.status != RunStatus.RUNNING) continue;
       recoveredRuns++;
+      for (Map.Entry<String, StepState> en : run.all()) {
+        StepState st = en.getValue();
+        // Whether it had begun when the engine stopped was not recorded, so it may have; and it is not at work any more.
+        if (st.status == StepStatus.RUNNING && st.items == null) { Attempt a = st.attempts.get(st.attempts.size() - 1); a.begun = a.left = true; }
+      }
       // A run whose time ran out while the engine was stopped is not started on again only to be stopped.
       if (run.deadline() > 0 && run.deadline() <= now()) { timeOut(run); continue; }
       startClock(run);
@@ -1569,9 +1688,10 @@ public final class Engine implements AutoCloseable {
   public ObjectNode cancel(String runId) { return cancel(runId, null); }
 
   /**
-   * Stops a run. Steps in the middle of running are interrupted and count as not done.
+   * Stops a run. Steps in the middle of running are interrupted. One that has an undo may have taken effect all the
+   * same, and is undone with the completed ones, unless its undo needs what the step would have returned.
    *
-   * @param undo whether to undo the steps that completed; null for the workflow's own setting.
+   * @param undo whether to undo what the run has done; null for the workflow's own setting.
    *             Cancelling a run that is already undoing stops the undoing where it is.
    */
   public ObjectNode cancel(String runId, Boolean undo) {
@@ -1603,9 +1723,10 @@ public final class Engine implements AutoCloseable {
         emit(ev("run_finished", run).put("status", "COMPENSATION_FAILED").put("error", "the undoing was stopped before it finished"));
         evict();
       } else {
-        List<String> order = (undo != null ? undo : run.def.autoCompensate()) ? undoOrder(run) : List.of();
-        if (!order.isEmpty()) compensate(run, "CANCELLED", null, order);
-        else { emit(ev("run_finished", run).put("status", "CANCELLED")); evict(); }
+        Map<String, String> cut = cutOff(run, "the run was cancelled");
+        List<String> order = (undo != null ? undo : run.def.autoCompensate()) ? undoOrder(run, cut) : List.of();
+        if (!order.isEmpty()) compensate(run, "CANCELLED", null, order, cut);
+        else finish(run, "CANCELLED", null, cut);
       }
     });
   }
@@ -1659,9 +1780,10 @@ public final class Engine implements AutoCloseable {
         case COMPENSATION_FAILED -> throw new Conflict("this run's undoing failed part of the way; retry it to carry on");
         default -> throw new Conflict("only a failed or cancelled run can be undone; this one " + said(run.status));
       }
-      List<String> order = undoOrder(run);
+      Map<String, String> cut = cutOff(run, null);
+      List<String> order = undoOrder(run, cut);
       if (order.isEmpty()) throw new Conflict("none of this run's completed steps has an undo");
-      compensate(run, run.status.name(), null, order);
+      compensate(run, run.status.name(), null, order, cut);
       out = summary(run);
     } finally {
       lock.unlock();
@@ -2409,7 +2531,7 @@ public final class Engine implements AutoCloseable {
       if (r.status == RunStatus.RUNNING && r.deadline() > 0) o.put("deadline", r.deadline());
       o.put("compensation_mode", r.def.autoCompensate() ? "automatic" : "manual");
       // Whether asking for this run's steps to be undone would do anything: by cancelling it, or after it stopped.
-      o.put("can_undo", (r.status == RunStatus.RUNNING || r.status == RunStatus.FAILED || r.status == RunStatus.CANCELLED) && !undoOrder(r).isEmpty());
+      o.put("can_undo", (r.status == RunStatus.RUNNING || r.status == RunStatus.FAILED || r.status == RunStatus.CANCELLED) && !undoOrder(r, cutOff(r, "")).isEmpty());
       o.set("input", r.input == null ? NullNode.instance : r.input);
       ArrayNode steps = o.putArray("steps");
       for (Defs.Step s : r.def.steps()) {
@@ -2437,6 +2559,7 @@ public final class Engine implements AutoCloseable {
         .put("started_at", st.startedAt).put("ended_at", st.endedAt).put("wake_at", st.wakeAt);
     if (st.status == StepStatus.WAITING) { j.put("wait_kind", st.waitKind); if (st.signal != null) j.put("signal", st.signal); }
     if (st.error != null) j.put("error", st.error);
+    if (st.cutOff != null) j.put("cut_off", st.cutOff);
     if (st.params != null) j.set("resolved_params", st.params);
     if (st.output != null) j.set("output", st.output);
     ArrayNode attempts = j.putArray("attempts");

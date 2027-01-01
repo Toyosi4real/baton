@@ -15,7 +15,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Workflows as data.** A workflow is a JSON document: steps, which steps each one needs, and optional conditions. Steps with no dependency between them run at the same time.
 - **Durable runs.** Every change to a run is written to an append-only journal before it takes effect in memory. On start, the engine replays the journal and carries on: timers are re-armed, pending retries still happen, steps that were cut off run again.
 - **Retries** with exponential backoff and a cap, per step. Errors that retrying cannot fix (an HTTP 4xx, for instance) fail at once.
-- **Time limits** per step: `timeout_ms` on the step, or `params.timeout_ms` for how long a `wait` step waits. And for a whole run: `timeout_ms` on the workflow. A run still going when its time is up is failed, its steps in progress are interrupted and its completed ones undone like those of any failed run. The time counts from the start, also while the engine is stopped or paused, and begins again when the run is retried. An `http` step with no `timeout_ms` waits 30 seconds for an answer; with one, it waits that long.
+- **Time limits** per step: `timeout_ms` on the step, or `params.timeout_ms` for how long a `wait` step waits. And for a whole run: `timeout_ms` on the workflow. A run still going when its time is up is failed, its steps in progress are interrupted and what it did is undone like that of any failed run. The time counts from the start, also while the engine is stopped or paused, and begins again when the run is retried. An `http` step with no `timeout_ms` waits 30 seconds for an answer; with one, it waits that long.
 - **Waiting for the outside world.** A `wait` step pauses the run until a named signal arrives, by API or from the console, for as long as it takes. A `sleep` step is a timer that survives restarts.
 - **Branching.** `when` conditions such as `input.total > 400 && steps.check.output.ok == true`. A skipped step does not block the steps after it.
 - **Repeating a step.** A `repeat` runs a step again until a condition on what it returned is true, such as polling a URL until an export is ready, and at most as often as it says. See [Repeating a step](#repeating-a-step).
@@ -26,7 +26,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Idempotent starts.** Starting a run with a key that has been used returns the first run.
 - **Versions.** Saving a workflow makes a new version; runs in progress finish on the version they started with. Every version stays readable, in the console and by API, and an old one can be saved again to bring it back.
 - **Retry from failure.** A failed run can be continued from the step that failed. Steps that completed are not run again.
-- **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
+- **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. So is a step that was cut off while it ran, since it may have taken effect. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
 - **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, a step reads the output of a step that is not certain to have finished first, a step, its `params` or the workflow itself has a field the engine would ignore, such as `retries` for `retry` or, on a `wait`, `timeout` for `timeout_ms` (the message names the field that was probably meant), or a parameter holds something written like a placeholder that is not one, such as `{{input.items[0]}}` for `{{input.items.0}}`.
 - **Console.** Live overview, searchable run list, and for each run a step graph, a timeline of every attempt, the event history, and each step's parameters and output. When a run is undone, the graph numbers the steps in the order they were undone and the page lists every undo and each of its attempts. Approve, reject, cancel, retry, undo and resume from the page. Light and dark, and usable on a phone.
 - **Admin.** Pause and resume the whole engine or one workflow, change how many steps may run at once (overall and per workflow) without a restart, delete old finished runs, compact the journal, retry every failed run or cancel every waiting run of a workflow, and create and revoke API keys that may read, operate or administer. Everything set here survives a restart, and every action is kept in an audit trail. See [Admin](#admin).
@@ -225,18 +225,42 @@ An `undo` is written like a step: a `type`, `params`, and optionally `retry` and
 **What happens, exactly**
 
 - **When.** A run is undone when a step fails for good (its retries are used up, or the error is one retrying cannot fix) and when a run is cancelled. Steps that are running at the moment of the failure are allowed to finish first, as before.
-- **What.** Only steps that completed and have an `undo`. A step that failed, was skipped, never started, or was interrupted by a cancel is not undone, because as far as the engine knows it did nothing.
-- **Order.** One at a time, in the reverse of the order the steps completed. The order is written to the journal before the first undo starts.
+- **What.** Steps that have an `undo` and completed, or were [cut off](#a-step-that-was-cut-off) while they ran. A step that failed, was skipped, or never started is not undone, because as far as the engine knows it did nothing.
+- **Order.** One at a time: first the steps that were cut off, the latest to start first, and then the completed ones in the reverse of the order they completed. The order is written to the journal before the first undo starts.
 - **Retries.** Each undo has its own `retry` and `timeout_ms`, and the same rules as a step.
 - **How it ends.** `COMPENSATED` when every undo completed. `COMPENSATION_FAILED` when an undo failed for good: the engine stops there and leaves the remaining steps in place rather than undoing an earlier step past a later one that is still standing. The run records which undo failed, why, and which steps were not undone.
 - **A run with nothing to undo** fails or is cancelled exactly as it always did, and ends as `FAILED` or `CANCELLED`.
+
+### A step that was cut off
+
+Cancelling a run interrupts the steps that are running, and so does a run's own time limit. The card may have been charged although no answer came back. Nobody knows, so the engine assumes that it was, and runs the step's undo first. The same goes for a step with an attempt that was cut off when the engine stopped, and that has not succeeded since. A step still waiting for a place under a limit has not begun, and is left alone.
+
+The reason is written to the journal with the order of the undos, under `cut_off`, and shown in the run's history and beside the step:
+
+```json
+{"t": "compensation_started", "reason": "CANCELLED", "steps": ["charge-card", "reserve-stock"],
+ "cut_off": {"charge-card": "it was running when the run was cancelled, so whether it took effect is not known"}}
+```
+
+- **The step has to have stopped first.** Otherwise it could take effect after its undo. The undo waits until the interrupted step has ended, for at most 30 seconds.
+- **The undo has to work without the step's output,** because there is none. An undo that reads it, as the two above do, is not run for a step that was cut off, since it would be sent with something missing. The other steps are still undone, `cut_off` says what was left, and the console lists it as something to check by hand. To have it undone, name the work by something known beforehand. An `http` step sends `RUN_ID/STEP_ID` as its `Idempotency-Key`, so if the service can refund by that key:
+
+```json
+"undo": {"type": "http",
+         "params": {"method": "POST", "url": "https://payments.internal/refunds",
+                    "body": {"idempotency_key": "{{run.id}}/charge-card"}}}
+```
+
+- **The undo may find nothing to undo,** if the step was cut off before it did anything. It should answer that with success: a `404` from an `http` undo is a failure, and stops the undoing.
+
+### Retrying, cancelling and undoing by hand
 
 **Retry and undo together**
 
 | The run is | `retry` | `compensate` | `cancel` |
 |---|---|---|---|
-| `FAILED` | carries on from the failed step | undoes its completed steps | refused |
-| `CANCELLED` | refused | undoes its completed steps | refused |
+| `FAILED` | carries on from the failed step | undoes what it did | refused |
+| `CANCELLED` | refused | undoes what it did | refused |
 | `COMPENSATING` | refused | refused | stops the undoing where it is; the run becomes `COMPENSATION_FAILED` |
 | `COMPENSATION_FAILED` | carries on undoing from the undo that failed; undos that completed are not run again | refused | refused |
 | `COMPENSATED` | refused: its steps have been undone, so there is nothing to continue from. Start a new run | refused | refused |
@@ -326,11 +350,11 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `DELETE /api/workflows/{name}` | Delete a workflow with all its versions. 409 while runs of it are in progress. Its finished runs are kept, and can still be read, retried and undone; saving a workflow of that name again carries on numbering its versions while any of those runs is remembered |
 | `POST /api/workflows/{name}/runs` | Start a run: `input`, optional `key`. 201, or 200 if the key was already used |
 | `GET /api/runs?status=&workflow=&q=&limit=&offset=` | List runs, newest first; `limit` is up to 500, and `offset` passes over that many to read further back. `q` finds text in a run's id, key, input or error. `status` is `running`, `waiting`, `completed`, `failed`, `cancelled`, `compensating`, `compensated` or `compensation_failed`, or several separated by commas |
-| `GET /api/runs/{id}` | Steps, attempts, outputs and event history. For a run that was undone, `compensation` (why, the order, how many are done, what failed) and an `undo_state` on each step with every attempt |
+| `GET /api/runs/{id}` | Steps, attempts, outputs and event history. For a run that was undone, `compensation` (why, the order, how many are done, what failed) and an `undo_state` on each step with every attempt. A step that was cut off as its run ended has `cut_off`, which says why |
 | `POST /api/runs/{id}/signal` | `name`, `payload`. A signal that arrives before its step is kept for it, and a second of the same name before then is refused with 409; a name that no `wait` step of the run uses is refused with 400 and the names it does wait for, and one whose step has already had its signal, or was skipped, with 409 |
-| `POST /api/runs/{id}/cancel` | Stop a run. Its completed steps are undone if the workflow undoes automatically; `{"undo": true}` or `{"undo": false}` overrides that. On a run that is undoing, stops the undoing |
+| `POST /api/runs/{id}/cancel` | Stop a run. What it did is undone if the workflow undoes automatically; `{"undo": true}` or `{"undo": false}` overrides that. On a run that is undoing, stops the undoing |
 | `POST /api/runs/{id}/retry` | Continue a failed run from the failure, or a run whose undoing failed from the undo that failed |
-| `POST /api/runs/{id}/compensate` | Undo the completed steps of a failed or cancelled run that still has them |
+| `POST /api/runs/{id}/compensate` | Undo the steps of a failed or cancelled run that completed or were cut off, and still stand |
 | `GET /api/stats` | Counts, durations, failing steps, and the 20 steps that have waited longest for a signal; `waiting_count` is how many there are |
 | `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written. Run counts are of the runs the engine remembers, so they are gauges |
 | `GET /api/events` | Server-sent stream that says when something changed |
@@ -366,7 +390,7 @@ curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline", "role": "oper
 
 ## What "durable" means here
 
-Each run is a list of events: `run_started`, `step_started`, `step_failed`, `step_completed`, `step_repeated`, `map_started`, `signal`, `run_finished` and a few more. Undoing has its own: `compensation_started` (with the order), `undo_started`, `undo_failed`, `undo_completed` and `compensation_resumed`. One function applies an event to the run in memory, and it is the only code that changes state. Live operation and recovery both go through it, so a restarted engine is in exactly the state the journal describes.
+Each run is a list of events: `run_started`, `step_started`, `step_failed`, `step_completed`, `step_repeated`, `map_started`, `signal`, `run_finished` and a few more. Undoing has its own: `compensation_started` (with the order, and why a step that did not complete is in it), `undo_started`, `undo_failed`, `undo_completed` and `compensation_resumed`. One function applies an event to the run in memory, and it is the only code that changes state. Live operation and recovery both go through it, so a restarted engine is in exactly the state the journal describes.
 
 The journal is a file of records, each `[length][crc32][payload]`. A record cut short by a crash fails its check on the next start and is dropped. A record that is complete but damaged ends the journal there as well, and since good records may follow it, everything from it on is first copied to `journal.log.damaged-<time>` beside the journal, and the start-up message and the Admin page say so. Only one process may open a data folder. A new journal can be read only by the user the engine runs as, since it holds the inputs, outputs and headers of every run; to let others read it, change its permissions, which a rewrite keeps.
 
@@ -397,7 +421,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-230 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+239 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 The journal is tested against what goes wrong with files. Torn and corrupted tails are cut off or set aside. A stand-in for a disk that fills up writes half of a record and then fails, and the tests check that a step which finished meanwhile is recorded once there is room and not done again, that a cancel which could not be recorded interrupts nothing, that a rewrite of the journal which fails leaves the old one in use, and that everything reads back whole afterwards.
 
@@ -410,6 +434,8 @@ Where `http` steps may call is tested with names that are made up for the test a
 What the server refuses is tested as well as what it does: calls without a key, or with a revoked one; every route with a key of each role; changes sent by a page on another site and requests addressed to a name that is not the server's; bodies over the limit, unknown fields, and wrong methods.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
+
+A step that was cut off is tested by cancelling a run while the step hangs after its effect: it is undone first, the journal on disk says why, and its undo does not start while the step is still at work, even one that ignores being interrupted. So are the cases that differ: a step still waiting for a place, one that failed, one cut off by a stop, a run out of time, items of a list, and an undo that needs the missing output. An engine opened on every prefix of such a run's journal still ends with the step undone.
 
 Every Admin control has tests, and each is checked across a restart by closing the engine and opening a new one on the same folder: a paused engine is still paused and starts nothing, not even the step the stop cut off, until it is resumed; a paused workflow still refuses runs; limits still hold; keys still work and revoked ones still do not; deleted runs do not come back; and the audit trail is intact, also after the journal has been compacted. Limits are tested under load, with runs started from several threads at once and the number of steps running at the same moment recorded, overall and per workflow, before and after each change. The key tests read the journal file and check that no key is in it.
 
@@ -438,7 +464,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - All state changes take one lock. That keeps the event order simple to reason about and is the reason for the throughput ceiling above.
 - A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB; neither may be nested more than 500 levels deep, and nor may a run's input. A step over one of these limits fails without being retried, and says which.
 - Workflows are fixed graphs. One step can be [repeated](#repeating-a-step), and one step can be run [for each item of a list](#going-through-a-list), but not a group of steps together.
-- Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
+- Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was [cut off](#a-step-that-was-cut-off) is undone only if its undo does not read what the step returns. A step that failed or ran into its own `timeout_ms` is taken to have done nothing, and is not undone.
 - `http` steps are kept from internal addresses, not from public ones: there is no list of the only places they may call. Only let trusted people save workflows, since one can send any `BATON_SECRET_` value to any public address. If Java is told to use a proxy, where a call ends up is also up to the proxy.
 - Keys are sent in clear text; put TLS in front for anything beyond a private network. A key's [role](#admin) holds for every workflow: there is no key for only some of them, and a `read` key sees the inputs and outputs of every run.
 - Until a key exists (or `--key` is given), anyone who can reach the port can use the API, and can create the first key. The server listens on 127.0.0.1 unless told otherwise, and warns at start-up when `--host` makes it reachable from other machines with no key. While it is open like this, a change sent by a web page from another site is refused with `403`, so a page open in the same browser cannot drive the engine; the console itself, and clients such as curl, are not affected. For the same reason an open server answers only when it is addressed by an IP address, as `localhost`, or by the name given with `--host`: a page that points its own domain at 127.0.0.1 after it has loaded (DNS rebinding) is refused with `403`. To reach a server by another name, give it a key; with a key any name is accepted.
