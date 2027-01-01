@@ -600,7 +600,7 @@ const RunPage = {
         return h('li', { class: `undo-row u-${u.status}${x.id === sel.id ? ' sel' : ''}`, onclick: () => this.select(x.id) },
           h('span', { class: `ord big u-${u.status}` }, u.order),
           h('div', { class: 'grow' }, h('div', { class: 't' }, pick('undo', x), h('span', { class: 'kind' }, x.undo.type)), h('div', { class: 's', title: note }, note)),
-          h('div', { class: 'tries', 'aria-label': `${u.attempts.length} attempts` }, u.attempts.map((a) => {
+          h('div', { class: 'tries', 'aria-label': plural(u.attempts.length, 'attempt') }, u.attempts.map((a) => {
             const dotEl = h('i', { class: a.error ? (a.interrupted ? 'cut' : 'bad') : a.end ? 'ok' : 'live' });
             tip(dotEl, () => [h('b', {}, `Attempt ${a.n}`), `${dur((a.end || r.now) - a.start)}${a.error ? ` · ${a.error}` : a.end ? ' · succeeded' : ' so far'}`]);
             return dotEl;
@@ -612,8 +612,8 @@ const RunPage = {
     const left = h('div', { class: 'stack' },
       h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Steps'), h('span', { class: 'sub' }, c ? 'Numbers show the order steps were undone in' : 'Select a step to inspect it')), dag(steps, { selected: sel.id, run: r, onSelect: (id) => this.select(id) })),
       undoCard,
-      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Timeline'), h('span', { class: 'sub' }, `${r.attempts} ${r.attempts === 1 ? 'attempt' : 'attempts'} across ${steps.length} steps`)), gantt),
-      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'History'), h('span', { class: 'sub' }, `${r.history.length} events, newest first`)), history));
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Timeline'), h('span', { class: 'sub' }, `${plural(r.attempts, 'attempt')} across ${plural(steps.length, 'step')}`)), gantt),
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'History'), h('span', { class: 'sub' }, `${plural(r.history.length, 'event')}, newest first`)), history));
 
     const side = h('div', { class: 'stack side' }, this.inspector(r, sel),
       h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Run input')), h('div', { class: 'card-body' }, jsonView(r.input))));
@@ -724,7 +724,7 @@ const Workflows = {
       h('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:10px' }, h('h2', { style: 'font-size:15px' }, w.name), h('span', { class: 'badge' }, `v${w.version}`)),
       h('p', {}, w.description || 'No description.'),
       h('div', { class: 'chips' }, w.steps.slice(0, 7).map((x) => h('span', {}, x.id)), w.steps.length > 7 && h('span', {}, `+${w.steps.length - 7}`)),
-      h('div', { class: 'foot' }, h('span', {}, h('b', {}, w.steps.length), ' steps'), h('span', {}, h('b', {}, num(w.runs)), ' runs'), w.compensation && h('span', { title: 'Steps that are undone if a run fails or is cancelled' }, h('b', {}, w.steps.filter((x) => x.undo).length), ' with undo'), w.active > 0 && h('span', {}, h('span', { class: 'dot s-RUNNING', style: 'margin-right:6px' }), h('b', {}, w.active), ' active'))))
+      h('div', { class: 'foot' }, h('span', {}, h('b', {}, w.steps.length), w.steps.length === 1 ? ' step' : ' steps'), h('span', {}, h('b', {}, num(w.runs)), w.runs === 1 ? ' run' : ' runs'), w.compensation && h('span', { title: 'Steps that are undone if a run fails or is cancelled' }, h('b', {}, w.steps.filter((x) => x.undo).length), ' with undo'), w.active > 0 && h('span', {}, h('span', { class: 'dot s-RUNNING', style: 'margin-right:6px' }), h('b', {}, w.active), ' active'))))
       : [h('div', { class: 'card empty', style: 'grid-column:1/-1' }, h('b', {}, 'No workflows yet'), 'Create one to start running it.')]));
   },
 };
@@ -772,7 +772,7 @@ const WorkflowPage = {
         h('div', { class: 'stack' },
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Steps'), h('span', { class: 'sub' }, `${plural(w.steps.length, 'step')}, left to right${w.timeout_ms ? ` · a run may take ${dur(w.timeout_ms)}` : ''}`)), dag(w.steps),
             w.compensation && h('div', { class: 'undo-note' }, undoGlyph(14),
-              h('span', {}, h('b', {}, `${undoable.length} of ${w.steps.length} steps can be undone. `), w.compensation === 'manual'
+              h('span', {}, h('b', {}, `${undoable.length} of ${plural(w.steps.length, 'step')} can be undone. `), w.compensation === 'manual'
                 ? 'A run that fails or is cancelled stops as it is; a person then retries it or asks for its completed steps to be undone.'
                 : 'When a run fails for good or is cancelled, the ones that completed are undone, newest first.'))),
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Definition')), h('div', { class: 'card-body' }, fill(jsonView(w.definition), { style: 'max-height:520px' }, [])))),
@@ -806,7 +806,7 @@ const Editor = {
     const check = async () => {
       try {
         const d = await api('/workflows/validate', { method: 'POST', body: parse() });
-        msg.replaceChildren(h('div', { class: 'okmsg' }, `This workflow is valid: ${d.workflow.steps.length} steps.`));
+        msg.replaceChildren(h('div', { class: 'okmsg' }, `This workflow is valid: ${plural(d.workflow.steps.length, 'step')}.`));
         preview.replaceChildren(dag(d.workflow.steps));
         return true;
       } catch (e) { msg.replaceChildren(h('div', { class: 'err' }, e.message)); return false; }
