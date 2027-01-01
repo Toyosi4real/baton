@@ -549,7 +549,10 @@ const RunPage = {
       : r.status === 'COMPENSATED' ? h('div', { class: 'banner s-COMPENSATED' }, h('b', {}, 'Undone. '), `${cause}. ${c.total === 1 ? `The step it had completed was undone: ${c.order[0]}.` : `What it had completed was undone, newest first: ${list(c.order)}.`}`)
       : r.status === 'COMPENSATION_FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Undo failed. '), `${c.error.replace(/^t/, 'T')}. Still in place: ${still.join(', ')}. Resume to carry on from where it stopped.`, h('div', { class: 'why' }, `The run stopped because: ${cause.replace(/^[ST]/, (m) => m.toLowerCase())}.`))
       : r.status === 'FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Failed. '), r.error, r.can_undo && h('div', { class: 'why' }, 'Its completed steps have not been undone. Retry to carry on from the failure, or undo them.'))
-      : r.waiting_for ? h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Paused. '), `Waiting for the '${r.waiting_for}' signal. Send it from the step panel.`) : null;
+      : r.waiting_for ? h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Paused. '), (() => {
+        const asks = steps.filter((x) => x.status === 'WAITING' && x.wait_kind === 'signal');
+        return [`Waiting for ${asks.length === 1 ? 'the signal' : 'the signals'} `, asks.map((x, i) => [i > 0 && (i === asks.length - 1 ? ' and ' : ', '), h('button', { class: 'pick inline', type: 'button', 'data-focus': `ask-${x.id}`, onclick: () => this.select(x.id) }, `'${x.signal}'`)]), '. Choose ', asks.length === 1 ? 'it' : 'one', ' to send it from the step panel.'];
+      })()) : null;
 
     // The name in a row is a button, for the keyboard; pressing it is a click, which the row around it answers.
     const pick = (where, x) => h('button', { class: 'pick', type: 'button', 'data-focus': `${where}-${x.id}`, 'aria-pressed': String(x.id === sel.id) }, x.id);

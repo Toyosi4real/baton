@@ -271,7 +271,7 @@ pre.json .k { color: var(--accent); } pre.json .s { color: var(--completed); } p
 .chips { display: flex; gap: 5px; flex-wrap: wrap; }
 .chips span { font: 11px var(--mono); padding: 2px 7px; border-radius: 6px; background: var(--surface-3); color: var(--text-2); }
 
-.banner a.inline, a.inline { color: var(--accent); font-weight: 600; white-space: nowrap; }
+.banner a.inline, a.inline, .pick.inline { color: var(--accent); font-weight: 600; white-space: nowrap; }
 .banner a.inline:hover { text-decoration: underline; }
 .tag.warn { background: color-mix(in srgb, var(--waiting) 16%, transparent); color: var(--waiting); }
 .ctl { display: flex; align-items: center; gap: 16px; }
