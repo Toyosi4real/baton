@@ -298,6 +298,7 @@ public final class Api implements AutoCloseable {
     if (p.length == 2 && p[1].equals("bulk")) {
       if (m.equals("GET")) {
         Map<String, String> q = query(x);
+        if (!q.containsKey("action") || !q.containsKey("workflow")) throw new IllegalArgumentException("say what to count with ?action=retry_failed or cancel_waiting, and &workflow=name");
         json(x, 200, engine.bulkPreview(q.get("action"), q.get("workflow")));
         return;
       }

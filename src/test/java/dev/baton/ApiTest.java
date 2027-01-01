@@ -828,4 +828,12 @@ class ApiTest {
     assertEquals("{\"id\":1}\n{\"id\":2}\n", readAsJson("{\"id\":1}\n{\"id\":2}\n").textValue());
     assertEquals(1, readAsJson("{\"id\":1}\n\n").path("id").asInt());
   }
+
+  @Test void aBulkPreviewSaysWhatItIsMissing() throws Exception {
+    for (String q : new String[] {"", "?action=retry_failed", "?workflow=w"}) {
+      HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(base + "/api/admin/bulk" + q)).header("Authorization", "Bearer s3cret").build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(400, r.statusCode(), q);
+      assertTrue(r.body().contains("say what to count"), r.body());
+    }
+  }
 }
