@@ -116,7 +116,9 @@ const state = { key: sessionStorage.getItem('baton-key') || '', meta: null, page
 async function api(path, opts = {}) {
   const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}) };
   if (state.key) headers.Authorization = `Bearer ${state.key}`;
-  const res = await fetch(`/api${path}`, { method: opts.method || 'GET', headers, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: opts.signal });
+  let res;
+  try { res = await fetch(`/api${path}`, { method: opts.method || 'GET', headers, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: opts.signal }); }
+  catch { throw Object.assign(new Error('The engine cannot be reached.'), { unreachable: true }); }
   if (res.status === 401) { showGate(true); throw new Error('key needed'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `the engine answered ${res.status}`);
@@ -281,6 +283,7 @@ const Overview = {
           h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Steps that fail most'), h('span', { class: 'sub' }, 'failed attempts')), h('div', { class: 'list', id: 'flaky' })))),
       h('div', { class: 'foot-note', id: 'storage' }));
   },
+  fail(e) { $('#paused-note').replaceChildren(h('div', { class: 'err', style: 'margin-bottom:16px' }, e.message)); },
   async update() {
     const d = await load('/stats');
     const t = d.totals, undone = t.compensated || 0, stuck = t.compensation_failed || 0, finished = t.completed + t.failed + undone + stuck;
@@ -392,6 +395,7 @@ const Runs = {
     }).catch(() => {});
   },
   fail(e) {
+    if (e.unreachable && $('#runs-table').hasChildNodes()) return;   // what it says is a little old, which the 'Reconnecting' above it shows
     $('#runs-table').replaceChildren(h('div', { class: 'empty' }, h('b', {}, 'The runs could not be listed'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: '#/runs' }, 'Show every run'))));
     $('#runs-foot').replaceChildren();
   },
@@ -483,7 +487,11 @@ const RunPage = {
     this.tick = setInterval(() => { if (this.data && inProgress(this.data)) refresh(600); }, 1500);
   },
   unmount() { clearInterval(this.tick); },
-  fail(e) { $('#run').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This run is not available'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: Runs.href() }, 'Back to runs'))))); },
+  fail(e) {
+    if (e.unreachable && this.data) return;
+    this.sig = null;   // what is drawn is this message, so the run is drawn again even if nothing about it has changed
+    $('#run').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This run is not available'), e.message, h('div', { style: 'margin-top:14px' }, h('a', { class: 'btn', href: Runs.href() }, 'Back to runs')))));
+  },
   select(id) {
     // Choosing a step draws the page again, so what the keyboard was on is found again in the new one.
     const key = focusKey(document.activeElement);
@@ -706,6 +714,7 @@ const Workflows = {
         h('a', { class: 'btn primary', href: '#/workflows/new' }, 'New workflow')),
       h('div', { class: 'wf-grid', id: 'wfs' }));
   },
+  fail(e) { if (!$('#wfs').hasChildNodes()) $('#wfs').replaceChildren(h('div', { class: 'card empty', style: 'grid-column:1/-1' }, h('b', {}, 'The workflows could not be listed'), e.message)); },
   async update() {
     const d = await load('/workflows');
     $('#wfs').replaceChildren(...(d.workflows.length ? d.workflows.map((w) => h('a', { class: 'card wf-card', href: `#/workflows/${w.name}` },
@@ -890,7 +899,7 @@ const Admin = {
     this.tick = setInterval(() => refresh(600), 2000);
   },
   unmount() { clearInterval(this.tick); },
-  fail(e) { const n = $('#admin-note'); if (n) n.replaceChildren(h('div', { class: 'err', style: 'margin-bottom:16px' }, `The engine could not be reached: ${e.message}`)); },
+  fail(e) { const n = $('#admin-note'); if (n) n.replaceChildren(h('div', { class: 'err', style: 'margin-bottom:16px' }, e.unreachable ? e.message : `The engine could not answer: ${e.message}`)); },
 
   async update() {
     const d = await load('/admin');
