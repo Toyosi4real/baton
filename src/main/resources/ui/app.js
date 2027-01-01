@@ -174,13 +174,13 @@ function focusKey(el) {
   return null;
 }
 
-let refreshTimer = null, refreshing = false, again = false;
+let refreshTimer = null, refreshing = false, again = Infinity;
 function refresh(delay) {
   if (refreshTimer) { if (delay > 0) return; clearTimeout(refreshTimer); }
   refreshTimer = setTimeout(async () => {
     refreshTimer = null;
     if (pressing) { refresh(150); return; }
-    if (refreshing) { again = true; return; }
+    if (refreshing) { again = Math.min(again, delay); return; }   // someone who asked for a change is not made to wait like a tick of the stream
     refreshing = true;
     const focused = document.activeElement, key = focusKey(focused), visit = state.visit;
     try { if (state.page && state.page.update && !document.hidden) await state.page.update(); }
@@ -190,7 +190,7 @@ function refresh(delay) {
       if (same) same.focus({ preventScroll: true });
     }
     refreshing = false;
-    if (again) { again = false; refresh(visit === state.visit ? 600 : 0); }
+    if (again < Infinity) { const wait = visit === state.visit ? again : 0; again = Infinity; refresh(wait); }
   }, delay);
 }
 
