@@ -34,8 +34,12 @@ public final class Defs {
   /** How to reverse a step that completed, should the run later fail or be cancelled. */
   public record Undo(String type, JsonNode params, Retry retry, long timeoutMs) {}
 
+  /** Runs a step again, after it succeeded, until a condition on what it returned is true; and how often at the most. */
+  public record Repeat(String until, Expr.Node cond, int maxTimes, long delayMs) {}
+
+  /** @param repeat null for a step that is done once it has succeeded */
   public record Step(String id, String type, List<String> needs, JsonNode params, Retry retry, long timeoutMs,
-                     String when, Expr.Node cond, Undo undo) {}
+                     String when, Expr.Node cond, Undo undo, Repeat repeat) {}
 
   /**
    * @param autoCompensate whether a run that fails or is cancelled undoes its completed steps by itself,
@@ -55,6 +59,8 @@ public final class Defs {
   }
 
   private static final Pattern NAME = Pattern.compile("[a-z0-9][a-z0-9_-]{0,62}");
+  /** Every time a step runs is kept with its run, so there has to be an end to it. */
+  private static final int MAX_REPEATS = 1000;
   private static final long MAX_WAIT_MS = 366L * 24 * 3600 * 1000;
 
   static Workflow parse(JsonNode j, int version, Map<String, Steps.Handler> handlers) {
@@ -147,7 +153,9 @@ public final class Defs {
       // A definition saved before steps could be undone may hold anything under "undo"; it was ignored then and still is.
       Undo undo = null;
       try { undo = undo(s.get("undo"), id, type, handlers, checkParams); } catch (Invalid e) { if (checkParams) throw e; }
-      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id, checkParams), timeout, when, cond, undo));
+      Repeat repeat = null;
+      try { repeat = repeat(s.get("repeat"), id, type, checkParams); } catch (Invalid e) { if (checkParams) throw e; }   // ignored before there was such a thing, like an undo
+      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id, checkParams), timeout, when, cond, undo, repeat));
     }
 
     for (Step s : byId.values())
@@ -200,6 +208,37 @@ public final class Defs {
           default -> throw new Invalid("step '" + s.id() + "' reads '" + shown + "'; a path starts with input, steps, run or secret");
         }
       }
+    }
+
+    // The condition of a repeat is looked at each time its step has succeeded, so it can read what that step returned.
+    for (Step s : byId.values()) {
+      if (s.repeat() == null || !checkParams) continue;
+      List<List<String>> refs = new ArrayList<>();
+      Expr.refs(s.repeat().cond(), refs);
+      Set<String> anc = ancestors(s.id(), byId, before);
+      String who = "the repeat of step '" + s.id() + "'", own = "steps." + s.id() + ".output";
+      boolean looks = false;
+      for (List<String> r : refs) {
+        String shown = String.join(".", r);
+        switch (r.get(0)) {
+          case "input" -> { }
+          case "run" -> runPath(r, who);
+          case "secret" -> throw new Invalid(who + " reads a secret in its 'until'; a secret can only be used in params");
+          case "steps" -> {
+            if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
+              throw new Invalid(who + " reads '" + shown + "'; use steps.ID.output or steps.ID.status");
+            if (!byId.containsKey(r.get(1))) throw new Invalid(who + " reads '" + shown + "', but there is no step '" + r.get(1) + "'");
+            if (r.get(1).equals(s.id())) {
+              if (r.get(2).equals("status")) throw new Invalid(who + " reads '" + shown + "', its own status, which is the same every time; read " + own);
+              looks = true;
+            } else if (!anc.contains(r.get(1))) {
+              throw new Invalid(who + " reads '" + shown + "', but '" + r.get(1) + "' is not certain to finish before '" + s.id() + "'; add it to 'needs'");
+            }
+          }
+          default -> throw new Invalid(who + " reads '" + shown + "'; a path starts with input, steps or run");
+        }
+      }
+      if (!looks) throw new Invalid(who + " has an 'until' that does not look at what the step returned, so repeating it could not change the answer; read " + own);
     }
 
     // An undo runs after its step completed, so it can read that step and whatever was certain to finish before it.
@@ -285,13 +324,28 @@ public final class Defs {
       throw new Invalid(who + " reads '" + String.join(".", r) + "'; the run has only run.id and run.workflow");
   }
 
+  private static Repeat repeat(JsonNode r, String id, String type, boolean checkParams) {
+    if (r == null || r.isNull()) return null;
+    String who = "step '" + id + "': ";
+    if (!r.isObject()) throw new Invalid(who + "'repeat' must be an object with 'until' and 'max_times'");
+    if (Steps.NATIVE.contains(type)) throw new Invalid(who + "a " + type + " step cannot have a 'repeat'; put it on the step whose result is being waited for");
+    if (checkParams) known(r, REPEAT_FIELDS, "the 'repeat' of step '" + id + "'", "It");
+    JsonNode until = r.get("until");
+    if (until == null || !until.isTextual() || until.textValue().isBlank())
+      throw new Invalid(who + "'repeat' needs an 'until', the condition that ends it, such as \"steps." + id + ".output.body.ready == true\"");
+    Expr.Node cond;
+    try { cond = Expr.parse(until.textValue(), checkParams); } catch (IllegalArgumentException e) { throw new Invalid(who + "'until' is not valid: " + e.getMessage()); }
+    if (!r.hasNonNull("max_times")) throw new Invalid(who + "'repeat' needs 'max_times', the most times the step may run, from 1 to " + MAX_REPEATS);
+    return new Repeat(until.textValue(), cond, (int) longField(r, "max_times", 1, 1, MAX_REPEATS, id), longField(r, "delay_ms", 1000, 0, 86_400_000, id));
+  }
+
   private static Undo undo(JsonNode u, String id, String stepType, Map<String, Steps.Handler> handlers, boolean checkParams) {
     if (u == null || u.isNull()) return null;
     String who = "step '" + id + "': ";
     if (!u.isObject()) throw new Invalid(who + "'undo' must be an object with a 'type' and 'params', like a step");
     if (stepType.equals("sleep")) throw new Invalid(who + "a sleep step changes nothing, so it cannot have an 'undo'");
     if (stepType.equals("wait")) throw new Invalid(who + "a wait step changes nothing, so it cannot have an 'undo'; put the undo on the step that acts on the signal");
-    for (String field : List.of("needs", "when", "undo", "id"))
+    for (String field : List.of("needs", "when", "undo", "id", "repeat"))
       if (u.has(field)) throw new Invalid(who + "an undo cannot have '" + field + "'; it runs only when its step completed and the run is being undone");
     if (checkParams) known(u, UNDO_FIELDS, "the undo of step '" + id + "'", "An undo");
     String type = u.path("type").asText("");
@@ -320,7 +374,8 @@ public final class Defs {
   }
 
   private static final List<String> WORKFLOW_FIELDS = List.of("name", "description", "steps", "timeout_ms", "compensation", "example_input");
-  private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo");
+  private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo", "repeat");
+  private static final List<String> REPEAT_FIELDS = List.of("until", "max_times", "delay_ms");
   private static final List<String> UNDO_FIELDS = List.of("type", "params", "retry", "timeout_ms");
   private static final List<String> RETRY_FIELDS = List.of("max_attempts", "backoff_ms", "multiplier", "max_backoff_ms");
 

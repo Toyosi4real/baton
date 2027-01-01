@@ -270,12 +270,12 @@ function dag(steps, opts = {}) {
     const u = x.undo_state, marked = u || x.undo, room = u ? 13 : marked ? 16 : 19;
     const label = x.id.length > room ? `${x.id.slice(0, room - 1)}…` : x.id;
     const sub = u ? `${x.type} · ${undoWord(u, opts.run).toLowerCase()}`
-      : x.status ? `${x.type} · ${(WORDS[x.status] || x.status).toLowerCase()}` : `${x.type}${x.when ? ' · conditional' : ''}${x.max_attempts > 1 ? ` · ${x.max_attempts} tries` : ''}`;
+      : x.status ? `${x.type} · ${(WORDS[x.status] || x.status).toLowerCase()}` : `${x.type}${x.when ? ' · conditional' : ''}${x.repeat ? ` · up to ${x.repeat.max_times}×` : x.max_attempts > 1 ? ` · ${x.max_attempts} tries` : ''}`;
     const mark = u ? s('g', { class: 'undo-mark', transform: `translate(${W - 40} 5)` },
         s('rect', { width: 34, height: 17, rx: 8.5 }), s('g', { transform: 'translate(5 2.5)' }, undoIcon()), s('text', { x: 25, y: 12.5, 'text-anchor': 'middle' }, u.order))
       : marked ? s('g', { class: 'undo-mark plain', transform: `translate(${W - 26} 5)` }, s('rect', { width: 20, height: 17, rx: 8.5 }), s('g', { transform: 'translate(4 2.5)' }, undoIcon())) : null;
     const g = s('g', { class: `node${x.status ? ` s-${x.status}` : ''}${u ? ` u-${u.status}` : ''}${opts.selected === x.id ? ' sel' : ''}`, transform: `translate(${p.x} ${p.y})`, tabindex: opts.onSelect ? 0 : null, role: opts.onSelect ? 'button' : null, 'aria-pressed': opts.onSelect ? String(opts.selected === x.id) : null, 'data-focus': opts.onSelect ? `node-${x.id}` : null },
-      s('title', {}, `${x.id}${x.when ? `\nwhen ${x.when}` : ''}${u ? `\nundo ${u.order}: ${undoWord(u, opts.run).toLowerCase()}` : marked ? '\nhas an undo' : ''}`),
+      s('title', {}, `${x.id}${x.when ? `\nwhen ${x.when}` : ''}${x.repeat ? `\nrepeats until ${x.repeat.until}` : ''}${u ? `\nundo ${u.order}: ${undoWord(u, opts.run).toLowerCase()}` : marked ? '\nhas an undo' : ''}`),
       s('rect', { width: W, height: H, rx: 10 }),
       s('circle', { cx: 14, cy: H / 2, r: 4 }),
       s('text', { x: 26, y: 18 }, label),
@@ -492,6 +492,7 @@ const EVENT_TEXT = {
   run_started: () => ['Run started', 'RUNNING'],
   step_started: (e) => [`${e.step} started${e.attempt > 1 ? ` (attempt ${e.attempt})` : ''}`, 'RUNNING'],
   step_waiting: (e) => [e.kind === 'timer' ? `${e.step} is sleeping until ${at(e.until)}` : `${e.step} is waiting for the '${e.signal}' signal`, 'WAITING'],
+  step_repeated: (e) => [`${e.step} succeeded (time ${e.time}), but its condition is not met yet - running it again in ${dur(Math.max(0, e.next_at - e.ts))}`, 'WAITING'],
   step_completed: (e) => [`${e.step} completed`, 'COMPLETED'],
   step_failed: (e) => [`${e.step} ${e.interrupted ? 'was interrupted' : 'failed'}: ${e.error}${e.retry_at ? e.interrupted ? ' - running it again' : ` - trying again in ${dur(e.retry_at - e.ts)}` : ''}`, e.retry_at ? 'RETRYING' : 'FAILED'],
   step_skipped: (e) => [`${e.step} skipped - ${e.reason}`, 'SKIPPED'],
@@ -592,7 +593,7 @@ const RunPage = {
             const end = a.end || r.now, live = !a.end && r.status === 'RUNNING';
             const st = a.error ? (a.interrupted ? 'CANCELLED' : 'FAILED') : live ? (waits ? 'WAITING' : 'RUNNING') : waits ? 'WAITING' : x.status === 'CANCELLED' && !a.end ? 'CANCELLED' : 'COMPLETED';
             const bar = h('i', { class: `s-${st}${waits ? ' wait' : ''}${live ? ' live' : ''}`, style: `left:${pct(a.start)};width:max(3px, calc(${pct(end)} - ${pct(a.start)}))` });
-            tip(bar, () => [h('b', {}, `${x.id} · attempt ${a.n}`), `${dur(end - a.start)}${a.error ? ` · ${a.error}` : live ? ' so far' : ''}`]);
+            tip(bar, () => [h('b', {}, `${x.id} · attempt ${a.n}`), `${dur(end - a.start)}${a.error ? ` · ${a.error}` : a.repeated ? ' · condition not met yet' : live ? ' so far' : ''}`]);
             return bar;
           }), x.undo_state && x.undo_state.attempts.map((a) => {
             // The undo's attempts sit on the same line as the step's, further along, ringed so they read as the way back.
@@ -684,19 +685,21 @@ const RunPage = {
           h('dt', {}, 'Type'), h('dd', {}, x.type),
           h('dt', {}, 'Runs after'), h('dd', {}, x.needs.length ? x.needs.join(', ') : 'nothing - it starts the run'),
           x.when && [h('dt', {}, 'Only when'), h('dd', { class: 'mono' }, x.when)],
-          h('dt', {}, 'Attempts'), h('dd', {}, `${x.attempts.length}${x.max_attempts > 1 ? ` of up to ${x.max_attempts}` : ''}`),
+          h('dt', {}, 'Attempts'), h('dd', {}, x.repeat ? x.attempts.length : `${x.attempts.length}${x.max_attempts > 1 ? ` of up to ${x.max_attempts}` : ''}`),
+          x.repeat && [h('dt', {}, 'Repeats until'), h('dd', { class: 'mono' }, x.repeat.until), h('dt', {}, 'Times'), h('dd', {}, `${x.times} of up to ${x.repeat.max_times}, ${x.repeat.delay_ms ? `${dur(x.repeat.delay_ms)} apart` : 'with no wait between'}`)],
           x.timeout_ms && [h('dt', {}, 'Time limit'), h('dd', {}, dur(x.timeout_ms))],
           total != null && [h('dt', {}, 'Time'), h('dd', {}, dur(total))],
           x.status === 'RETRYING' && [h('dt', {}, 'Next try'), h('dd', {}, `in ${dur(Math.max(0, x.wake_at - r.now))}`)],
-          x.status === 'WAITING' && x.wake_at > 0 && [h('dt', {}, x.wait_kind === 'timer' ? 'Wakes' : 'Gives up'), h('dd', {}, `in ${dur(Math.max(0, x.wake_at - r.now))}`)]),
+          x.status === 'WAITING' && x.wake_at > 0 && [h('dt', {}, x.wait_kind === 'timer' ? 'Wakes' : x.wait_kind === 'repeat' ? 'Runs again' : 'Gives up'), h('dd', {}, `in ${dur(Math.max(0, x.wake_at - r.now))}`)]),
         waitingSignal && form,
         x.error && x.status !== 'COMPLETED' && [h('div', { class: 'section-label' }, x.status === 'RETRYING' ? 'Last error' : 'Error'), h('div', { class: 'err' }, x.error)],
         // Once a step's undo has begun, that is what the reader came for, so it goes above the step's own details.
         x.undo_state && this.undoPanel(r, x),
-        x.attempts.length > 1 && [h('div', { class: 'section-label' }, 'Attempts'),
-          h('div', { class: 'attempts' }, x.attempts.map((a) => h('div', { class: 'attempt' }, h('span', { class: 'n' }, `#${a.n}`), h('span', { class: 'm' }, a.error || (a.end ? 'succeeded' : 'in progress')), h('span', { class: 'muted' }, dur((a.end || r.now) - a.start)))))],
+        // A step that repeats can have a thousand of them; the timeline and the history have them all.
+        x.attempts.length > 1 && [h('div', { class: 'section-label' }, x.attempts.length > 50 ? `Attempts, the last 50 of ${num(x.attempts.length)}` : 'Attempts'),
+          h('div', { class: 'attempts' }, x.attempts.slice(-50).map((a) => h('div', { class: 'attempt' }, h('span', { class: 'n' }, `#${a.n}`), h('span', { class: 'm' }, a.error || (a.repeated ? 'succeeded, condition not met yet' : a.end ? 'succeeded' : 'in progress')), h('span', { class: 'muted' }, dur((a.end || r.now) - a.start)))))],
         x.resolved_params !== undefined && Object.keys(x.resolved_params || {}).length > 0 && labelled('Parameters, as this run filled them in', x.resolved_params, 'the parameters'),
-        x.output !== undefined && labelled('Output', x.output, 'the output'),
+        x.output !== undefined && labelled(x.repeat && x.status !== 'COMPLETED' ? 'Latest output' : 'Output', x.output, 'the output'),
         !x.undo_state && this.undoPanel(r, x),
         x.status === 'PENDING' && h('p', { class: 'muted', style: 'margin:14px 0 0' }, 'This step has not started. It runs once the steps before it finish.'),
         x.status === 'SKIPPED' && h('p', { class: 'muted', style: 'margin:14px 0 0' }, 'Skipped because its condition was false. Steps after it still run.')));
@@ -856,7 +859,7 @@ const Editor = {
     };
     put(main,
       h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, from ? `New version of ${from}` : 'New')),
-      h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. {{secret.NAME}} in an http step is the server\'s BATON_SECRET_NAME, and is never stored. Give a step an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
+      h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. {{secret.NAME}} in an http step is the server\'s BATON_SECRET_NAME, and is never stored. Give a step a "repeat" (until and max_times) to run it until what it returns is ready, or an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
       fromVersion && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${fromVersion}, as it was. `), 'Saving it makes it the newest version; the versions since are kept.'),
       kept,
       h('div', { class: 'stack' },

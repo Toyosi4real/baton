@@ -138,6 +138,7 @@ public final class Engine implements AutoCloseable {
     long end;
     String error;
     boolean interrupted;
+    boolean repeated;   // it succeeded, and the step is to run again all the same
     Attempt(int n, long start) { this.n = n; this.start = start; }
   }
 
@@ -146,13 +147,17 @@ public final class Engine implements AutoCloseable {
     int attempt;        // number of the latest attempt
     int failures;       // failed attempts that count towards the retry limit
     long startedAt, endedAt, wakeAt;
-    String waitKind;    // "timer" or "signal" while WAITING
+    int times;          // how often it has succeeded, for a step that repeats
+    int timesBefore;    // of those, how many were before the run was last retried, which gives it its full number again
+    String waitKind;    // "timer", "signal", or "repeat" between two times, while WAITING
     String signal;
     JsonNode params, output;
     String error;
     final List<Attempt> attempts = new ArrayList<>();
     long completedSeq;  // its place among the run's completed steps, 1 for the first
     UndoState undo;     // null unless the run is, or was, undoing this step
+
+    boolean repeating() { return status == StepStatus.WAITING && "repeat".equals(waitKind); }
   }
 
   private static final class UndoState {
@@ -450,8 +455,20 @@ public final class Engine implements AutoCloseable {
         st.endedAt = ts;
         st.wakeAt = 0;
         st.completedSeq = ++r.completions;
+        st.times++;
         if (!st.attempts.isEmpty()) st.attempts.get(st.attempts.size() - 1).end = ts;
         if ("signal".equals(st.waitKind) && st.signal != null) r.signals.remove(st.signal);
+      }
+      case "step_repeated" -> {
+        Attempt a = st.attempts.get(st.attempts.size() - 1);
+        a.end = ts;
+        a.repeated = true;
+        st.status = StepStatus.WAITING;
+        st.waitKind = "repeat";
+        st.wakeAt = e.get("next_at").asLong();
+        st.output = e.get("output");
+        st.times++;
+        st.failures = 0;   // each time has its own retries
       }
       case "step_failed" -> {
         boolean interrupted = e.path("interrupted").asBoolean(false);
@@ -462,6 +479,7 @@ public final class Engine implements AutoCloseable {
           a.interrupted = interrupted;
         }
         if (!interrupted) st.failures++;
+        if (e.has("output")) { st.output = e.get("output"); st.times++; }   // it ran for the last time it may, and this is what it returned
         st.error = e.path("error").asText();
         long retryAt = e.path("retry_at").asLong(0);
         if (retryAt > 0) { st.status = StepStatus.RETRYING; st.wakeAt = retryAt; }
@@ -569,6 +587,8 @@ public final class Engine implements AutoCloseable {
           if (s.status == StepStatus.FAILED || s.status == StepStatus.CANCELLED) {
             s.status = StepStatus.PENDING;
             s.failures = 0;
+            s.timesBefore = s.times;
+            s.output = null;
             s.error = null;
             s.endedAt = 0;
           }
@@ -755,7 +775,8 @@ public final class Engine implements AutoCloseable {
     emit(e);
     String runId = run.id;
     String workflow = run.def.name();
-    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, workflow, s, attempt, filled.sent())));
+    int time = run.steps.get(s.id()).times + 1;
+    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, workflow, s, attempt, time, filled.sent())));
   }
 
   /** How one attempt went: a result, or an error, whether trying again could help, and how long to leave it first at the least. */
@@ -846,8 +867,8 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Runs one attempt of a step on its own thread, then records how it went. */
-  private void execute(String runId, String workflow, Defs.Step s, int attempt, Sent sent) {
-    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, sent.params(), false, s.timeoutMs()), s.timeoutMs(), sent.secrets());
+  private void execute(String runId, String workflow, Defs.Step s, int attempt, int time, Sent sent) {
+    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, sent.params(), false, s.timeoutMs(), time), s.timeoutMs(), sent.secrets());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
     try { recordStep(runId, s, attempt, o); } finally { settled(); }
@@ -864,10 +885,12 @@ public final class Engine implements AutoCloseable {
         if (run == null || run.status != RunStatus.RUNNING) return;
         StepState st = run.steps.get(s.id());
         if (st.status != StepStatus.RUNNING || st.attempt != attempt) return;
-        if (o.err() == null) {
+        if (o.err() == null && (s.repeat() == null || satisfied(run, s, o.out()))) {
           ObjectNode e = ev("step_completed", run).put("step", s.id()).put("attempt", attempt);
           e.set("output", o.out());
           emit(e);
+        } else if (o.err() == null) {
+          repeat(run, s, st, attempt, o.out());
         } else {
           int failures = st.failures + 1;
           long retryAt = o.retryAt(s.retry(), failures);
@@ -884,6 +907,30 @@ public final class Engine implements AutoCloseable {
       }
       try { Thread.sleep(JOURNAL_RETRY_MS); } catch (InterruptedException ie) { return; }
     }
+  }
+
+  /** Whether what a step returned this time is what its 'until' asks for. */
+  private boolean satisfied(Run run, Defs.Step s, JsonNode out) {
+    ObjectNode ctx = context(run);
+    ((ObjectNode) ctx.get("steps").get(s.id())).set("output", out);
+    return Expr.truthy(Expr.eval(s.repeat().cond(), ctx));
+  }
+
+  /** Records that a step is to run once more, or, if it has run as often as it may, that it failed. Caller holds the lock. */
+  private void repeat(Run run, Defs.Step s, StepState st, int attempt, JsonNode out) {
+    int time = st.times - st.timesBefore + 1, most = s.repeat().maxTimes();
+    if (time >= most) {
+      ObjectNode e = ev("step_failed", run).put("step", s.id()).put("attempt", attempt)
+          .put("error", "it ran " + (most == 1 ? "once" : most + " times") + ", the most it may, and its 'until' was still false: " + s.repeat().until()).put("retry_at", 0);
+      e.set("output", out);
+      emit(e);
+      return;
+    }
+    long next = now() + s.repeat().delayMs();
+    ObjectNode e = ev("step_repeated", run).put("step", s.id()).put("attempt", attempt).put("time", time).put("next_at", next);
+    e.set("output", out);
+    emit(e);
+    schedule(run.id, s.id(), next - now());
   }
 
   // ---------------------------------------------------------------- undoing a run
@@ -1049,7 +1096,7 @@ public final class Engine implements AutoCloseable {
     set(runId + "/" + stepId, timers.schedule(() -> onTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS));
   }
 
-  /** A sleep ended, a wait ran out of time, or it is time to try a failed step again. */
+  /** A sleep ended, a wait ran out of time, or it is time to try a failed step again or to repeat one. */
   private void onTimer(String runId, String stepId) {
     lock.lock();
     try {
@@ -1061,7 +1108,7 @@ public final class Engine implements AutoCloseable {
       long now = now();
       if ((st.status == StepStatus.WAITING || st.status == StepStatus.RETRYING) && st.wakeAt > now) {
         schedule(runId, stepId, st.wakeAt - now);
-      } else if (st.status == StepStatus.WAITING && st.wakeAt > 0) {
+      } else if (st.status == StepStatus.WAITING && !st.repeating() && st.wakeAt > 0) {
         if ("timer".equals(st.waitKind)) {
           ObjectNode e = ev("step_completed", run).put("step", stepId).put("attempt", st.attempt);
           e.putObject("output").put("slept_ms", now - st.attempts.get(st.attempts.size() - 1).start);
@@ -1071,7 +1118,7 @@ public final class Engine implements AutoCloseable {
               .put("error", "no '" + st.signal + "' signal arrived within " + s.params().path("timeout_ms").asLong() + " ms").put("retry_at", 0));
         }
         advance(run);
-      } else if (st.status == StepStatus.RETRYING && !paused && !draining) {   // a paused engine tries again when it is resumed
+      } else if ((st.status == StepStatus.RETRYING || st.repeating()) && !paused && !draining) {   // a paused engine tries again when it is resumed
         Filled filled = fill(s.params(), run);
         if (filled.error() == null) dispatch(run, s, st.attempt + 1, filled);
         else { failUnfilled(run, stepId, st.attempt + 1, filled.error(), false); advance(run); }
@@ -1611,8 +1658,8 @@ public final class Engine implements AutoCloseable {
       follow(() -> {
         for (Run run : new ArrayList<>(runs.values())) {
           if (run.status == RunStatus.RUNNING) {
-            // A retry whose time came during the pause was left alone; its timer is set again and fires at once.
-            run.steps.forEach((id, st) -> { if (st.status == StepStatus.RETRYING) schedule(run.id, id, st.wakeAt - now()); });
+            // A retry, or a repeat, whose time came during the pause was left alone; its timer is set again and fires at once.
+            run.steps.forEach((id, st) -> { if (st.status == StepStatus.RETRYING || st.repeating()) schedule(run.id, id, st.wakeAt - now()); });
             advance(run);
           } else if (run.status == RunStatus.COMPENSATING) {
             for (String id : run.undoOrder) if (run.steps.get(id).undo.status == UndoStatus.RETRYING) scheduleUndo(run.id, id, run.steps.get(id).undo.wakeAt - now());
@@ -2168,7 +2215,9 @@ public final class Engine implements AutoCloseable {
           ObjectNode aj = attempts.addObject().put("n", a.n).put("start", a.start).put("end", a.end);
           if (a.error != null) aj.put("error", a.error);
           if (a.interrupted) aj.put("interrupted", true);
+          if (a.repeated) aj.put("repeated", true);
         }
+        if (s.repeat() != null) j.put("times", st.times - st.timesBefore);
         UndoState u = st.undo;
         if (u != null) {
           ObjectNode uj = j.putObject("undo_state").put("status", u.status.name()).put("order", u.order).put("attempt", u.attempt)
@@ -2201,6 +2250,7 @@ public final class Engine implements AutoCloseable {
     if (s.timeoutMs() > 0) j.put("timeout_ms", s.timeoutMs());
     j.put("max_attempts", s.retry().maxAttempts());
     j.set("params", s.params());
+    if (s.repeat() != null) j.putObject("repeat").put("until", s.repeat().until()).put("max_times", s.repeat().maxTimes()).put("delay_ms", s.repeat().delayMs());
     if (s.undo() != null) {
       ObjectNode u = j.putObject("undo").put("type", s.undo().type()).put("max_attempts", s.undo().retry().maxAttempts());
       if (s.undo().timeoutMs() > 0) u.put("timeout_ms", s.undo().timeoutMs());
@@ -2354,7 +2404,8 @@ public final class Engine implements AutoCloseable {
             s[0]++;
             if (a.error != null && !a.interrupted) { s[1]++; }
           }
-          retries += Math.max(0, en.getValue().attempts.size() - 1);
+          List<Attempt> tries = en.getValue().attempts;
+          for (int i = 1; i < tries.size(); i++) if (!tries.get(i - 1).repeated) retries++;   // running again after a success is no retry
           if (en.getValue().undo != null) retries += Math.max(0, en.getValue().undo.attempts.size() - 1);
         }
       }

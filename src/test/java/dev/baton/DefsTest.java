@@ -79,7 +79,7 @@ class DefsTest {
   @Test void aFieldTheEngineWouldIgnoreIsRefusedWithTheOneThatWasProbablyMeant() {
     String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"},{\"id\":\"b\",\"type\":\"simulate\",%s}]}";
     String why = reason(one.formatted("\"need\":[\"a\"]"));
-    assertTrue(why.contains("step 'b' has a field 'need'") && why.contains("did you mean 'needs'?") && why.contains("timeout_ms, when and undo"), why);
+    assertTrue(why.contains("step 'b' has a field 'need'") && why.contains("did you mean 'needs'?") && why.contains("timeout_ms, when, undo and repeat"), why);
     assertTrue(reason(one.formatted("\"retries\":{\"max_attempts\":3}")).contains("did you mean 'retry'?"));
     assertTrue(reason(one.formatted("\"timeout\":500")).contains("did you mean 'timeout_ms'?"));
     assertTrue(reason(one.formatted("\"Params\":{}")).contains("did you mean 'params'?"));

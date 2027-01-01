@@ -52,16 +52,19 @@ public final class Steps {
    * What a handler is given: the step's parameters with placeholders already filled in.
    *
    * @param timeoutMs the step's own time limit, after which the engine stops waiting for it; 0 if it has none
+   * @param time      which time a step with a 'repeat' is running, from 1; attempts that failed are tries at the same time
    */
-  public record Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo, long timeoutMs) {
+  public record Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo, long timeoutMs, int time) {
+    public Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo, long timeoutMs) { this(runId, stepId, attempt, params, undo, timeoutMs, 1); }
     public Ctx(String runId, String stepId, int attempt, JsonNode params) { this(runId, stepId, attempt, params, false, 0); }
     public Ctx(String runId, String stepId, int attempt, JsonNode params, boolean undo) { this(runId, stepId, attempt, params, undo, 0); }
 
     /**
      * The same for every attempt of this step in this run, so the receiver can ignore repeats.
-     * A step's undo has a key of its own, different from the step's.
+     * A step's undo has a key of its own, different from the step's. So has each time after the first that a step
+     * is repeated: it asks anew, and is not to be answered with what was said before.
      */
-    public String idempotencyKey() { return runId + "/" + stepId + (undo ? "/undo" : ""); }
+    public String idempotencyKey() { return runId + "/" + stepId + (time > 1 ? "/" + time : "") + (undo ? "/undo" : ""); }
   }
 
   public interface Handler {
