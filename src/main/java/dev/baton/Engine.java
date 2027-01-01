@@ -251,6 +251,11 @@ public final class Engine implements AutoCloseable {
     timers.setRemoveOnCancelPolicy(true);   // a run that finished in a second must not leave a timer behind for the rest of its day
     lock.lock();
     try {
+      // A compacted journal has the events of one run after another, so the runs did not finish again in the order they once did.
+      List<String> byEnd = new ArrayList<>(finished);
+      byEnd.sort(java.util.Comparator.comparingLong(id -> runs.get(id).endedAt));
+      finished.clear();
+      finished.addAll(byEnd);
       evict();
       loadedWorkflows = workflows.size();
       loadedRuns = runs.size();

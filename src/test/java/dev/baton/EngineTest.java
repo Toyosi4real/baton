@@ -885,4 +885,25 @@ class EngineTest {
       assertTrue(e.timersSet() < 5, e.timersSet() + " timers are still set");
     }
   }
+
+  @Test void aLongRunThatHasJustFinishedIsNotTheFirstForgottenAfterCompactionAndARestart() throws Exception {
+    String slow;
+    try (Engine e = new Engine(dir, 8, 100, null)) {
+      e.saveWorkflow(Json.parse("{\"name\":\"ask\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}}]}"));
+      slow = start(e, "ask", "{}");
+      for (int i = 0; i < 4; i++) {
+        String id = start(e, "ask", "{}");
+        e.signal(id, "go", null);
+        await(e, id, "COMPLETED");
+        Thread.sleep(2);
+      }
+      e.signal(slow, "go", null);
+      await(e, slow, "COMPLETED");
+      e.compact();
+    }
+    try (Engine e = new Engine(dir, 8, 2, null)) {
+      assertEquals(2, e.listRuns(null, null, null, 10).get("total").asInt());
+      assertEquals("COMPLETED", e.run(slow).get("status").asText());
+    }
+  }
 }
