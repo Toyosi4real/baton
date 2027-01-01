@@ -805,4 +805,22 @@ class ApiTest {
     assertEquals(2, engine.waiting().size());
     assertTrue(text.contains("\nbaton_runs_waiting 1\n"), text);
   }
+
+  /** What an http step makes of an answer that says it is JSON. */
+  private static JsonNode readAsJson(String answer) throws Exception {
+    HttpServer one = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    one.createContext("/", x -> {
+      byte[] b = answer.getBytes(StandardCharsets.UTF_8);
+      x.getResponseHeaders().set("Content-Type", "application/json");
+      x.sendResponseHeaders(200, b.length);
+      try (OutputStream out = x.getResponseBody()) { out.write(b); }
+    });
+    one.start();
+    try { return new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", "http://127.0.0.1:" + one.getAddress().getPort() + "/"))).get("body"); }
+    finally { one.stop(0); }
+  }
+
+  @Test void aJsonAnswerWithAByteOrderMarkIsReadAsJson() throws Exception {
+    assertEquals(7, readAsJson("\uFEFF{\"id\":7}").path("id").asInt());
+  }
 }

@@ -227,6 +227,7 @@ public final class Steps {
       if (bytes.length > MAX_BODY) throw new Fatal("the response from " + host + " is larger than 1 MB");
       String type = res.headers().firstValue("content-type").orElse("").toLowerCase(Locale.ROOT);
       String text = new String(bytes, charset(type));
+      if (text.startsWith("\uFEFF")) text = text.substring(1);
       JsonNode parsed = null;
       if (type.contains("json")) {
         try { parsed = Json.M.readTree(text); } catch (Exception ignored) { /* keep the text */ }
