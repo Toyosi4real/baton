@@ -523,6 +523,7 @@ class ApiTest {
     HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/api/events")).header("Authorization", "Bearer s3cret").build();
     HttpResponse<InputStream> res = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
     assertEquals(200, res.statusCode());
+    assertEquals("no", res.headers().firstValue("X-Accel-Buffering").orElse(null));
     try (BufferedReader in = new BufferedReader(new InputStreamReader(res.body(), StandardCharsets.UTF_8))) {
       String first = in.readLine();
       assertTrue(first.startsWith("data: {\"v\":"), first);

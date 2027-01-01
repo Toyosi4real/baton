@@ -363,6 +363,7 @@ public final class Api implements AutoCloseable {
   private void events(HttpExchange x) throws IOException {
     x.getResponseHeaders().set("Content-Type", "text/event-stream");
     x.getResponseHeaders().set("Cache-Control", "no-store");
+    x.getResponseHeaders().set("X-Accel-Buffering", "no");   // nginx collects an answer before passing it on, and this one never ends
     x.sendResponseHeaders(200, 0);
     OutputStream out = x.getResponseBody();
     long seen = -1;
