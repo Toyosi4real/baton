@@ -631,4 +631,12 @@ class ApiTest {
     assertEquals("ci", get("/api/admin/audit").body().get("audit").get(0).get("by").asText());
     assertTrue(call("GET", "/api/meta", null, null).body().get("needs_key").asBoolean());
   }
+
+  @Test void aPathOfNothingButSlashesIsNotFoundRatherThanAnInternalError() throws Exception {
+    for (String path : new String[] {"/api/", "/api//", "/api///"}) {
+      Res r = get(path);
+      assertEquals(404, r.status(), path);
+      assertTrue(r.body().get("error").asText().startsWith("no such endpoint"), path);
+    }
+  }
 }

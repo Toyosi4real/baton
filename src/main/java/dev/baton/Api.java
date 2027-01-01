@@ -86,6 +86,7 @@ public final class Api implements AutoCloseable {
           return;
         }
         String[] p = path.substring(5).split("/");
+        if (p.length == 0) p = new String[] {""};   // nothing but slashes after /api/, which split() makes into no parts at all
         if (p[0].equals("admin")) admin(x, p, who); else route(x, p, who);
       } catch (Engine.NotFound e) {
         json(x, 404, error(e.getMessage()));
