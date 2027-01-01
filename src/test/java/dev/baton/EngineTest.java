@@ -966,4 +966,33 @@ class EngineTest {
       assertEquals(one, found.get("runs").get(0).get("id").asText());
     }
   }
+
+  @Test void aSecretReachesTheCallAndNothingThatIsKept() throws Exception {
+    java.util.List<String> sent = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    // Repeats what it was given in its answer, or in its error, as some servers do.
+    Steps.Handler echo = ctx -> {
+      String token = ctx.params().get("token").asText();
+      sent.add(ctx.params().get("note").asText() + "|" + token);
+      if (ctx.params().path("refuse").asBoolean()) throw new Steps.Fatal("bad token '" + token + "'");
+      return Json.obj().set("got", Json.arr().add("you sent " + token));
+    };
+    java.util.function.UnaryOperator<String> vault = name -> name.equals("PAY") ? "hunter2" : null;
+    String def = """
+        {"name":"%s","steps":[{"id":"a","type":"echo","params":{"token":"Bearer {{secret.%s}}","note":"{{input.note}}","refuse":"{{input.refuse}}"},
+          "undo":{"type":"echo","params":{"token":"{{secret.PAY}}","note":"undo"}}},
+          {"id":"b","type":"simulate","needs":["a"],"params":{"fatal":"{{input.stop}}"}}]}""";
+    try (Engine e = new Engine(dir, 8, 100, Map.of("echo", echo), vault)) {
+      e.saveWorkflow(Json.parse(def.formatted("w", "PAY")));
+      e.saveWorkflow(Json.parse(def.formatted("unset", "NOPE")));
+      JsonNode r = await(e, start(e, "w", "{\"note\":\"{{secret.PAY}}\",\"stop\":true}"), "COMPENSATED");
+      // What a run was given is text, and is not filled in a second time.
+      assertEquals(List.of("{{secret.PAY}}|Bearer hunter2", "undo|hunter2"), sent);
+      assertEquals("Bearer {{secret.PAY}}", step(r, "a").get("resolved_params").get("token").asText());
+      assertEquals("you sent Bearer {{secret.PAY}}", step(r, "a").get("output").get("got").get(0).asText());
+      JsonNode refused = await(e, start(e, "w", "{\"refuse\":true}"), "FAILED");
+      assertEquals("step 'a' failed: bad token 'Bearer {{secret.PAY}}'", refused.get("error").asText());
+      assertEquals("step 'a' failed: the secret 'NOPE' is not set; start the server with BATON_SECRET_NOPE in its environment", await(e, start(e, "unset", "{}"), "FAILED").get("error").asText());
+    }
+    assertFalse(Files.readString(dir.resolve("journal.log"), java.nio.charset.StandardCharsets.ISO_8859_1).contains("hunter2"));
+  }
 }

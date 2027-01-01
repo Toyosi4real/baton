@@ -98,15 +98,26 @@ public final class Engine implements AutoCloseable {
   private static boolean tooLarge(JsonNode params) { return Json.bytes(params).length > MAX_PARAMS_BYTES; }
 
   /** A step's or an undo's parameters with their placeholders filled in, or why they could not be. */
-  private record Filled(JsonNode params, String error) {}
+  private record Filled(JsonNode params, Sent sent, String error) {
+    Filled(String error) { this(null, null, error); }
+  }
+
+  /** What a step is handed when its parameters have secrets in them, which are left out of what is recorded; and those secrets. */
+  private record Sent(JsonNode params, Map<String, String> secrets) {}
 
   private Filled fill(JsonNode params, Run run) {
     try {
-      JsonNode p = Template.resolve(params, context(run));
-      if (Json.tooDeep(p)) return new Filled(null, "its parameters, once filled in, are nested more than " + Json.MAX_DEPTH + " levels deep");
-      return tooLarge(p) ? new Filled(null, PARAMS_TOO_LARGE) : new Filled(p, null);
-    } catch (Template.Missing e) {
-      return new Filled(null, e.getMessage());
+      JsonNode ctx = context(run);
+      JsonNode p = Template.resolve(params, ctx);
+      if (Json.tooDeep(p)) return new Filled("its parameters, once filled in, are nested more than " + Json.MAX_DEPTH + " levels deep");
+      if (tooLarge(p)) return new Filled(PARAMS_TOO_LARGE);
+      // Read from the definition, never from what was filled in: a run's input that says {{secret.X}} is only text.
+      Map<String, String> used = new LinkedHashMap<>();
+      for (String name : Template.secretsIn(params)) { String value = secrets.get(name); if (value != null) used.put(name, value); }
+      JsonNode sent = Template.secretsIn(params).isEmpty() ? p : Template.resolve(params, ctx, used::get);
+      return new Filled(p, new Sent(sent, used), null);
+    } catch (Template.Missing | Template.NoSecret e) {
+      return new Filled(e.getMessage());
     }
   }
 
@@ -186,6 +197,7 @@ public final class Engine implements AutoCloseable {
   private final ReentrantLock lock = new ReentrantLock();
   private final Journal journal;
   private final Map<String, Steps.Handler> handlers = new LinkedHashMap<>();
+  private final Template.Secrets secrets;
   private final Map<String, TreeMap<Integer, Defs.Workflow>> workflows = new TreeMap<>();
   private final Map<String, TreeMap<Integer, Defs.Workflow>> deleted = new TreeMap<>();   // kept while a remembered run is on one of their versions
   private final List<ObjectNode> defEvents = new ArrayList<>();
@@ -242,6 +254,12 @@ public final class Engine implements AutoCloseable {
    * @param extra   step types beyond the built-in ones, by name
    */
   public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra) throws IOException {
+    this(dataDir, workers, retain, extra, name -> System.getenv(Template.ENV + name));
+  }
+
+  /** @param secrets looks up what {{secret.NAME}} stands for, or returns null if there is no such secret; asked as each step begins */
+  public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra, java.util.function.UnaryOperator<String> secrets) throws IOException {
+    this.secrets = secrets::apply;
     handlers.putAll(Steps.builtins());
     if (extra != null) handlers.putAll(extra);
     this.workers = Math.max(1, workers);
@@ -718,17 +736,17 @@ public final class Engine implements AutoCloseable {
         if (run.signals.containsKey(name)) deliver(run, name);  // the signal arrived before the step did
         else if (until > 0) schedule(run.id, s.id(), timeout);
       }
-      default -> dispatch(run, s, attempt, params);
+      default -> dispatch(run, s, attempt, filled);
     }
   }
 
-  private void dispatch(Run run, Defs.Step s, int attempt, JsonNode params) {
+  private void dispatch(Run run, Defs.Step s, int attempt, Filled filled) {
     ObjectNode e = ev("step_started", run).put("step", s.id()).put("attempt", attempt);
-    e.set("params", params);
+    e.set("params", filled.params());
     emit(e);
     String runId = run.id;
     String workflow = run.def.name();
-    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, workflow, s, attempt, params)));
+    inflight.put(runId + "/" + s.id(), exec.submit(() -> execute(runId, workflow, s, attempt, filled.sent())));
   }
 
   /** How one attempt went: a result, or an error, whether trying again could help, and how long to leave it first at the least. */
@@ -740,7 +758,7 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Runs a handler under the concurrency limits and its time limit. Null if the thread was interrupted. Whoever gets a result calls {@link #settled} when done with it. */
-  private Outcome call(String workflow, String type, Steps.Ctx ctx, long timeoutMs) {
+  private Outcome call(String workflow, String type, Steps.Ctx ctx, long timeoutMs, Map<String, String> secrets) {
     Steps.Handler handler = handlers.get(type);
     JsonNode out = null;
     String err = null;
@@ -770,7 +788,7 @@ public final class Engine implements AutoCloseable {
         out = handler.run(ctx);
       }
       if (err == null) {
-        if (out == null) out = NullNode.instance;
+        out = out == null ? NullNode.instance : Template.hide(out, secrets);
         if (Json.tooDeep(out)) { err = "the step's output is nested more than " + Json.MAX_DEPTH + " levels deep"; fatal = true; }
         else if (Json.bytes(out).length > MAX_OUTPUT_BYTES) { err = "the step's output is larger than 256 KB"; fatal = true; }
       }
@@ -787,7 +805,7 @@ public final class Engine implements AutoCloseable {
     } finally {
       if (held) slots.leave(workflow);
     }
-    return new Outcome(out, err, fatal, afterMs);
+    return new Outcome(out, Template.hide(err, secrets), fatal, afterMs);
   }
 
   /** The result of a step has been recorded, or will not be. */
@@ -819,8 +837,8 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Runs one attempt of a step on its own thread, then records how it went. */
-  private void execute(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
-    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, params, false, s.timeoutMs()), s.timeoutMs());
+  private void execute(String runId, String workflow, Defs.Step s, int attempt, Sent sent) {
+    Outcome o = call(workflow, s.type(), new Steps.Ctx(runId, s.id(), attempt, sent.params(), false, s.timeoutMs()), s.timeoutMs(), sent.secrets());
     if (o == null) return;  // cancelled, or the engine is closing; nothing is recorded, so a restart runs the step again
 
     try { recordStep(runId, s, attempt, o); } finally { settled(); }
@@ -908,7 +926,7 @@ public final class Engine implements AutoCloseable {
             advanceUndo(run);
             return;
           }
-          dispatchUndo(run, s, u.attempt + 1, filled.params());
+          dispatchUndo(run, s, u.attempt + 1, filled);
           return;
         }
       }
@@ -917,19 +935,19 @@ public final class Engine implements AutoCloseable {
     evict();
   }
 
-  private void dispatchUndo(Run run, Defs.Step s, int attempt, JsonNode params) {
+  private void dispatchUndo(Run run, Defs.Step s, int attempt, Filled filled) {
     ObjectNode e = ev("undo_started", run).put("step", s.id()).put("attempt", attempt);
-    e.set("params", params);
+    e.set("params", filled.params());
     emit(e);
     String runId = run.id;
     String workflow = run.def.name();
-    inflight.put(runId + "/" + s.id() + "/undo", exec.submit(() -> executeUndo(runId, workflow, s, attempt, params)));
+    inflight.put(runId + "/" + s.id() + "/undo", exec.submit(() -> executeUndo(runId, workflow, s, attempt, filled.sent())));
   }
 
   /** Runs one attempt of a step's undo on its own thread, then records how it went. */
-  private void executeUndo(String runId, String workflow, Defs.Step s, int attempt, JsonNode params) {
+  private void executeUndo(String runId, String workflow, Defs.Step s, int attempt, Sent sent) {
     Defs.Undo undo = s.undo();
-    Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, params, true, undo.timeoutMs()), undo.timeoutMs());
+    Outcome o = call(workflow, undo.type(), new Steps.Ctx(runId, s.id(), attempt, sent.params(), true, undo.timeoutMs()), undo.timeoutMs(), sent.secrets());
     if (o == null) return;  // stopped, or the engine is closing; nothing is recorded, so a restart runs the undo again
 
     try { recordUndo(runId, s, attempt, o); } finally { settled(); }
@@ -998,7 +1016,7 @@ public final class Engine implements AutoCloseable {
       if (paused || draining) return;   // tried again when the engine is resumed
       Defs.Step s = run.def.step(stepId);
       Filled filled = fill(s.undo().params(), run);
-      if (filled.error() == null) dispatchUndo(run, s, u.attempt + 1, filled.params());
+      if (filled.error() == null) dispatchUndo(run, s, u.attempt + 1, filled);
       else { failUnfilled(run, stepId, u.attempt + 1, filled.error(), true); advanceUndo(run); }
     } catch (JournalDown ex) {
       // picked up again once the journal can be written
@@ -1046,7 +1064,7 @@ public final class Engine implements AutoCloseable {
         advance(run);
       } else if (st.status == StepStatus.RETRYING && !paused && !draining) {   // a paused engine tries again when it is resumed
         Filled filled = fill(s.params(), run);
-        if (filled.error() == null) dispatch(run, s, st.attempt + 1, filled.params());
+        if (filled.error() == null) dispatch(run, s, st.attempt + 1, filled);
         else { failUnfilled(run, stepId, st.attempt + 1, filled.error(), false); advance(run); }
       }
     } catch (JournalDown ex) {

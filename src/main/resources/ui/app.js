@@ -801,7 +801,7 @@ const Editor = {
     };
     put(main,
       h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, from ? `New version of ${from}` : 'New')),
-      h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. Give a step an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
+      h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. {{secret.NAME}} in an http step is the server\'s BATON_SECRET_NAME, and is never stored. Give a step an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
       fromVersion && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${fromVersion}, as it was. `), 'Saving it makes it the newest version; the versions since are kept.'),
       h('div', { class: 'stack' },
         h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Preview'), h('span', { class: 'sub' }, 'Updates when you check')), preview),

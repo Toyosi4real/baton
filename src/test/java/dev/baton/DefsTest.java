@@ -160,7 +160,7 @@ class DefsTest {
                              {"id":"b","type":"simulate","params":{"output":"{{steps.a.output}}"}}]}""");
     assertTrue(why.contains("not certain to finish first"), why);
     assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"when\":\"steps.ghost.output.x == 1\"}]}").contains("no step 'ghost'"));
-    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"params\":{\"output\":\"{{secrets.token}}\"}}]}").contains("starts with input, steps or run"));
+    assertTrue(reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"params\":{\"output\":\"{{secrets.token}}\"}}]}").contains("starts with input, steps, run or secret"));
     // Reading a step two links upstream is fine.
     parse("""
         {"name":"w","steps":[{"id":"a","type":"simulate"},{"id":"b","type":"simulate","needs":["a"]},
@@ -311,7 +311,7 @@ class DefsTest {
     assertTrue(reason(two.formatted("steps.side.output")).contains("'side' is not certain to have finished before 'a'"));
     assertTrue(reason(two.formatted("steps.ghost.output")).contains("there is no step 'ghost'"));
     assertTrue(reason(two.formatted("steps.a.result")).contains("use steps.ID.output or steps.ID.status"));
-    assertTrue(reason(two.formatted("secrets.key")).contains("a path starts with input, steps or run"));
+    assertTrue(reason(two.formatted("secrets.key")).contains("a path starts with input, steps, run or secret"));
 
     assertTrue(reason("{\"name\":\"w\",\"compensation\":\"sometimes\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":{\"type\":\"transform\"}}]}")
         .contains("\"automatic\" or \"manual\""));
@@ -384,5 +384,15 @@ class DefsTest {
       assertTrue(Expr.truthy(Expr.eval(Expr.parse(yes), ctx)), yes);
     for (String no : new String[] {"5 > '4'", "5 < '4'", "5 == '5'", "input.gone > 1", "input.gone < 1"})
       assertFalse(Expr.truthy(Expr.eval(Expr.parse(no), ctx)), no);
+  }
+
+  @Test void aSecretMayOnlyGoWhereItIsNotKept() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":%s}]}";
+    parse(one.formatted("\"http\",\"params\":{\"url\":\"https://pay.example\",\"headers\":{\"Authorization\":\"Bearer {{secret.PAY}}\"}}"));
+    assertTrue(reason(one.formatted("\"transform\",\"params\":{\"output\":\"{{secret.PAY}}\"}")).contains("which a transform step would write to the journal"));
+    assertTrue(reason(one.formatted("\"wait\",\"params\":{\"signal\":\"{{secret.PAY}}\"}")).contains("a wait step would write to the journal"));
+    assertTrue(reason(one.formatted("\"http\",\"when\":\"secret.PAY == 'x'\",\"params\":{\"url\":\"https://pay.example\"}")).contains("reads a secret in its 'when'"));
+    assertTrue(reason(one.formatted("\"http\",\"params\":{\"url\":\"https://pay.example/{{secret}}\"}")).contains("a secret is read as secret.NAME"));
+    assertTrue(reason(one.formatted("\"transform\",\"undo\":{\"type\":\"simulate\",\"params\":{\"output\":\"{{secret.PAY}}\"}}")).contains("the undo of step 'a' reads 'secret.PAY'"));
   }
 }

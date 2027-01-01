@@ -4,8 +4,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -28,18 +32,34 @@ final class Template {
     }
   }
 
+  /** A secret a step asks for is not set. */
+  static final class NoSecret extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    NoSecret(String name) { super("the secret '" + name + "' is not set; start the server with " + ENV + name + " in its environment"); }
+  }
+
+  static final String ENV = "BATON_SECRET_";
+
   private static final Pattern T = Pattern.compile("\\{\\{\\s*([A-Za-z_][A-Za-z0-9_.\\-]*)\\s*\\}\\}");
 
-  static JsonNode resolve(JsonNode node, JsonNode ctx) {
+  /** Where a step reads its secrets: a name to a value, or null if there is none of that name. */
+  interface Secrets { String get(String name); }
+
+  /** As below, leaving {{secret.NAME}} as it stands: what is recorded and shown. */
+  static JsonNode resolve(JsonNode node, JsonNode ctx) { return resolve(node, ctx, null); }
+
+  /** @param secrets where to read secrets, for what is handed to the step and nothing else */
+  static JsonNode resolve(JsonNode node, JsonNode ctx, Secrets secrets) {
     if (node == null) return null;
     if (node.isTextual()) {
       String s = node.textValue();
       Matcher m = T.matcher(s);
       if (!m.find()) return node;
-      if (m.start() == 0 && m.end() == s.length()) return Expr.lookup(ctx, path(m.group(1)));
+      if (m.start() == 0 && m.end() == s.length()) return isSecret(path(m.group(1))) ? TextNode.valueOf(secret(m, secrets)) : Expr.lookup(ctx, path(m.group(1)));
       StringBuilder sb = new StringBuilder();
       m.reset();
       while (m.find()) {
+        if (isSecret(path(m.group(1)))) { m.appendReplacement(sb, Matcher.quoteReplacement(secret(m, secrets))); continue; }
         JsonNode v = Expr.lookup(ctx, path(m.group(1)));
         if (v.isNull()) throw new Missing(m.group(1), s);
         m.appendReplacement(sb, Matcher.quoteReplacement(v.isValueNode() ? v.asText() : Json.text(v)));
@@ -49,12 +69,53 @@ final class Template {
     }
     if (node.isObject()) {
       ObjectNode out = Json.obj();
-      node.fields().forEachRemaining(e -> out.set(e.getKey(), resolve(e.getValue(), ctx)));
+      node.fields().forEachRemaining(e -> out.set(e.getKey(), resolve(e.getValue(), ctx, secrets)));
       return out;
     }
     if (node.isArray()) {
       ArrayNode out = Json.arr();
-      node.forEach(n -> out.add(resolve(n, ctx)));
+      node.forEach(n -> out.add(resolve(n, ctx, secrets)));
+      return out;
+    }
+    return node;
+  }
+
+  static boolean isSecret(List<String> path) { return path.get(0).equals("secret"); }
+
+  private static String secret(Matcher m, Secrets secrets) {
+    if (secrets == null) return m.group();
+    String name = path(m.group(1)).get(1), value = secrets.get(name);
+    if (value == null) throw new NoSecret(name);
+    return value;
+  }
+
+  /** The names of the secrets this value asks for. */
+  static Set<String> secretsIn(JsonNode node) {
+    List<List<String>> refs = new ArrayList<>();
+    refs(node, refs);
+    Set<String> out = new LinkedHashSet<>();
+    for (List<String> r : refs) if (isSecret(r)) out.add(r.get(1));
+    return out;
+  }
+
+  /** Puts the placeholder back wherever one of these secrets appears, as in the answer of a server that repeats what it was sent. */
+  static String hide(String text, Map<String, String> secrets) {
+    if (text == null) return null;
+    for (Map.Entry<String, String> e : secrets.entrySet()) if (!e.getValue().isEmpty()) text = text.replace(e.getValue(), "{{secret." + e.getKey() + "}}");
+    return text;
+  }
+
+  static JsonNode hide(JsonNode node, Map<String, String> secrets) {
+    if (node == null || secrets.isEmpty()) return node;
+    if (node.isTextual()) return TextNode.valueOf(hide(node.textValue(), secrets));
+    if (node.isObject()) {
+      ObjectNode out = Json.obj();
+      node.fields().forEachRemaining(e -> out.set(hide(e.getKey(), secrets), hide(e.getValue(), secrets)));
+      return out;
+    }
+    if (node.isArray()) {
+      ArrayNode out = Json.arr();
+      node.forEach(n -> out.add(hide(n, secrets)));
       return out;
     }
     return node;
@@ -74,7 +135,7 @@ final class Template {
   private static final Pattern BRACES = Pattern.compile("\\{\\{[^{}]*\\}\\}");
   private static final Pattern GAP = Pattern.compile("\\.\\.|\\.\\s*\\}");
   /** Only what starts like a path into the run: two braces may open anything else in a body that is not JSON. */
-  private static final Pattern OPEN = Pattern.compile("\\{\\{\\s*(?:input|steps|run)\\b[^{}\\s]*+(?!\\s*\\}\\})(?:\\s*\\})?");
+  private static final Pattern OPEN = Pattern.compile("\\{\\{\\s*(?:input|steps|run|secret)\\b[^{}\\s]*+(?!\\s*\\}\\})(?:\\s*\\})?");
 
   /**
    * The first thing in this value that is written like a placeholder but is not one, or null. Left alone it

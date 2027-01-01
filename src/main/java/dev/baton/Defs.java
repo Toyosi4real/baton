@@ -186,6 +186,7 @@ public final class Defs {
         switch (r.get(0)) {
           case "input" -> { }
           case "run" -> { if (checkParams) runPath(r, "step '" + s.id() + "'"); }
+          case "secret" -> { if (s.cond() != null) inCondition(s); secretPath(r, s.type(), "step '" + s.id() + "'"); }
           case "steps" -> {
             if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
               throw new Invalid("step '" + s.id() + "' reads '" + shown + "'; use steps.ID.output or steps.ID.status");
@@ -196,7 +197,7 @@ public final class Defs {
             if (!anc.contains(r.get(1)))
               throw new Invalid("step '" + s.id() + "' reads '" + shown + "', but '" + r.get(1) + "' is not certain to finish first; add it to 'needs'");
           }
-          default -> throw new Invalid("step '" + s.id() + "' reads '" + shown + "'; a path starts with input, steps or run");
+          default -> throw new Invalid("step '" + s.id() + "' reads '" + shown + "'; a path starts with input, steps, run or secret");
         }
       }
     }
@@ -215,6 +216,7 @@ public final class Defs {
         switch (r.get(0)) {
           case "input" -> { }
           case "run" -> runPath(r, who);
+          case "secret" -> secretPath(r, s.undo().type(), who);
           case "steps" -> {
             if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
               throw new Invalid(who + " reads '" + shown + "'; use steps.ID.output or steps.ID.status");
@@ -223,7 +225,7 @@ public final class Defs {
               throw new Invalid(who + " reads '" + shown + "', but '" + r.get(1) + "' is not certain to have finished before '" + s.id()
                   + "'; an undo can read its own step and the steps that one needs");
           }
-          default -> throw new Invalid(who + " reads '" + shown + "'; a path starts with input, steps or run");
+          default -> throw new Invalid(who + " reads '" + shown + "'; a path starts with input, steps, run or secret");
         }
       }
     }
@@ -257,6 +259,19 @@ public final class Defs {
     if (bad != null)
       throw new Invalid(who + " has '" + bad + "' in its params, which is not a placeholder the engine can fill in and would be sent as it stands; "
           + "write a path of names and numbers separated by dots, such as {{input.items.0.sku}}");
+  }
+
+  /** A secret may only go where the value is used and not kept: what these types do with their parameters is put in the journal. */
+  private static void secretPath(List<String> r, String type, String who) {
+    if (r.size() != 2) throw new Invalid(who + " reads '" + String.join(".", r) + "'; a secret is read as secret.NAME");
+    if (Steps.NATIVE.contains(type) || type.equals("transform") || type.equals("simulate"))
+      throw new Invalid(who + " reads '" + String.join(".", r) + "', which a " + type + " step would write to the journal; a secret can be used where a call is made, as in an http step");
+  }
+
+  private static void inCondition(Step s) {
+    List<List<String>> refs = new ArrayList<>();
+    Expr.refs(s.cond(), refs);
+    if (refs.stream().anyMatch(Template::isSecret)) throw new Invalid("step '" + s.id() + "' reads a secret in its 'when'; a secret can only be used in params");
   }
 
   private static void plainNames(JsonNode params, String who) {
