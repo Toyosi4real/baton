@@ -1,5 +1,6 @@
 package dev.baton;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -10,6 +11,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** One shared mapper and the few conversions the rest of the code needs. */
 public final class Json {
@@ -18,7 +21,8 @@ public final class Json {
   public static final ObjectMapper M = new ObjectMapper();
 
   /** For text a person or a client wrote: whatever plain reading would drop quietly is an error here. */
-  private static final ObjectReader STRICT = M.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+  private static final ObjectReader STRICT = M.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+      .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
   public static ObjectNode obj() { return M.createObjectNode(); }
   public static ArrayNode arr() { return M.createArrayNode(); }
@@ -37,9 +41,13 @@ public final class Json {
     }
   }
 
+  private static final Pattern TWICE = Pattern.compile("Duplicate field '(.*)'");
+
   /** The parser's reason and where it stopped, without its notes about a source it was told not to show. */
   private static String describe(JsonProcessingException e) {
     String why = e.getOriginalMessage().replaceAll("\\[Source: [^\\]]*; line: (\\d+), column: (\\d+)\\]", "line $1, column $2");
+    Matcher twice = TWICE.matcher(why);
+    if (twice.matches()) why = "the field '" + twice.group(1) + "' is given twice in the same object";
     int nl = why.indexOf('\n');
     if (nl >= 0) why = why.substring(0, nl);
     return why + where(e);

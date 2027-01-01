@@ -317,4 +317,13 @@ class DefsTest {
         .contains("\"automatic\" or \"manual\""));
     assertTrue(reason("{\"name\":\"w\",\"compensation\":\"manual\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}").contains("no step has an 'undo'"));
   }
+
+  @Test void aFieldGivenTwiceIsRefusedRatherThanDropped() {
+    // A step pasted twice into one object: the first of each pair used to vanish, here the retry that was asked for.
+    String error = assertThrows(IllegalArgumentException.class, () -> Json.parse("""
+        {"name":"w","steps":[{"id":"a","type":"simulate","retry":{"max_attempts":5},
+          "retry":{"max_attempts":1}}]}""")).getMessage();
+    assertTrue(error.startsWith("not valid JSON: the field 'retry' is given twice in the same object (line 2"), error);
+    Json.parse("[{\"id\":1},{\"id\":2}]");
+  }
 }
