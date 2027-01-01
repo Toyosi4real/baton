@@ -204,4 +204,17 @@ class JournalTest {
     assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
     assertEquals(List.of("one"), readAll(file, null));
   }
+
+  @Test void recordsBehindOneWithADamagedLengthAreSetAsideNotDestroyed() throws IOException {
+    Path file = dir.resolve("journal.log");
+    try (Journal j = Journal.open(file, r -> { })) { j.append(b("aaaa")); j.append(b("bbbb")); j.append(b("cccc")); }
+    byte[] all = Files.readAllBytes(file);
+    all[12 + 2] ^= 0x01;   // the second record now claims to be 64 KB long, which reaches past the end of the file
+    Files.write(file, all);
+    try (Journal j = Journal.open(file, r -> { })) {
+      assertEquals(24, j.droppedBytes());
+      assertEquals(java.util.HexFormat.of().formatHex(all, 12, 36), java.util.HexFormat.of().formatHex(Files.readAllBytes(j.setAside())));
+    }
+    assertEquals(List.of("aaaa"), readAll(file, null));
+  }
 }

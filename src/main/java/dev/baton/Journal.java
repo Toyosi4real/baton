@@ -75,7 +75,8 @@ final class Journal implements AutoCloseable {
       head.flip();
       int len = head.getInt(), crc = head.getInt();
       if (len <= 0 || len > MAX_RECORD) { damaged = true; break; }
-      if (good + 8 + len > size) break;   // the write of this record never finished
+      // The write of this record never finished, unless good records follow: then it is the length itself that is wrong.
+      if (good + 8 + len > size) { damaged = recordWithin(good + 8, size); break; }
       ByteBuffer body = ByteBuffer.allocate(len);
       readFully(ch, body, good + 8);
       if (crcOf(body.array()) != crc) { damaged = true; break; }
@@ -98,6 +99,20 @@ final class Journal implements AutoCloseable {
       raf.getFD().sync();
     }
     raf.seek(good);
+  }
+
+  /** Whether a whole record lies anywhere in this stretch, which is at most as long as the longest record. */
+  private boolean recordWithin(long from, long to) throws IOException {
+    ByteBuffer rest = ByteBuffer.allocate((int) (to - from));
+    readFully(ch, rest, from);
+    for (int at = 0; at + 8 < rest.capacity(); at++) {
+      int len = rest.getInt(at);
+      if (len <= 0 || len > rest.capacity() - at - 8) continue;   // true of any four bytes of text, so this costs one pass
+      CRC32 c = new CRC32();
+      c.update(rest.array(), at + 8, len);
+      if ((int) c.getValue() == rest.getInt(at + 4)) return true;
+    }
+    return false;
   }
 
   /** Opens an empty file that whoever may read the journal, and nobody else, may read: it is about to hold the same things. */
