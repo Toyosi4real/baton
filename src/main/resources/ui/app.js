@@ -330,7 +330,7 @@ const Overview = {
         const fin = w.completed + w.failed, rate = fin ? w.completed / fin * 100 : null;
         return h('tr', { class: 'link', onclick: goTo(`#/workflows/${w.name}`) },
           h('td', {}, h('a', { href: `#/workflows/${w.name}` }, h('b', {}, w.name))), h('td', { class: 'num' }, num(w.runs)), h('td', { class: 'num hide-s' }, num(w.active)),
-          h('td', {}, rate == null ? h('span', { class: 'muted' }, 'no runs yet') : h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('div', { class: 'bar', style: 'flex:1' }, h('i', { style: `width:${rate}%` })), h('span', { class: 'mono' }, `${rate.toFixed(0)}%`))),
+          h('td', {}, rate == null ? h('span', { class: 'muted' }, w.runs ? 'none finished' : 'no runs yet') : h('div', { style: 'display:flex;align-items:center;gap:10px' }, h('div', { class: 'bar', style: 'flex:1' }, h('i', { style: `width:${rate}%` })), h('span', { class: 'mono' }, `${rate.toFixed(0)}%`))),
           h('td', { class: 'num hide-s' }, w.completed ? dur(w.p50_ms) : '-'), h('td', { class: 'num hide-s' }, w.completed ? dur(w.p95_ms) : '-'));
       }))));
 
