@@ -111,7 +111,7 @@ function tip(target, build) {
 
 // ---------------------------------------------------------------- talking to the engine
 
-const state = { key: sessionStorage.getItem('baton-key') || '', meta: null, page: null, selected: null, drafts: {} };
+const state = { key: sessionStorage.getItem('baton-key') || '', meta: null, page: null, visit: 0, selected: null, drafts: {} };
 
 async function api(path, opts = {}) {
   const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}) };
@@ -120,6 +120,13 @@ async function api(path, opts = {}) {
   if (res.status === 401) { showGate(true); throw new Error('key needed'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `the engine answered ${res.status}`);
+  return data;
+}
+
+/** As api(), for what a page is drawn from. The answer to a page the reader has since left is thrown away, not drawn over the one they are on. */
+async function load(path) {
+  const visit = state.visit, data = await api(path);
+  if (visit !== state.visit) throw new Error('left the page');
   return data;
 }
 
@@ -175,15 +182,15 @@ function refresh(delay) {
     if (pressing) { refresh(150); return; }
     if (refreshing) { again = true; return; }
     refreshing = true;
-    const focused = document.activeElement, key = focusKey(focused);
+    const focused = document.activeElement, key = focusKey(focused), visit = state.visit;
     try { if (state.page && state.page.update && !document.hidden) await state.page.update(); }
-    catch (e) { if (e.message !== 'key needed' && state.page && state.page.fail) state.page.fail(e); }
+    catch (e) { if (visit === state.visit && e.message !== 'key needed' && state.page && state.page.fail) state.page.fail(e); }
     if (key && !focused.isConnected && document.activeElement === document.body) {
       const same = $('#main').querySelector(key);
       if (same) same.focus({ preventScroll: true });
     }
     refreshing = false;
-    if (again) { again = false; refresh(600); }
+    if (again) { again = false; refresh(visit === state.visit ? 600 : 0); }
   }, delay);
 }
 
@@ -275,7 +282,7 @@ const Overview = {
       h('div', { class: 'foot-note', id: 'storage' }));
   },
   async update() {
-    const d = await api('/stats');
+    const d = await load('/stats');
     const t = d.totals, undone = t.compensated || 0, stuck = t.compensation_failed || 0, finished = t.completed + t.failed + undone + stuck;
     put($('#paused-note'), d.storage.journal_error && journalBanner(d.storage.journal_error), d.paused && pausedBanner('New runs are accepted and wait; steps that were running finish.'));
     const tile = (k, v, unit, status) => h('div', { class: 'tile' }, h('div', { class: 'k' }, status && h('span', { class: `dot s-${status}` }), k), h('div', { class: 'v' }, v, unit && h('small', {}, unit)));
@@ -404,7 +411,7 @@ const Runs = {
     if (f.status) q.set('status', f.status);
     if (f.workflow) q.set('workflow', f.workflow);
     if (f.q.trim()) q.set('q', f.q.trim());
-    const d = await api(`/runs?${q}`);
+    const d = await load(`/runs?${q}`);
     // The page being read can empty out from under the reader, when runs are deleted or stop matching; step back to the last one there is.
     if (!d.runs.length && this.offset && d.matched <= this.offset) { this.offset = Math.max(0, Math.floor((d.matched - 1) / this.PAGE) * this.PAGE); history.replaceState(null, '', this.href()); return this.update(); }
     const c = d.counts;
@@ -486,7 +493,7 @@ const RunPage = {
     if (same) same.focus({ preventScroll: true });
   },
   async update() {
-    const d = await api(`/runs/${this.id}`);
+    const d = await load(`/runs/${this.id}`);
     // A finished run only changes if someone retries it, so leave the page alone until then.
     const sig = inProgress(d) ? null : `${d.status}/${d.history.length}`;
     if (sig && sig === this.sig && this.data) return;
@@ -700,7 +707,7 @@ const Workflows = {
       h('div', { class: 'wf-grid', id: 'wfs' }));
   },
   async update() {
-    const d = await api('/workflows');
+    const d = await load('/workflows');
     $('#wfs').replaceChildren(...(d.workflows.length ? d.workflows.map((w) => h('a', { class: 'card wf-card', href: `#/workflows/${w.name}` },
       h('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:10px' }, h('h2', { style: 'font-size:15px' }, w.name), h('span', { class: 'badge' }, `v${w.version}`)),
       h('p', {}, w.description || 'No description.'),
@@ -721,9 +728,9 @@ const WorkflowPage = {
   fail(e) { $('#wf').replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'This workflow is not available'), e.message))); },
   async update() {
     if (this.loaded) return;   // nothing here changes with runs; do not disturb the form
-    const w = await api(`/workflows/${this.name}${this.version ? `?version=${this.version}` : ''}`);
+    const w = await load(`/workflows/${this.name}${this.version ? `?version=${this.version}` : ''}`);
     // The input of an earlier run can be started from again, as it was or changed first.
-    const like = this.inputOf && await api(`/runs/${encodeURIComponent(this.inputOf)}`).catch((e) => { if (e.message === 'key needed') throw e; toast(e.message, true); return null; });
+    const like = this.inputOf && await load(`/runs/${encodeURIComponent(this.inputOf)}`).catch((e) => { if (e.message === 'key needed' || e.message === 'left the page') throw e; toast(e.message, true); return null; });
     this.loaded = true;
     // An older version is shown to be read, or to be saved again as the newest; runs always start on the newest.
     const old = w.version !== w.latest_version;
@@ -886,7 +893,7 @@ const Admin = {
   fail(e) { const n = $('#admin-note'); if (n) n.replaceChildren(h('div', { class: 'err', style: 'margin-bottom:16px' }, `The engine could not be reached: ${e.message}`)); },
 
   async update() {
-    const d = await api('/admin');
+    const d = await load('/admin');
     this.data = d;
     put($('#admin-note'), d.storage.journal_error && journalBanner(d.storage.journal_error));
     this.drawEngine(d);
@@ -1108,7 +1115,9 @@ const Admin = {
 // ---------------------------------------------------------------- shell
 
 function showGate(wrong) {
+  if (state.page && state.page.unmount) state.page.unmount();
   state.page = null;
+  state.visit++;
   const input = h('input', { type: 'password', placeholder: 'Key', autocomplete: 'off', 'aria-label': 'Key' });
   const go = (e) => { e.preventDefault(); state.key = input.value; sessionStorage.setItem('baton-key', state.key); route(); };
   $('#main').replaceChildren(h('form', { class: 'card gate', onsubmit: go },
@@ -1130,6 +1139,7 @@ function route() {
   document.title = `${parts[0] === 'runs' ? (arg || 'Runs') : parts[0] === 'workflows' ? (arg && arg !== 'new' ? arg : 'Workflows') : parts[0] === 'admin' ? 'Admin' : 'Overview'} · Baton`;
   if (tipEl) tipEl.hidden = true;
   state.page = page;
+  state.visit++;
   page.mount($('#main'), params, arg);
   window.scrollTo(0, 0);
   refresh(0);
