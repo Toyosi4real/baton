@@ -1169,7 +1169,7 @@ function showGate(wrong) {
 
 function route() {
   const [path, query] = (location.hash.replace(/^#\/?/, '') || 'overview').split('?');
-  const parts = path.split('/').filter(Boolean).map(decodeURIComponent);
+  const parts = path.split('/').filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
   const params = new URLSearchParams(query || '');
   let page = Overview, arg;
   if (parts[0] === 'runs') { page = parts[1] ? RunPage : Runs; arg = parts[1]; }
