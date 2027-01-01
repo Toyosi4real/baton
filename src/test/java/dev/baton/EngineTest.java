@@ -906,4 +906,18 @@ class EngineTest {
       assertEquals("COMPLETED", e.run(slow).get("status").asText());
     }
   }
+
+  @Test void aWaitForASignalWithNoNameFailsInsteadOfWaitingForEver() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"{{input.team}}\"}}]}"));
+      for (String input : new String[] {"{}", "{\"team\":\" \"}", "{\"team\":null}"})
+        assertEquals("step 'a' failed: the name of the signal to wait for, '{{input.team}}', came out as nothing", await(e, start(e, "w", input), "FAILED").get("error").asText());
+      assertTrue(await(e, start(e, "w", "{\"team\":[1]}"), "FAILED").get("error").asText().endsWith("came out as an object or a list"));
+      assertTrue(await(e, start(e, "w", "{\"team\":\"" + "x".repeat(201) + "\"}"), "FAILED").get("error").asText().endsWith("longer than 200 characters"));
+      String id = start(e, "w", "{\"team\":42}");   // a number is a name like any other
+      e.signal(id, "42", null);
+      await(e, id, "COMPLETED");
+      assertThrows(Defs.Invalid.class, () -> e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"" + "x".repeat(201) + "\"}}]}")));
+    }
+  }
 }

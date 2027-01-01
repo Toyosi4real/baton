@@ -114,6 +114,7 @@ public final class Defs {
           case "wait" -> {
             JsonNode sig = params.get("signal");
             if (sig == null || !sig.isTextual() || sig.textValue().isBlank()) throw new Invalid("a wait step needs params.signal, the name of the signal it waits for");
+            if (checkParams && sig.textValue().length() > Engine.MAX_SIGNAL_NAME) throw new Invalid("params.signal can be at most " + Engine.MAX_SIGNAL_NAME + " characters");
             JsonNode t = params.get("timeout_ms");
             if (t != null && (!t.isNumber() || t.asLong() < 0 || t.asLong() > MAX_WAIT_MS)) throw new Invalid("params.timeout_ms must be a number of milliseconds up to one year");
           }

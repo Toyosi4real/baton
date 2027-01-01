@@ -85,6 +85,7 @@ public final class Engine implements AutoCloseable {
   public record Started(ObjectNode run, boolean created) {}
 
   private static final int MAX_OUTPUT_BYTES = 256 << 10;
+  static final int MAX_SIGNAL_NAME = 200;
 
   /**
    * The most a step's parameters may come to once their placeholders are filled in. They are written to the
@@ -702,7 +703,12 @@ public final class Engine implements AutoCloseable {
         schedule(run.id, s.id(), until - now());
       }
       case "wait" -> {
-        String name = params.path("signal").asText();
+        JsonNode signal = params.path("signal");
+        String name = signal.asText();
+        // Filled in from data that was not there it would be the word 'null', and the run would wait for that for ever.
+        String unfit = signal.isNull() || signal.isContainerNode() || name.isBlank() ? "the name of the signal to wait for, '" + s.params().path("signal").asText() + "', came out as " + (signal.isContainerNode() ? "an object or a list" : "nothing")
+            : name.length() > MAX_SIGNAL_NAME ? "the name of the signal to wait for came out longer than " + MAX_SIGNAL_NAME + " characters" : null;
+        if (unfit != null) { failUnfilled(run, s.id(), attempt, unfit, false); return; }
         long timeout = params.path("timeout_ms").asLong(0);
         long until = timeout > 0 ? now() + timeout : 0;
         ObjectNode e = ev("step_waiting", run).put("step", s.id()).put("attempt", attempt).put("kind", "signal")
@@ -1292,7 +1298,7 @@ public final class Engine implements AutoCloseable {
     try {
       Run run = need(runId);
       if (name == null || name.isBlank()) throw new IllegalArgumentException("a signal needs a 'name'");
-      if (name.length() > 200) throw new IllegalArgumentException("a signal's 'name' can be at most 200 characters");
+      if (name.length() > MAX_SIGNAL_NAME) throw new IllegalArgumentException("a signal's 'name' can be at most " + MAX_SIGNAL_NAME + " characters");
       // The payload becomes the output of the step that waits for it, and is held to the same limit as any other output.
       if (payload != null && Json.bytes(payload).length > MAX_OUTPUT_BYTES)
         throw new IllegalArgumentException("the signal's payload is larger than 256 KB, the most a step's output can be");
