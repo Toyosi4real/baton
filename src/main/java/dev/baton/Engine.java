@@ -257,10 +257,19 @@ public final class Engine implements AutoCloseable {
     this(dataDir, workers, retain, extra, name -> System.getenv(Template.ENV + name));
   }
 
+  /** @param reach where http steps may call; without one, any public address and nothing internal */
+  public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra, Reach reach) throws IOException {
+    this(dataDir, workers, retain, extra, name -> System.getenv(Template.ENV + name), reach);
+  }
+
   /** @param secrets looks up what {{secret.NAME}} stands for, or returns null if there is no such secret; asked as each step begins */
   public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra, java.util.function.UnaryOperator<String> secrets) throws IOException {
+    this(dataDir, workers, retain, extra, secrets, new Reach());
+  }
+
+  public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra, java.util.function.UnaryOperator<String> secrets, Reach reach) throws IOException {
     this.secrets = secrets::apply;
-    handlers.putAll(Steps.builtins());
+    handlers.putAll(Steps.builtins(reach));
     if (extra != null) handlers.putAll(extra);
     this.workers = Math.max(1, workers);
     this.slots = new Slots(this.workers);
@@ -1236,9 +1245,10 @@ public final class Engine implements AutoCloseable {
   /** Saves a definition as the next version of its workflow. Runs already started keep the version they began with. */
   public ObjectNode saveWorkflow(JsonNode def) {
     ObjectNode out;
+    // Checked before the lock is taken: the host of an http step may have to be looked up, and every run would wait for that.
+    Defs.Workflow parsed = Defs.parse(def, 1, handlers);
     lock.lock();
     try {
-      Defs.Workflow parsed = Defs.parse(def, 1, handlers);
       TreeMap<Integer, Defs.Workflow> versions = workflows.get(parsed.name());
       TreeMap<Integer, Defs.Workflow> before = versions != null ? versions : deleted.get(parsed.name());
       int version = before == null ? 1 : before.lastKey() + 1;

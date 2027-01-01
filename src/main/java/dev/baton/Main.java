@@ -23,7 +23,7 @@ public final class Main {
 
       Usage:
         baton serve [options]        start the engine, API and console
-        baton validate <file.json>...
+        baton validate [--allow-http <where>] <file.json>...
                                      check workflow definitions; - reads one
                                      from a pipe
         baton bench [--runs <n>]     measure runs per second on this machine
@@ -42,6 +42,12 @@ public final class Main {
         --retain <n>     finished runs to keep (default 2000)
         --drain <s>      when stopped, how long to let the steps that are
                          running finish, in seconds (default 5)
+        --allow-http <where>
+                         let http steps call this internal address as well:
+                         a host name, *.name, an address, one of these with
+                         :port, or a range such as 10.0.0.0/8; several are
+                         separated by commas. Without it they can call public
+                         addresses only
         --demo           add sample workflows and a stream of sample runs
       """.formatted(VERSION);
 
@@ -73,17 +79,33 @@ public final class Main {
   }
 
   private static int validate(String[] args) {
-    if (args.length < 2) throw new Usage("usage: baton validate <file.json>...");
-    for (int i = 1; i < args.length; i++) if (args[i].startsWith("--")) throw new Usage("unknown option '" + args[i] + "' (see baton --help)");
+    Reach reach = new Reach();
+    List<String> files = new ArrayList<>();
+    args = apart(args);
+    for (int i = 1; i < args.length; i++) {
+      if (args[i].equals("--allow-http")) {
+        if (i + 1 >= args.length) throw new Usage("--allow-http needs a value");
+        allow(reach, args[++i]);
+      } else if (args[i].startsWith("--")) throw new Usage("unknown option '" + args[i] + "' (see baton --help)");
+      else files.add(args[i]);
+    }
+    if (files.isEmpty()) throw new Usage("usage: baton validate [--allow-http <where>] <file.json>...");
     int exit = 0;
-    for (int i = 1; i < args.length; i++) exit = Math.max(exit, validate(args[i], args.length > 2));
+    for (String f : files) exit = Math.max(exit, validate(f, files.size() > 1, reach));
     return exit;
   }
 
+  /** Opens what --allow-http lists. */
+  private static void allow(Reach reach, String list) {
+    for (String where : list.split(",", -1)) {
+      try { reach.allow(where); } catch (IllegalArgumentException e) { throw new Usage("--allow-http: " + e.getMessage()); }
+    }
+  }
+
   /** Checks one file, or what is piped in for "-". */
-  private static int validate(String name, boolean oneOfSeveral) {
+  private static int validate(String name, boolean oneOfSeveral, Reach reach) {
     String shown = name.equals("-") ? "the input" : name;
-    try (Engine engine = new Engine(null, 1, 1, null)) {
+    try (Engine engine = new Engine(null, 1, 1, null, reach)) {
       String text;
       if (name.equals("-")) {
         text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(System.in.readAllBytes())).toString();
@@ -156,7 +178,7 @@ public final class Main {
     }
   }
 
-  private static final List<String> VALUED = List.of("--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--runs");
+  private static final List<String> VALUED = List.of("--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--runs", "--allow-http");
 
   /** "--port=8080" as the two arguments it stands for. */
   private static String[] apart(String[] args) {
@@ -212,8 +234,8 @@ public final class Main {
     } catch (java.net.UnknownHostException e) {
       return null;   // the server could not have started on it either
     }
-    return "listening on " + host + " with no key, so anyone who can reach this machine can start runs, save workflows that call "
-        + "any URL it can reach, and use the Admin page; start with --key <secret>, or create an access key on the Admin page now";
+    return "listening on " + host + " with no key, so anyone who can reach this machine can start runs, save workflows that make "
+        + "calls from it, and use the Admin page; start with --key <secret>, or create an access key on the Admin page now";
   }
 
   /** The start-up key: the one given with --key, or else the BATON_KEY environment variable, or null for neither. */
@@ -229,13 +251,14 @@ public final class Main {
     String host = "127.0.0.1", key = null;
     Path data = Path.of("baton-data");
     boolean memory = false, demo = false;
+    Reach reach = new Reach();
     args = apart(args);
     for (int i = 1; i < args.length; i++) {
       String a = args[i];
       switch (a) {
         case "--memory" -> memory = true;
         case "--demo" -> demo = true;
-        case "--port", "--host", "--data", "--key", "--workers", "--retain", "--drain" -> {
+        case "--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--allow-http" -> {
           if (i + 1 >= args.length) throw new Usage(a + " needs a value");
           String v = args[++i];
           switch (a) {
@@ -244,6 +267,7 @@ public final class Main {
             case "--retain" -> retain = number(a, v, 1, 1_000_000);
             case "--drain" -> drain = number(a, v, 0, 3600);
             case "--host" -> host = v;
+            case "--allow-http" -> allow(reach, v);
             case "--data" -> data = Path.of(v);
             default -> { if (v.isBlank()) throw new Usage("--key must not be empty"); key = v; }
           }
@@ -259,9 +283,12 @@ public final class Main {
       System.err.println("baton: --data must be a folder, and " + data.toAbsolutePath() + " is a file");
       return 1;
     }
+    List<String> listed = reach.allowed();
+    // The uptime-probe sample calls this server, and a run of it may be carried on as soon as the engine opens.
+    if (demo && port != 0) reach.allow("127.0.0.1:" + port);
     Engine engine;
     try {
-      engine = new Engine(memory ? null : data, workers, retain, null);
+      engine = new Engine(memory ? null : data, workers, retain, null, reach);
     } catch (IOException | RuntimeException e) {
       System.err.println("baton: cannot open " + data.toAbsolutePath() + ": " + e.getMessage());
       return 1;
@@ -270,6 +297,7 @@ public final class Main {
     try {
       api = new Api(engine, host, port, key, demo, VERSION);
       // After the port is known: one sample calls this server, and its example has to name the port it is really on.
+      if (demo && port == 0) reach.allow("127.0.0.1:" + api.port());
       if (demo) Demo.install(engine, api.port());
     } catch (SocketException e) {
       engine.close();
@@ -286,6 +314,7 @@ public final class Main {
         + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
     if (key != null) System.out.println("the API requires the key given " + (fromVariable ? "in BATON_KEY" : "with --key") + (engine.hasKeys() ? ", or an access key" : ""));
     else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");
+    if (!listed.isEmpty()) System.out.println("http steps may also call " + String.join(", ", listed));
     String exposed = exposure(host, key != null || engine.hasKeys());
     if (exposed != null) System.err.println("baton: warning: " + exposed);
     Api serving = api;

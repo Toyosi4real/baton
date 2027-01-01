@@ -6,14 +6,15 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.ConnectException;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
-import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -75,9 +76,10 @@ public final class Steps {
 
   static final Set<String> NATIVE = Set.of("sleep", "wait");
 
-  static Map<String, Handler> builtins() {
+  /** @param reach where http steps may call */
+  static Map<String, Handler> builtins(Reach reach) {
     Map<String, Handler> m = new LinkedHashMap<>();
-    m.put("http", new Http());
+    m.put("http", new Http(reach));
     m.put("simulate", new Simulate());
     m.put("transform", new Transform());
     return m;
@@ -93,8 +95,22 @@ public final class Steps {
   static final class Http implements Handler {
     private static final int MAX_BODY = 1 << 20;
     private static final Duration CONNECT = Duration.ofSeconds(10);
+    private static final int MAX_REDIRECTS = 5;
+    private static final String RESTRICTED = "jdk.httpclient.allowRestrictedHeaders";
+
+    // A plain http call goes to the address that was checked, and names its host in this header. The client reads the
+    // property once, when the first one in the process is made.
+    static {
+      String had = System.getProperty(RESTRICTED, "");
+      if (!List.of(had.toLowerCase(Locale.ROOT).split(",")).contains("host")) System.setProperty(RESTRICTED, had.isBlank() ? "host" : had + ",host");
+    }
+
+    // Redirects are followed here and not by the client, which would go wherever it was sent without a check.
     private final HttpClient client = HttpClient.newBuilder()
-        .connectTimeout(CONNECT).followRedirects(HttpClient.Redirect.NORMAL).build();
+        .connectTimeout(CONNECT).followRedirects(HttpClient.Redirect.NEVER).build();
+    private final Reach reach;
+
+    Http(Reach reach) { this.reach = reach; }
 
     @Override public List<String> reads() { return List.of("url", "method", "headers", "body"); }
 
@@ -106,6 +122,7 @@ public final class Steps {
       if (!u.contains("{{") && !u.startsWith("http://") && !u.startsWith("https://"))
         throw new IllegalArgumentException("params.url must start with http:// or https://, got '" + u + "'");
       if (!u.contains("{{")) address(u);
+      checkHost(u);
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException("params.method must be GET, POST, PUT, PATCH or DELETE");
       if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");
@@ -115,6 +132,18 @@ public final class Steps {
         header(HttpRequest.newBuilder(), h.getKey(), later ? com.fasterxml.jackson.databind.node.TextNode.valueOf("x") : h.getValue());
       });
     }
+
+    private static final Pattern FIXED_HOST = Pattern.compile("https?://(?:[^/?#]*@)?(\\[[^\\]{}]*\\]|[^/?#@:{}\\[\\]]+)(?::([^/?#]*))?(?:[/?#].*)?", Pattern.DOTALL);
+
+    /** Refuses a host this server does not let http steps call, if the host is written out; one filled in from data is checked when the step runs. */
+    private void checkHost(String url) {
+      Matcher m = FIXED_HOST.matcher(url);
+      if (!m.matches()) return;
+      String port = m.group(2);
+      reach.checkSaved(m.group(1), port == null || port.isEmpty() ? url.startsWith("https:") ? 443 : 80 : port.matches("\\d{1,5}") ? Integer.parseInt(port) : 0);
+    }
+
+    private static int port(URI uri) { return uri.getPort() > 0 ? uri.getPort() : uri.getScheme().equals("https") ? 443 : 80; }
 
     /** Reads a URL, or says what is wrong with it. No number of attempts would fix it, such as a placeholder that left no host. */
     private static URI address(String url) {
@@ -134,7 +163,10 @@ public final class Steps {
 
     /** Sets a header, or says which one cannot be sent: leaving it out quietly would make the call without its credentials. */
     private static void header(HttpRequest.Builder b, String name, JsonNode value) {
-      try { b.setHeader(name, "x"); } catch (IllegalArgumentException e) {
+      try {
+        if (name.equalsIgnoreCase("host")) throw new IllegalArgumentException();   // the client allows it only for what request() does with it
+        b.setHeader(name, "x");
+      } catch (IllegalArgumentException e) {
         throw new IllegalArgumentException("the header '" + name + "' cannot be set on an http step: "
             + (Set.of("connection", "content-length", "expect", "host", "upgrade").contains(name.toLowerCase(Locale.ROOT)) ? "it is worked out from the call itself" : "that is not a header name"));
       }
@@ -179,43 +211,103 @@ public final class Steps {
       }
     }
 
-    @Override public JsonNode run(Ctx ctx) throws Exception {
-      JsonNode p = ctx.params();
-      URI uri;
-      try { uri = address(p.path("url").asText()); } catch (IllegalArgumentException e) { throw new Fatal(e.getMessage()); }
-      String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
-      Duration patience = ctx.timeoutMs() > 0 ? patience(ctx) : usual;
-      long began = System.nanoTime();
-      HttpRequest.Builder b = HttpRequest.newBuilder(uri).timeout(patience)
-          .header("Idempotency-Key", ctx.idempotencyKey());
+    /**
+     * One call, with everything the step asked for.
+     *
+     * @param to   the address that was checked. Over http the call is made to it and not to the name, which could lead
+     *             somewhere else when looked up a second time. Over https it is made to the name: a server the name was
+     *             turned to since has no certificate for it, and is sent nothing.
+     * @param away whether a redirect led to another server than the step named, which is not given its credentials
+     */
+    private static HttpRequest request(Ctx ctx, URI uri, InetAddress to, String method, JsonNode body, Duration patience, boolean away) throws Fatal {
+      boolean pinned = uri.getScheme().equals("http") && Reach.literal(uri.getHost()) == null;
+      URI target = uri;
+      if (pinned) {
+        String at = to.getHostAddress();
+        target = URI.create("http://" + (at.contains(":") ? "[" + at + "]" : at) + ":" + port(uri)
+            + (uri.getRawPath() == null || uri.getRawPath().isEmpty() ? "/" : uri.getRawPath()) + (uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery()));
+      }
+      HttpRequest.Builder b = HttpRequest.newBuilder(target).timeout(patience).header("Idempotency-Key", ctx.idempotencyKey());
       // Over https the version is agreed while connecting. Over http it is asked for with an Upgrade header, which a server
       // that upgrades for WebSockets only may refuse, or leave unanswered.
       if (uri.getScheme().equals("http")) b.version(HttpClient.Version.HTTP_1_1);
       // As curl does. Left out, as the client does on its own, the call would go without its credentials; a header of the step's own goes before it.
       if (uri.getUserInfo() != null)
         b.setHeader("Authorization", "Basic " + Base64.getEncoder().encodeToString(uri.getUserInfo().getBytes(StandardCharsets.UTF_8)));
-      JsonNode body = p.get("body");
-      boolean hasBody = body != null && !body.isNull();
-      if (hasBody) b.header("Content-Type", "application/json");
-      try { p.path("headers").fields().forEachRemaining(h -> header(b, h.getKey(), h.getValue())); }
-      catch (IllegalArgumentException e) { throw new Fatal(e.getMessage()); }
-      b.method(method, hasBody ? HttpRequest.BodyPublishers.ofString(body.isTextual() ? body.textValue() : Json.text(body))
-                               : HttpRequest.BodyPublishers.noBody());
-      // Read as a stream and stop just past the limit, so a huge or endless response cannot fill the memory.
-      String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
+      if (body != null) b.header("Content-Type", "application/json");
+      ctx.params().path("headers").fields().forEachRemaining(h -> {
+        if (!away || !Set.of("authorization", "cookie").contains(h.getKey().toLowerCase(Locale.ROOT))) header(b, h.getKey(), h.getValue());
+      });
+      if (pinned) {
+        try {
+          b.setHeader("Host", uri.getHost() + (port(uri) == 80 ? "" : ":" + uri.getPort()));
+        } catch (IllegalArgumentException e) {
+          throw new Fatal("Java's HTTP client was used before the engine was created, so http steps cannot call '" + uri.getHost()
+              + "' safely; start Java with -D" + RESTRICTED + "=host");
+        }
+      }
+      b.method(method, body != null ? HttpRequest.BodyPublishers.ofString(body.isTextual() ? body.textValue() : Json.text(body)) : HttpRequest.BodyPublishers.noBody());
+      return b.build();
+    }
+
+    /** Where an answer sends the call on to, or null if it is the answer. As a browser would, not from https down to http. */
+    private static URI onward(HttpResponse<?> res, URI from) throws Fatal {
+      if (!Set.of(301, 302, 303, 307, 308).contains(res.statusCode())) return null;
+      String location = res.headers().firstValue("location").orElse(null);
+      if (location == null) return null;
+      URI next;
+      try { next = address(from.resolve(new URI(location)).toString()); } catch (URISyntaxException | IllegalArgumentException e) {
+        throw new Fatal("HTTP " + res.statusCode() + " from " + from.getHost() + " sends the call on to somewhere that is not an http or https URL");
+      }
+      return from.getScheme().equals("https") && next.getScheme().equals("http") ? null : next;
+    }
+
+    private static boolean sameServer(URI a, URI b) { return a.getScheme().equals(b.getScheme()) && a.getHost().equalsIgnoreCase(b.getHost()) && port(a) == port(b); }
+
+    @Override public JsonNode run(Ctx ctx) throws Exception {
+      JsonNode p = ctx.params();
+      URI uri;
+      try { uri = address(p.path("url").asText()); } catch (IllegalArgumentException e) { throw new Fatal(e.getMessage()); }
+      URI first = uri;
+      String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
+      JsonNode body = p.hasNonNull("body") ? p.get("body") : null;
+      Duration patience = ctx.timeoutMs() > 0 ? patience(ctx) : usual;
+      long began = System.nanoTime();
+      String host;
       HttpResponse<InputStream> res;
       byte[] bytes;
-      try {
-        res = client.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
-        bytes = read(res.body(), patience.minusNanos(System.nanoTime() - began));
-      } catch (HttpConnectTimeoutException e) {
-        throw new IOException("could not connect to " + host + " within " + span(patience.compareTo(CONNECT) < 0 ? patience : CONNECT));
-      } catch (HttpTimeoutException e) {
-        throw new IOException("no complete answer from " + host + " within " + span(patience));
-      } catch (ConnectException e) {
-        for (Throwable t = e; t != null; t = t.getCause())
-          if (t instanceof UnresolvedAddressException) throw new IOException("could not connect to " + host + ": no address was found for that name");
-        throw new IOException("could not connect to " + host + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+      boolean away = false;
+      for (int hops = 0; ; hops++) {
+        host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
+        try {
+          InetAddress to = reach.check(uri.getHost(), port(uri));
+          Duration left = patience.minusNanos(System.nanoTime() - began);
+          if (left.toMillis() <= 0) throw new HttpTimeoutException("no time is left");
+          res = client.send(request(ctx, uri, to, method, body, left, away), HttpResponse.BodyHandlers.ofInputStream());
+          URI next = hops < MAX_REDIRECTS ? onward(res, uri) : null;
+          if (next == null) {
+            // Read as a stream and stop just past the limit, so a huge or endless response cannot fill the memory.
+            bytes = read(res.body(), patience.minusNanos(System.nanoTime() - began));
+            break;
+          }
+          res.body().close();
+          int code = res.statusCode();
+          if (code == 303 || (code < 303 && method.equals("POST"))) { method = "GET"; body = null; }
+          uri = next;
+          away |= !sameServer(first, next);
+        } catch (Reach.Refused e) {
+          throw new Fatal((hops == 0 ? "" : "redirected: ") + e.getMessage());
+        } catch (IllegalArgumentException e) {
+          throw new Fatal(e.getMessage());
+        } catch (HttpConnectTimeoutException e) {
+          throw new IOException("could not connect to " + host + " within " + span(patience.compareTo(CONNECT) < 0 ? patience : CONNECT));
+        } catch (HttpTimeoutException e) {
+          throw new IOException("no complete answer from " + host + " within " + span(patience));
+        } catch (UnknownHostException e) {
+          throw new IOException("could not connect to " + host + ": no address was found for that name");
+        } catch (ConnectException e) {
+          throw new IOException("could not connect to " + host + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+        }
       }
       int code = res.statusCode();
       if (code == 408 || code == 429 || code >= 500) {

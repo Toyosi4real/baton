@@ -20,6 +20,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Branching.** `when` conditions such as `input.total > 400 && steps.check.output.ok == true`. A skipped step does not block the steps after it.
 - **Passing data along.** `{{input.field}}` and `{{steps.ID.output.field}}` in a step's parameters are filled in when it runs. A parameter that is one placeholder and nothing else takes the value as it is: a number stays a number, and a value that is not there is `null`. Inside longer text, such as `"/orders/{{input.order_id}}"`, a value that is not there fails the step at once, without retries, and the error names the placeholder; it is never written out as `/orders/null`.
 - **Secrets.** `{{secret.NAME}}` in the parameters of an `http` step, or of one of your own, is filled in from the server's environment variable `BATON_SECRET_NAME` at the moment of the call. The journal, the API and the console keep the placeholder, also where an answer or an error repeats the value. A step that asks for one that is not set fails and names it.
+- **A fence around `http` steps.** They can call public addresses and nothing inside: not this machine, a private network or a cloud provider's metadata address, unless the server was started with it on a list. A workflow that tries is refused when it is saved, and again when it runs. See [Where http steps may call](#where-http-steps-may-call).
 - **Idempotent starts.** Starting a run with a key that has been used returns the first run.
 - **Versions.** Saving a workflow makes a new version; runs in progress finish on the version they started with. Every version stays readable, in the console and by API, and an old one can be saved again to bring it back.
 - **Retry from failure.** A failed run can be continued from the step that failed. Steps that completed are not run again.
@@ -47,12 +48,13 @@ Open http://127.0.0.1:7800. `--demo` adds five sample workflows and starts a run
 ```
 baton serve [--port 7800] [--host 127.0.0.1] [--data ./baton-data] [--memory]
             [--key <secret>] [--workers 64] [--retain 2000] [--drain 5] [--demo]
-baton validate <file.json>...
+            [--allow-http <where>]
+baton validate [--allow-http <where>] <file.json>...
 baton bench [--runs 20000]
 baton --version
 ```
 
-`baton validate` checks a definition against the same rules as saving it, without starting a server: it prints the reason and exits with 1 if the workflow is refused. Given several files it checks them all, and `-` reads a definition from a pipe. A mistyped command or option exits with 2.
+`baton validate` checks a definition against the same rules as saving it, without starting a server: it prints the reason and exits with 1 if the workflow is refused. Give it the same `--allow-http` as the server. Given several files it checks them all, and `-` reads a definition from a pipe. A mistyped command or option exits with 2.
 
 ## A workflow
 
@@ -78,6 +80,8 @@ baton --version
 }
 ```
 
+The two hosts here are internal, so the server has to be started with `--allow-http '*.internal'`; see [Where http steps may call](#where-http-steps-may-call).
+
 A step's `when` is a condition. Without one the step always runs; when it is false the step is `SKIPPED`, and the steps after it still run.
 
 | In a condition | What it means |
@@ -93,7 +97,7 @@ A value that is not there is `null`. On its own, a value counts as false when it
 
 | Step type | What it does |
 |---|---|
-| `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried, no sooner than a `Retry-After` in the answer asks (up to an hour); other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. A user name and password in the URL (`https://user:password@host/`) are sent as basic authentication. |
+| `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried, no sooner than a `Retry-After` in the answer asks (up to an hour); other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. A user name and password in the URL (`https://user:password@host/`) are sent as basic authentication. Up to five redirects are followed, though not from https down to http, and an `Authorization` or `Cookie` header is not passed on to another server. |
 | `wait` | Pauses until a named signal arrives. The signal's payload becomes the step's output. Optional `params.timeout_ms`, after which the step fails. |
 | `sleep` | Pauses for `duration_ms`. |
 | `transform` | Builds a value from the run's data. |
@@ -109,6 +113,30 @@ A `retry` has these fields, all of them optional:
 | `max_backoff_ms` | The longest wait, up to a day | 60000, or `backoff_ms` if that is longer |
 
 A step with no `retry` is tried once.
+
+### Where http steps may call
+
+An `http` step, or an `http` undo, can call any public address. Addresses on this machine (`127.0.0.1`), in a private network (`10.0.0.0/8`, `192.168.0.0/16`, `fc00::/7` and the like), link-local ones (`169.254.169.254`, where cloud providers keep a machine's credentials), multicast and reserved ones are refused. Whoever starts the server opens the ones its workflows need:
+
+```bash
+java -jar target/baton.jar serve --allow-http '*.internal,10.20.0.0/16,127.0.0.1:9000'
+```
+
+| On the list | What it opens |
+|---|---|
+| `orders.internal` | That name, whatever address it has |
+| `*.internal` | Every name under it, but not `internal` itself |
+| `10.0.0.5`, `::1` | That address, also when it is reached by a name |
+| `10.20.0.0/16` | Every address in the range |
+| `orders.internal:8080`, `[::1]:8080` | Only that port |
+
+What counts is the address a name leads to, not the name, and every address a name has must be open. The check is made three times:
+
+- **When a workflow is saved**, if the host is written out. A host that is filled in from the run's data, or a name that leads nowhere yet, is left for the next check.
+- **When the step runs**, each time it is tried. A refused call fails the step at once, without retries, and nothing is sent. Workflows saved before an address was closed are caught here.
+- **At every redirect**, before it is followed.
+
+A name cannot be pointed somewhere else between the check and the call: over http the call goes to the address that was checked, and over https a server that has no certificate for the name is sent nothing. `--demo` opens the server's own port on `127.0.0.1`, which one of the samples calls.
 
 ## Undoing a run
 
@@ -212,6 +240,8 @@ var engine = new Engine(Path.of("data"), 64, 2000, Map.of(
 
 Throwing any exception fails the attempt, which is tried again if the step has a `retry`; `Steps.Fatal` says that trying again cannot help, and `Steps.Later` how long to leave it first.
 
+To let `http` steps call internal addresses, add `Reach.allowing("10.0.0.0/8", "orders.internal")` as a last argument. The fence is around `http` steps only; your own types call what you write them to. Create the engine before the program first uses Java's own `HttpClient`, or start Java with `-Djdk.httpclient.allowRestrictedHeaders=host`: without that, a step that calls a name over plain http fails and says so.
+
 A type registered this way can be used as an `undo` as well as a step; `ctx.undo()` says which of the two a call is. A type written as a class rather than a lambda can also check its parameters when a workflow is saved (`validate`) and name the ones it reads (`reads`), so that a misspelt one is refused as it is for the built-in types.
 
 ## API
@@ -303,9 +333,11 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-193 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+203 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 The journal is tested against what goes wrong with files. Torn and corrupted tails are cut off or set aside. A stand-in for a disk that fills up writes half of a record and then fails, and the tests check that a step which finished meanwhile is recorded once there is room and not done again, that a cancel which could not be recorded interrupts nothing, that a rewrite of the journal which fails leaves the old one in use, and that everything reads back whole afterwards.
+
+Where `http` steps may call is tested with names that are made up for the test and servers it starts itself: addresses of every closed kind, written in every form, are refused on saving and on running, a redirect into the network is not followed, and a call arrives at the address that was checked without the name being looked up again.
 
 What the server refuses is tested as well as what it does: calls without a key, or with a revoked one; changes sent by a page on another site and requests addressed to a name that is not the server's; bodies over the limit, unknown fields, and wrong methods.
 
@@ -324,6 +356,7 @@ src/main/java/dev/baton/
   Expr.java       the condition language
   Template.java   {{placeholders}}
   Steps.java      step types
+  Reach.java      where http steps may call
   Api.java        HTTP API and console files
   Demo.java       sample workflows and runs
   Main.java       command line
@@ -338,7 +371,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB; neither may be nested more than 500 levels deep, and nor may a run's input. A step over one of these limits fails without being retried, and says which.
 - Workflows are fixed graphs: no loops, and no fan-out over a list whose length is only known at run time.
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
-- An `http` step can call any address the server can reach, including internal ones. Only let trusted people save workflows: a workflow can also send any `BATON_SECRET_` value wherever it likes.
+- `http` steps are kept from internal addresses, not from public ones: there is no list of the only places they may call. Only let trusted people save workflows, since one can send any `BATON_SECRET_` value to any public address. If Java is told to use a proxy, where a call ends up is also up to the proxy.
 - Keys are sent in clear text; put TLS in front for anything beyond a private network. Every key can do everything, the Admin page included; there are no roles.
 - Until a key exists (or `--key` is given), anyone who can reach the port can use the API, and can create the first key. The server listens on 127.0.0.1 unless told otherwise, and warns at start-up when `--host` makes it reachable from other machines with no key. While it is open like this, a change sent by a web page from another site is refused with `403`, so a page open in the same browser cannot drive the engine; the console itself, and clients such as curl, are not affected. For the same reason an open server answers only when it is addressed by an IP address, as `localhost`, or by the name given with `--host`: a page that points its own domain at 127.0.0.1 after it has loaded (DNS rebinding) is refused with `403`. To reach a server by another name, give it a key; with a key any name is accepted.
 - Pausing a workflow refuses new runs of it; it does not hold back the runs already started. Pausing the engine does.

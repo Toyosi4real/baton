@@ -9,7 +9,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
 class DefsTest {
-  private static Defs.Workflow parse(String json) { return Defs.parse(Json.parse(json), 1, Steps.builtins()); }
+  /** Names lead nowhere here, so that no test asks a real name server. */
+  private static final Reach NO_NAMES = new Reach(name -> { throw new java.net.UnknownHostException(name); }).allow("::1");
+
+  private static Defs.Workflow parse(String json) { return Defs.parse(Json.parse(json), 1, Steps.builtins(NO_NAMES)); }
 
   private static String reason(String json) {
     return assertThrows(Defs.Invalid.class, () -> parse(json)).getMessage();
@@ -59,7 +62,7 @@ class DefsTest {
     parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\",\"timeout_ms\":5000}}]}");
     // One saved before this rule existed still loads from the journal.
     Defs.parse(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"timeout_ms\":5000,\"params\":{\"signal\":\"go\"}}]}"),
-        1, Steps.builtins(), false);
+        1, Steps.builtins(NO_NAMES), false);
   }
 
   @Test void aRetryOnAWaitOrSleepStepIsRefusedBecauseItWouldNeverBeUsed() {
@@ -70,7 +73,7 @@ class DefsTest {
     parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"retry\":null,\"params\":{\"signal\":\"go\"}}]}");
     // One saved before this rule existed still loads from the journal.
     Defs.parse(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"sleep\",\"retry\":{\"max_attempts\":3},\"params\":{\"duration_ms\":10}}]}"),
-        1, Steps.builtins(), false);
+        1, Steps.builtins(NO_NAMES), false);
   }
 
   @Test void aFieldTheEngineWouldIgnoreIsRefusedWithTheOneThatWasProbablyMeant() {
@@ -86,7 +89,7 @@ class DefsTest {
     assertTrue(reason(one.formatted("\"retry\":{\"max_attempt\":3}")).contains("did you mean 'max_attempts'?"));
     assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\",\"param\":{}}")).contains("the undo of step 'b' has a field 'param', which is not one the engine knows; did you mean 'params'?"));
     // One saved while such fields were ignored still loads from the journal.
-    assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(), false).steps().size());
+    assertEquals(2, Defs.parse(Json.parse(one.formatted("\"need\":[\"a\"],\"retry\":{\"attempts\":3}")), 1, Steps.builtins(NO_NAMES), false).steps().size());
   }
 
   @Test void aWorkflowMayLimitHowLongARunTakes() {
@@ -95,7 +98,7 @@ class DefsTest {
     assertEquals(0, parse(one.formatted("null")).timeoutMs());
     for (String bad : new String[] {"0", "-1", "1.5", "\"60000\"", "99999999999999"})
       assertTrue(reason(one.formatted(bad)).startsWith("the workflow's 'timeout_ms' must be a whole number of milliseconds from 1 to"), bad);
-    assertEquals(0, Defs.parse(Json.parse(one.formatted("\"soon\"")), 1, Steps.builtins(), false).timeoutMs());
+    assertEquals(0, Defs.parse(Json.parse(one.formatted("\"soon\"")), 1, Steps.builtins(NO_NAMES), false).timeoutMs());
   }
 
   @Test void refusesAnHttpHeaderThatCouldNotBeSent() {
@@ -129,7 +132,7 @@ class DefsTest {
     assertTrue(reason(one.formatted("\"desc\":\"x\"")).contains("did you mean 'description'?"));
     assertTrue(reason(one.formatted("\"step\":[]")).contains("did you mean 'steps'?"));
     assertFalse(parse(one.formatted("\"compensation\":\"manual\",\"description\":\"d\",\"example_input\":{}")).autoCompensate());
-    assertEquals(1, Defs.parse(Json.parse(one.formatted("\"compensate\":\"manual\"")), 1, Steps.builtins(), false).steps().size());
+    assertEquals(1, Defs.parse(Json.parse(one.formatted("\"compensate\":\"manual\"")), 1, Steps.builtins(NO_NAMES), false).steps().size());
   }
 
   @Test void refusesACircle() {
@@ -151,7 +154,7 @@ class DefsTest {
     assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"{{run.key}}\"}}")).contains("the undo of step 'a' reads 'run.key'"));
     parse(one.formatted("\"params\":{\"output\":\"{{run.id}} of {{run.workflow}}\"},\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"{{steps.a.output}} {{run.id}}\"}}"));
     // One saved before these rules existed still loads from the journal.
-    Defs.parse(Json.parse(one.formatted("\"params\":{\"output\":\"{{run.idd}}\"}")), 1, Steps.builtins(), false);
+    Defs.parse(Json.parse(one.formatted("\"params\":{\"output\":\"{{run.idd}}\"}")), 1, Steps.builtins(NO_NAMES), false);
   }
 
   @Test void aStepMayOnlyReadStepsThatFinishBeforeIt() {
@@ -212,7 +215,7 @@ class DefsTest {
     String when = "input.n > 0" + " && input.n > 0".repeat(200);
     String json = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",\"when\":\"" + when + "\",\"params\":{\"output\":1}}]}";
     assertThrows(Defs.Invalid.class, () -> parse(json));
-    assertEquals(1, Defs.parse(Json.parse(json), 1, Steps.builtins(), false).steps().size());
+    assertEquals(1, Defs.parse(Json.parse(json), 1, Steps.builtins(NO_NAMES), false).steps().size());
   }
 
   @Test void refusesSomethingWrittenLikeAPlaceholderThatIsNotOne() {
@@ -226,7 +229,7 @@ class DefsTest {
     }
     // Braces that are not a pair around something are ordinary text, and a saved workflow still loads.
     parse(one.formatted("\"params\":{\"output\":\"{\\\"a\\\":{\\\"b\\\":1}} and {{ and {{input.items.0}}\"}"));
-    Defs.parse(Json.parse(one.formatted("\"params\":{\"output\":\"{{input.items[0]}}\"}")), 1, Steps.builtins(), false);
+    Defs.parse(Json.parse(one.formatted("\"params\":{\"output\":\"{{input.items[0]}}\"}")), 1, Steps.builtins(NO_NAMES), false);
   }
 
   @Test void placeholders() {
@@ -274,7 +277,7 @@ class DefsTest {
     String old = "{\"name\":\"w\",\"compensation\":7,\"steps\":[{\"id\":\"a\",\"type\":\"simulate\",\"undo\":\"call support\"},"
         + "{\"id\":\"b\",\"type\":\"sleep\",\"params\":{\"duration_ms\":5},\"undo\":{\"type\":\"transform\"}}]}";
     assertTrue(reason(old).contains("'undo' must be an object"));
-    Defs.Workflow w = Defs.parse(Json.parse(old), 1, Steps.builtins(), false);
+    Defs.Workflow w = Defs.parse(Json.parse(old), 1, Steps.builtins(NO_NAMES), false);
     assertEquals(null, w.step("a").undo());
     assertEquals(null, w.step("b").undo());
     assertFalse(w.hasUndo());
@@ -349,14 +352,14 @@ class DefsTest {
     Defs.Retry usual = parse(one.formatted("")).step("a").retry();
     assertEquals(java.util.List.of(3L, 1000L, 2000L, 60_000L), java.util.List.of((long) usual.maxAttempts(), usual.delayAfter(1), usual.delayAfter(2), usual.delayAfter(20)));
     assertTrue(reason(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")).contains("max_backoff_ms (2000) is less than backoff_ms (5000)"));
-    Defs.parse(Json.parse(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")), 1, Steps.builtins(), false);
+    Defs.parse(Json.parse(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")), 1, Steps.builtins(NO_NAMES), false);
   }
 
   @Test void aNameTheConsoleOrTheApiUsesItselfIsRefused() {
     for (String name : new String[] {"new", "validate"}) {
       String one = "{\"name\":\"" + name + "\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}";
       assertTrue(reason(one).startsWith("a workflow cannot be called '" + name + "'"));
-      Defs.parse(Json.parse(one), 1, Steps.builtins(), false);
+      Defs.parse(Json.parse(one), 1, Steps.builtins(NO_NAMES), false);
     }
     parse("{\"name\":\"new-order\",\"steps\":[{\"id\":\"validate\",\"type\":\"simulate\"}]}");
   }
@@ -367,7 +370,7 @@ class DefsTest {
     String why = reason(one.formatted(params));
     assertTrue(why.contains("step 'a' has a placeholder in the name of the field '{{input.team}}'"), why);
     assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\"," + params + "}")).contains("the undo of step 'a' has a placeholder in the name"));
-    Defs.parse(Json.parse(one.formatted(params)), 1, Steps.builtins(), false);
+    Defs.parse(Json.parse(one.formatted(params)), 1, Steps.builtins(NO_NAMES), false);
   }
 
   @Test void aDescriptionThatIsNotTextIsRefused() {

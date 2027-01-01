@@ -152,7 +152,7 @@ class EngineTest {
   }
 
   @Test void aValueMissingFromLongerTextFailsTheStepAndNamesWhatIsMissing() throws Exception {
-    try (Engine e = memory()) {
+    try (Engine e = new Engine(null, 16, 1000, null, Reach.allowing("127.0.0.1"))) {
       e.saveWorkflow(Json.parse("""
           {"name":"w","steps":[
             {"id":"whole","type":"transform","params":{"output":{"note":"{{input.note}}"}}},

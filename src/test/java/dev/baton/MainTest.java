@@ -87,6 +87,16 @@ class MainTest {
     assertEquals("--key must not be empty", refused("serve", "--key", " "));
   }
 
+  @Test void whatHttpStepsMayCallIsReadFromTheCommandLine(@TempDir Path dir) throws Exception {
+    String file = Files.writeString(dir.resolve("w.json"), "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://10.0.0.5:8080/\"}}]}").toString();
+    assertTrue(printed(true, 1, "validate", file).endsWith("is not a valid workflow: step 'a': an http step may not call '10.0.0.5', which is in a private network; to allow it, start the server with --allow-http 10.0.0.5"));
+    assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", "--allow-http", "orders.internal, 10.0.0.0/8", file));
+    assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", file, "--allow-http=10.0.0.5:8080"));
+    assertEquals("--allow-http needs a value", refused("validate", file, "--allow-http"));
+    assertTrue(refused("serve", "--allow-http", "http://10.0.0.5/").startsWith("--allow-http: 'http://10.0.0.5/' is not a place http steps can be allowed to call"));
+    assertTrue(refused("serve", "--allow-http", "a.example,").startsWith("--allow-http: '' is not a place"));
+  }
+
   @Test void aFileWithAByteOrderMarkIsReadLikeAnyOther(@TempDir Path dir) throws Exception {
     Path file = Files.writeString(dir.resolve("bom.json"), "\uFEFF{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
     assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", file.toString()));

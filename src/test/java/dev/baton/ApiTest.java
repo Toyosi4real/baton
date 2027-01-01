@@ -30,7 +30,7 @@ class ApiTest {
   private final HttpClient http = HttpClient.newHttpClient();
 
   @BeforeEach void up() throws Exception {
-    engine = new Engine(null, 16, 1000, null);
+    engine = new Engine(null, 16, 1000, null, Reach.allowing("127.0.0.1"));   // the servers these tests start
     api = new Api(engine, "127.0.0.1", 0, "s3cret", false, "test");
     base = "http://127.0.0.1:" + api.port();
   }
@@ -696,7 +696,7 @@ class ApiTest {
     });
     stalling.start();
     try {
-      Steps.Http step = new Steps.Http();
+      Steps.Http step = new Steps.Http(Reach.allowing("127.0.0.1"));
       step.usual = java.time.Duration.ofMillis(300);
       JsonNode params = Json.obj().put("url", "http://127.0.0.1:" + stalling.getAddress().getPort() + "/");
       org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5), () ->
@@ -722,7 +722,7 @@ class ApiTest {
     plain.createContext("/", x -> { got.set(x.getRequestHeaders()); x.sendResponseHeaders(204, -1); x.close(); });
     plain.start();
     try {
-      new Steps.Http().run(new Steps.Ctx("run_x", "call", 1, Json.obj().put("url", "http://127.0.0.1:" + plain.getAddress().getPort() + "/")));
+      new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("run_x", "call", 1, Json.obj().put("url", "http://127.0.0.1:" + plain.getAddress().getPort() + "/")));
       assertFalse(got.get().containsKey("Upgrade"), got.get().entrySet().toString());
       assertFalse(got.get().containsKey("HTTP2-Settings"), got.get().entrySet().toString());
       assertEquals("run_x/call", got.get().getFirst("Idempotency-Key"));
@@ -738,14 +738,14 @@ class ApiTest {
     plain.start();
     try {
       String url = "http://bob:p%40ss@127.0.0.1:" + plain.getAddress().getPort() + "/";
-      new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", url)));
+      new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", url)));
       assertEquals("Basic " + java.util.Base64.getEncoder().encodeToString("bob:p@ss".getBytes(StandardCharsets.UTF_8)), got.get());
       com.fasterxml.jackson.databind.node.ObjectNode own = Json.obj().put("url", url);
       own.putObject("headers").put("authorization", "Bearer token");
-      new Steps.Http().run(new Steps.Ctx("r", "s", 1, own));
+      new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("r", "s", 1, own));
       assertEquals("Bearer token", got.get());
       String error = org.junit.jupiter.api.Assertions.assertThrows(Steps.Fatal.class, () ->
-          new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", "http://bob:hunter2@host/a b")))).getMessage();
+          new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", "http://bob:hunter2@host/a b")))).getMessage();
       assertTrue(error.startsWith("'http://…@host/a b' is not an http or https URL") && !error.contains("hunter2"), error);
     } finally {
       plain.stop(0);
@@ -769,8 +769,8 @@ class ApiTest {
     old.start();
     try {
       String at = "http://127.0.0.1:" + old.getAddress().getPort();
-      assertEquals("Zoë, 20 £", new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", at + "/text"))).get("body").asText());
-      assertTrue(new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", at + "/json"))).get("body").path("ok").asBoolean());
+      assertEquals("Zoë, 20 £", new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", at + "/text"))).get("body").asText());
+      assertTrue(new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", at + "/json"))).get("body").path("ok").asBoolean());
     } finally {
       old.stop(0);
     }
@@ -816,7 +816,7 @@ class ApiTest {
       try (OutputStream out = x.getResponseBody()) { out.write(b); }
     });
     one.start();
-    try { return new Steps.Http().run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", "http://127.0.0.1:" + one.getAddress().getPort() + "/"))).get("body"); }
+    try { return new Steps.Http(Reach.allowing("127.0.0.1")).run(new Steps.Ctx("r", "s", 1, Json.obj().put("url", "http://127.0.0.1:" + one.getAddress().getPort() + "/"))).get("body"); }
     finally { one.stop(0); }
   }
 
