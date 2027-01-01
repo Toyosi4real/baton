@@ -1,6 +1,7 @@
 package dev.baton;
 
 import static java.nio.file.StandardOpenOption.CREATE;
+import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 import static java.nio.file.StandardOpenOption.WRITE;
 
@@ -47,7 +48,9 @@ final class Journal implements AutoCloseable {
   static Journal open(Path path, Consumer<byte[]> each) throws IOException {
     Journal j = new Journal(path);
     Files.createDirectories(path.toAbsolutePath().getParent());
+    boolean made = !Files.exists(path);
     j.openFile();
+    if (made) j.syncFolder();
     try {
       j.replay(each);
     } catch (IOException | RuntimeException e) {
@@ -91,6 +94,15 @@ final class Journal implements AutoCloseable {
       raf.getFD().sync();
     }
     raf.seek(good);
+  }
+
+  /**
+   * A new file, or a new name for one, is an entry in its folder, and syncing the file does not put that on disk.
+   * Lost in a power cut, it would take every record written since with it.
+   */
+  private void syncFolder() {
+    try (FileChannel folder = FileChannel.open(path.toAbsolutePath().getParent(), READ)) { folder.force(true); }
+    catch (IOException e) { /* Windows cannot open a folder, and keeps such entries safe itself */ }
   }
 
   private void openFile() throws IOException {
@@ -205,6 +217,7 @@ final class Journal implements AutoCloseable {
       raf.close();
       try {
         Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        syncFolder();
         dirty = false;
       } finally {
         openFile();
