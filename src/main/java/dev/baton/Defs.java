@@ -247,6 +247,7 @@ public final class Defs {
       if (ok) timeout = limit.asLong();
     }
 
+    if (checkParams && j.hasNonNull("description") && !j.get("description").isTextual()) throw new Invalid("'description' must be text");
     String description = j.path("description").isTextual() ? j.get("description").textValue() : "";
     return new Workflow(name, version, description, List.copyOf(byId.values()), (ObjectNode) j.deepCopy(), auto, timeout);
   }

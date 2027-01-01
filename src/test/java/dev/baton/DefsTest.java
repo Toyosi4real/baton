@@ -369,4 +369,10 @@ class DefsTest {
     assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\"," + params + "}")).contains("the undo of step 'a' has a placeholder in the name"));
     Defs.parse(Json.parse(one.formatted(params)), 1, Steps.builtins(), false);
   }
+
+  @Test void aDescriptionThatIsNotTextIsRefused() {
+    String one = "{\"name\":\"w\",\"description\":%s,\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}";
+    assertEquals("'description' must be text", reason(one.formatted("[\"line one\",\"line two\"]")));
+    assertEquals("", parse(one.formatted("null")).description());
+  }
 }
