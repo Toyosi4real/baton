@@ -93,5 +93,13 @@ final class Template {
     return null;
   }
 
+  /** The first name of a field in this value with a placeholder in it, or null: only values are filled in. */
+  static String inName(JsonNode node) {
+    if (node == null || !node.isContainerNode()) return null;
+    for (var it = node.fieldNames(); it.hasNext(); ) { String name = it.next(); if (T.matcher(name).find()) return name; }
+    for (JsonNode n : node) { String bad = inName(n); if (bad != null) return bad; }
+    return null;
+  }
+
   private static List<String> path(String s) { return Arrays.asList(s.split("\\.")); }
 }

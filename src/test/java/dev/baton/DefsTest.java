@@ -360,4 +360,13 @@ class DefsTest {
     }
     parse("{\"name\":\"new-order\",\"steps\":[{\"id\":\"validate\",\"type\":\"simulate\"}]}");
   }
+
+  @Test void aPlaceholderInTheNameOfAFieldIsRefused() {
+    String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",%s}]}";
+    String params = "\"params\":{\"output\":[{\"by_team\":{\"{{input.team}}\":1}}]}";
+    String why = reason(one.formatted(params));
+    assertTrue(why.contains("step 'a' has a placeholder in the name of the field '{{input.team}}'"), why);
+    assertTrue(reason(one.formatted("\"undo\":{\"type\":\"transform\"," + params + "}")).contains("the undo of step 'a' has a placeholder in the name"));
+    Defs.parse(Json.parse(one.formatted(params)), 1, Steps.builtins(), false);
+  }
 }

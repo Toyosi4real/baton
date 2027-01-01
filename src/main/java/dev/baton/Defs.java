@@ -177,7 +177,7 @@ public final class Defs {
     Map<String, Set<String>> before = new HashMap<>();
     for (Step s : byId.values()) {
       List<List<String>> refs = new ArrayList<>();
-      if (checkParams) wellFormed(s.params(), "step '" + s.id() + "'");
+      if (checkParams) { wellFormed(s.params(), "step '" + s.id() + "'"); plainNames(s.params(), "step '" + s.id() + "'"); }
       Template.refs(s.params(), refs);
       if (s.cond() != null) Expr.refs(s.cond(), refs);
       Set<String> anc = ancestors(s.id(), byId, before);
@@ -206,6 +206,7 @@ public final class Defs {
       if (s.undo() == null || !checkParams) continue;
       List<List<String>> refs = new ArrayList<>();
       wellFormed(s.undo().params(), "the undo of step '" + s.id() + "'");
+      plainNames(s.undo().params(), "the undo of step '" + s.id() + "'");
       Template.refs(s.undo().params(), refs);
       Set<String> anc = ancestors(s.id(), byId, before);
       for (List<String> r : refs) {
@@ -255,6 +256,11 @@ public final class Defs {
     if (bad != null)
       throw new Invalid(who + " has '" + bad + "' in its params, which is not a placeholder the engine can fill in and would be sent as it stands; "
           + "write a path of names and numbers separated by dots, such as {{input.items.0.sku}}");
+  }
+
+  private static void plainNames(JsonNode params, String who) {
+    String bad = Template.inName(params);
+    if (bad != null) throw new Invalid(who + " has a placeholder in the name of the field '" + bad + "' in its params; only values are filled in, so it would be sent as it stands");
   }
 
   /** The run has an id and the name of its workflow, and nothing else: any other path under 'run' would always be empty. */
