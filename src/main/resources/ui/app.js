@@ -62,6 +62,8 @@ function stepOf(steps, id) {
   const [name, index] = id.split('/'), x = steps.find((y) => y.id === name), item = index && x && x.items && x.items[index];
   return index === undefined ? x : item && { ...x.each, needs: x.needs, map: x.id, value: x.resolved_params.over[index], ...item };
 }
+/** For a line of the history: each step that was cut off as the run ended, and why nobody knows what it did. */
+const cutOffText = (e) => Object.entries(e.cut_off || {}).slice(0, 5).map(([id, why]) => `. ${id}: ${why}`).join('') + (Object.keys(e.cut_off || {}).length > 5 ? `. And ${Object.keys(e.cut_off).length - 5} more like these` : '');
 /** Whether a step, or what a map step does with each item, can be undone. */
 const canUndo = (x) => !!(x.undo || (x.each && x.each.undo));
 /** How far a map step has got: with its items, or with undoing them. */
@@ -528,9 +530,9 @@ const EVENT_TEXT = {
   step_failed: (e) => [`${e.step} ${e.interrupted ? 'was interrupted' : 'failed'}: ${e.error}${e.retry_at ? e.interrupted ? ' - running it again' : ` - trying again in ${dur(e.retry_at - e.ts)}` : ''}`, e.retry_at ? 'RETRYING' : 'FAILED'],
   step_skipped: (e) => [`${e.step} skipped - ${e.reason}`, 'SKIPPED'],
   signal: (e) => [`Signal '${e.name}' received`, 'WAITING'],
-  run_finished: (e) => [e.status === 'COMPENSATED' ? 'Run undone: every undo completed' : e.status === 'COMPENSATION_FAILED' ? (/^the undoing was stopped/.test(e.error) ? 'Undoing stopped before it finished' : `Undoing stopped: ${e.error}`) : `Run ${e.status.toLowerCase()}${e.error ? `: ${e.error}` : ''}`, e.status],
+  run_finished: (e) => [e.status === 'COMPENSATED' ? 'Run undone: every undo completed' : e.status === 'COMPENSATION_FAILED' ? (/^the undoing was stopped/.test(e.error) ? 'Undoing stopped before it finished' : `Undoing stopped: ${e.error}`) : `Run ${e.status.toLowerCase()}${e.error ? `: ${e.error}` : ''}${cutOffText(e)}`, e.status],
   run_retried: () => ['Run retried from the failed step', 'RUNNING'],
-  compensation_started: (e) => [`${e.reason === 'CANCELLED' ? 'Run cancelled' : 'Run failed'}; undoing ${e.steps.length === 1 ? 'one completed step' : `${e.steps.length} completed steps, newest first`}: ${list(e.steps)}`, 'COMPENSATING'],
+  compensation_started: (e) => [`${e.reason === 'CANCELLED' ? 'Run cancelled' : 'Run failed'}; undoing ${e.steps.length === 1 ? 'one step' : `${e.steps.length} steps, newest first`}: ${list(e.steps)}${cutOffText(e)}`, 'COMPENSATING'],
   undo_started: (e) => [`Undo of ${e.step} started${e.attempt > 1 ? ` (attempt ${e.attempt})` : ''}`, 'COMPENSATING'],
   undo_completed: (e) => [`${e.step} undone`, 'COMPENSATED'],
   undo_failed: (e) => [`Undo of ${e.step} ${e.interrupted ? 'was interrupted' : 'failed'}: ${e.error}${e.retry_at ? e.interrupted ? ' - running it again' : ` - trying again in ${dur(e.retry_at - e.ts)}` : ''}`, e.retry_at ? 'RETRYING' : 'FAILED'],
@@ -601,10 +603,15 @@ const RunPage = {
 
     const c = r.compensation, cause = r.error ? r.error.replace(/^s/, 'S') : 'The run was cancelled';
     const still = c ? c.order.filter((id) => stepOf(steps, id).undo_state.status !== 'COMPLETED') : [];
-    const banner = r.status === 'COMPENSATING' ? h('div', { class: 'banner s-COMPENSATING' }, h('b', {}, 'Undoing. '), `${cause}. Its completed steps are being undone, newest first: ${c.done} of ${c.total} done.`)
-      : r.status === 'COMPENSATED' ? h('div', { class: 'banner s-COMPENSATED' }, h('b', {}, 'Undone. '), `${cause}. ${c.total === 1 ? `The step it had completed was undone: ${c.order[0]}.` : `What it had completed was undone, newest first: ${list(c.order)}.`}`)
-      : r.status === 'COMPENSATION_FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Undo failed. '), `${c.error.replace(/^t/, 'T')}. Still in place: ${still.length > 12 ? `${still.slice(0, 10).join(', ')} and ${still.length - 10} more` : still.join(', ')}.${can('operate') ? ' Resume to carry on from where it stopped.' : ''}`, h('div', { class: 'why' }, `The run stopped because: ${cause.replace(/^[ST]/, (m) => m.toLowerCase())}.`))
-      : r.status === 'FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Failed. '), r.error, r.can_undo && h('div', { class: 'why' }, `Its completed steps have not been undone.${can('operate') ? ' Retry to carry on from the failure, or undo them.' : ''}`))
+    // A step that was cut off did not complete, so what is said of the undoing then speaks of what the run did.
+    const cutSome = c && c.order.some((id) => stepOf(steps, id).cut_off);
+    const check = steps.flatMap((x) => x.items || [x]).filter(byHand).map((x) => x.id);
+    const checkNote = check.length > 0 && h('div', { class: 'why' }, `To check by hand: ${list(check)}. ${check.length === 1 ? 'It was' : 'They were'} cut off in the middle and may have taken effect, and the undo needs what ${check.length === 1 ? 'the step' : 'the steps'} did not get to return.`);
+    const banner = r.status === 'COMPENSATING' ? h('div', { class: 'banner s-COMPENSATING' }, h('b', {}, 'Undoing. '), `${cause}. ${cutSome ? 'What it did is' : 'Its completed steps are'} being undone, newest first: ${c.done} of ${c.total} done.`, checkNote)
+      : r.status === 'COMPENSATED' ? h('div', { class: 'banner s-COMPENSATED' }, h('b', {}, 'Undone. '), `${cause}. ${c.total === 1 ? `The step it had ${cutSome ? 'begun' : 'completed'} was undone: ${c.order[0]}.` : `What it had ${cutSome ? 'done' : 'completed'} was undone, newest first: ${list(c.order)}.`}`, checkNote)
+      : r.status === 'COMPENSATION_FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Undo failed. '), `${c.error.replace(/^t/, 'T')}. Still in place: ${still.length > 12 ? `${still.slice(0, 10).join(', ')} and ${still.length - 10} more` : still.join(', ')}.${can('operate') ? ' Resume to carry on from where it stopped.' : ''}`, h('div', { class: 'why' }, `The run stopped because: ${cause.replace(/^[ST]/, (m) => m.toLowerCase())}.`), checkNote)
+      : r.status === 'FAILED' ? h('div', { class: 'banner s-FAILED' }, h('b', {}, 'Failed. '), r.error, r.can_undo && h('div', { class: 'why' }, `Its completed steps have not been undone.${can('operate') ? ' Retry to carry on from the failure, or undo them.' : ''}`), checkNote)
+      : checkNote && r.status === 'CANCELLED' ? h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Cancelled. '), 'The run was stopped while a step was running.', checkNote)
       : r.waiting_for ? h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Paused. '), (() => {
         const asks = steps.filter((x) => x.status === 'WAITING' && x.wait_kind === 'signal');
         return [`Waiting for ${asks.length === 1 ? 'the signal' : 'the signals'} `, asks.map((x, i) => [i > 0 && (i === asks.length - 1 ? ' and ' : ', '), h('button', { class: 'pick inline', type: 'button', 'data-focus': `ask-${x.id}`, onclick: () => this.select(x.id) }, `'${x.signal}'`)]), can('operate') ? ['. Choose ', asks.length === 1 ? 'it' : 'one', ' to send it from the step panel.'] : '.'];
@@ -622,7 +629,7 @@ const RunPage = {
           h('div', { class: 'name', title: x.id }, h('span', { class: `dot s-${x.status}` }), pick('time', x), x.undo_state && h('span', { class: `ord u-${x.undo_state.status}`, title: `Undo ${x.undo_state.order}: ${undoWord(x.undo_state, r).toLowerCase()}` }, x.undo_state.order)),
           h('div', { class: 'track' }, x.attempts.map((a) => {
             const end = a.end || r.now, live = !a.end && r.status === 'RUNNING';
-            const st = a.error ? (a.interrupted ? 'CANCELLED' : 'FAILED') : live ? (waits ? 'WAITING' : 'RUNNING') : waits ? 'WAITING' : x.status === 'CANCELLED' && !a.end ? 'CANCELLED' : 'COMPLETED';
+            const st = a.interrupted ? 'CANCELLED' : a.error ? 'FAILED' : live ? (waits ? 'WAITING' : 'RUNNING') : waits ? 'WAITING' : x.status === 'CANCELLED' && !a.end ? 'CANCELLED' : 'COMPLETED';
             const bar = h('i', { class: `s-${st}${waits ? ' wait' : ''}${live ? ' live' : ''}`, style: `left:${pct(a.start)};width:max(3px, calc(${pct(end)} - ${pct(a.start)}))` });
             tip(bar, () => [h('b', {}, `${x.id} · attempt ${a.n}`), `${dur(end - a.start)}${a.error ? ` · ${a.error}` : a.repeated ? ' · condition not met yet' : live ? ' so far' : ''}`]);
             return bar;
@@ -647,12 +654,13 @@ const RunPage = {
     // The undoing, one line a step, in the order it happens: what ran, how each attempt went, and where it stands.
     const undoCard = c && h('section', { class: 'card undo-card' },
       h('div', { class: 'card-head' },
-        h('div', {}, h('h2', {}, 'Undo'), h('div', { class: 'sub' }, `${c.reason === 'CANCELLED' ? 'The run was cancelled' : 'The run failed'}, so what it had completed is undone, newest first`)),
+        h('div', {}, h('h2', {}, 'Undo'), h('div', { class: 'sub' }, `${c.reason === 'CANCELLED' ? 'The run was cancelled' : 'The run failed'}, so what it had ${cutSome ? 'done' : 'completed'} is undone, newest first`)),
         h('div', { class: 'undo-meter', title: `${c.done} of ${c.total} undone` }, h('span', { class: 'mono' }, `${c.done}/${c.total}`), h('div', { class: `bar${r.status === 'COMPENSATION_FAILED' ? ' bad' : ''}` }, h('i', { style: `width:${c.done / c.total * 100}%` })))),
-      h('ol', { class: 'undo-list' }, c.order.map((id) => {
+      h('ol', { class: 'undo-list' }, c.order.map((id, n) => {
         const x = stepOf(steps, id), u = x.undo_state;
         const took = u.attempts.length ? worked(u, r.now) : null;
-        const note = u.status === 'COMPLETED' ? `Undone ${dur(u.ended_at - t0)} into the run${u.attempts.length > 1 ? `, on attempt ${u.attempts.length}` : ''}`
+        const stopping = x.cut_off && u.status === 'PENDING' && r.status === 'COMPENSATING' && c.done === n;
+        const note = stopping ? 'Waiting for the step itself to stop' : u.status === 'COMPLETED' ? `Undone ${dur(u.ended_at - t0)} into the run${u.attempts.length > 1 ? `, on attempt ${u.attempts.length}` : ''}${x.cut_off ? '; the step was cut off and may have taken effect' : ''}`
           : u.status === 'FAILED' ? u.error
           : u.status === 'RETRYING' ? `${u.error} - next try in ${dur(Math.max(0, u.wake_at - r.now))}`
           : u.status === 'RUNNING' ? `Attempt ${u.attempt} in progress`
@@ -727,13 +735,14 @@ const RunPage = {
           x.status === 'WAITING' && x.wake_at > 0 && [h('dt', {}, x.wait_kind === 'timer' ? 'Wakes' : x.wait_kind === 'repeat' ? 'Runs again' : 'Gives up'), h('dd', {}, `in ${dur(Math.max(0, x.wake_at - r.now))}`)]),
         waitingSignal && form,
         x.error && x.status !== 'COMPLETED' && [h('div', { class: 'section-label' }, x.status === 'RETRYING' ? 'Last error' : 'Error'), h('div', { class: 'err' }, x.error)],
+        x.cut_off && [h('div', { class: 'section-label' }, 'Cut off'), h('p', { class: 'cut-note' }, `${x.cut_off.replace(/^./, (m) => m.toUpperCase())}.`)],
         // Once a step's undo has begun, that is what the reader came for, so it goes above the step's own details.
         x.undo_state && this.undoPanel(r, x),
         x.items && x.items.length > 0 && this.itemList(r, x),
         x.map && labelled('Item', x.value, 'the item'),
         // A step that repeats can have a thousand of them; the timeline and the history have them all.
         !x.each && x.attempts.length > 1 && [h('div', { class: 'section-label' }, x.attempts.length > 50 ? `Attempts, the last 50 of ${num(x.attempts.length)}` : 'Attempts'),
-          h('div', { class: 'attempts' }, x.attempts.slice(-50).map((a) => h('div', { class: 'attempt' }, h('span', { class: 'n' }, `#${a.n}`), h('span', { class: 'm' }, a.error || (a.repeated ? 'succeeded, condition not met yet' : a.end ? 'succeeded' : 'in progress')), h('span', { class: 'muted' }, dur((a.end || r.now) - a.start)))))],
+          h('div', { class: 'attempts' }, x.attempts.slice(-50).map((a) => h('div', { class: 'attempt' }, h('span', { class: 'n' }, `#${a.n}`), h('span', { class: 'm' }, a.error || (a.interrupted ? 'cut off when the run ended' : a.repeated ? 'succeeded, condition not met yet' : a.end ? 'succeeded' : 'in progress')), h('span', { class: 'muted' }, dur((a.end || r.now) - a.start)))))],
         x.resolved_params !== undefined && Object.keys(x.resolved_params || {}).length > 0 && labelled('Parameters, as this run filled them in', x.resolved_params, 'the parameters'),
         x.output !== undefined && labelled(x.repeat && x.status !== 'COMPLETED' ? 'Latest output' : 'Output', x.output, 'the output'),
         !x.undo_state && this.undoPanel(r, x),
@@ -755,6 +764,9 @@ RunPage.itemList = function (r, x) {
     }))];
 };
 
+/** Whether a step was cut off and then left, because its undo needs what the step did not get to return. */
+const byHand = (x) => !!x.cut_off && !x.undo_state && /; it is not undone, because /.test(x.cut_off);
+
 /** What the step panel says about a step's undo: how it went if it ran, or what it would do. */
 RunPage.undoPanel = function (r, x) {
   if (!x.undo) return null;
@@ -765,8 +777,10 @@ RunPage.undoPanel = function (r, x) {
     const [tag, text] = done && r.status === 'COMPLETED' ? ['Not needed', 'The run completed, so this step was kept.']
       : done && live ? ['Ready', `If the run fails or is cancelled, this step is reversed with a ${x.undo.type} action.`]
       : done ? ['Not undone', `The run stopped without undoing its steps, so this one is still in place.${can('operate') ? ' "Undo completed steps" reverses it.' : ''}`]
+      : byHand(x) ? ['Check by hand', 'This undo needs what the step returns, which was lost when the step was cut off. Look at whether it took effect, and reverse it if it did.']
+      : x.cut_off ? ['Not undone', `The step may have taken effect, and the run stopped without undoing it.${can('operate') ? ' "Undo completed steps" reverses it too.' : ''}`]
       : live ? ['Ready', `Once this step completes, a later failure or cancel reverses it with a ${x.undo.type} action.`]
-      : ['Not needed', 'Only a step that completed is undone; this one did not.'];
+      : ['Not needed', 'Only a step that completed, or was cut off while it ran, is undone; this one was neither.'];
     return h('div', { class: 'undo-box' },
       h('div', { class: 'undo-title' }, h('span', {}, undoGlyph(13), 'Undo'), h('span', { class: 'badge' }, tag)),
       h('p', { class: 'muted' }, text),
