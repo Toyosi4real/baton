@@ -934,4 +934,24 @@ class EngineTest {
       assertFalse(step(await(e, id, "COMPLETED"), "ask").get("output").get("approved").asBoolean());
     }
   }
+
+  @Test void theFailuresThatHappenedLastAreListedFirst() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","steps":[{"id":"ask","type":"wait","params":{"signal":"go"}},
+            {"id":"stop","type":"simulate","needs":["ask"],"params":{"fatal":true}}]}"""));
+      String oldest = start(e, "w", "{}");
+      for (int i = 0; i < 9; i++) {
+        String id = start(e, "w", "{}");
+        e.signal(id, "go", null);
+        await(e, id, "FAILED");
+      }
+      Thread.sleep(5);
+      e.signal(oldest, "go", null);
+      await(e, oldest, "FAILED");
+      JsonNode recent = e.stats().get("recent_failures");
+      assertEquals(8, recent.size());
+      assertEquals(oldest, recent.get(0).get("id").asText());
+    }
+  }
 }

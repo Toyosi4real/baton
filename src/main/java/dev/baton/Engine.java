@@ -2273,7 +2273,7 @@ public final class Engine implements AutoCloseable {
       Map<String, long[]> perWf = new TreeMap<>();            // total, active, completed, failed
       Map<String, List<Long>> perWfDur = new HashMap<>();
       Map<String, long[]> perStep = new HashMap<>();          // attempts, failed attempts
-      ArrayNode failures = Json.arr();
+      List<Run> failedRuns = new ArrayList<>();
       List<Run> all = new ArrayList<>(runs.values());
       Collections.reverse(all);
       for (String name : workflows.keySet()) perWf.put(name, new long[4]);
@@ -2289,7 +2289,7 @@ public final class Engine implements AutoCloseable {
           }
           case FAILED -> {
             fail++; w[3]++;
-            if (failures.size() < 8) failures.add(summary(r));
+            failedRuns.add(r);
           }
           case CANCELLED -> cancelled++;
           case COMPENSATING -> { undoing++; w[1]++; }
@@ -2297,7 +2297,7 @@ public final class Engine implements AutoCloseable {
           case COMPENSATED -> { undone++; w[3]++; }
           case COMPENSATION_FAILED -> {
             undoFailed++; w[3]++;
-            if (failures.size() < 8) failures.add(summary(r));
+            failedRuns.add(r);
           }
         }
         if (r.endedAt > 0) {
@@ -2317,6 +2317,10 @@ public final class Engine implements AutoCloseable {
           if (en.getValue().undo != null) retries += Math.max(0, en.getValue().undo.attempts.size() - 1);
         }
       }
+      // A run that waited for days and failed a minute ago comes before one that started and failed an hour ago.
+      failedRuns.sort((a, b) -> Long.compare(b.endedAt, a.endedAt));
+      ArrayNode failures = Json.arr();
+      for (Run r : failedRuns.subList(0, Math.min(8, failedRuns.size()))) failures.add(summary(r));
       ObjectNode out = Json.obj().put("now", now).put("uptime_ms", now - openedAt).put("paused", paused);
       out.putObject("totals").put("runs", all.size()).put("running", running).put("completed", done).put("failed", fail)
           .put("cancelled", cancelled).put("compensating", undoing).put("compensated", undone).put("compensation_failed", undoFailed).put("retries", retries)
