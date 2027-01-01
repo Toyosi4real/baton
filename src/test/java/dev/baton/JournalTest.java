@@ -196,4 +196,12 @@ class JournalTest {
       }
     }
   }
+
+  @Test void aNewJournalIsForItsOwnersEyesOnly() throws IOException {
+    org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(dir).supportsFileAttributeView("posix"));
+    Path file = dir.resolve("new").resolve("journal.log");
+    try (Journal j = Journal.open(file, r -> { })) { j.append(b("one")); }
+    assertEquals("rw-------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
+    assertEquals(List.of("one"), readAll(file, null));
+  }
 }

@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
@@ -50,6 +51,8 @@ final class Journal implements AutoCloseable {
     Journal j = new Journal(path);
     Files.createDirectories(path.toAbsolutePath().getParent());
     boolean made = !Files.exists(path);
+    if (made && Files.getFileStore(path.toAbsolutePath().getParent()).supportsFileAttributeView(PosixFileAttributeView.class))
+      Files.createFile(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
     j.openFile();
     if (made) j.syncFolder();
     try {
