@@ -72,6 +72,7 @@ final class Template {
   }
 
   private static final Pattern BRACES = Pattern.compile("\\{\\{[^{}]*\\}\\}");
+  private static final Pattern GAP = Pattern.compile("\\.\\.|\\.\\s*\\}");
 
   /**
    * The first thing in this value that is written like a placeholder but is not one, or null. Left alone it
@@ -81,7 +82,7 @@ final class Template {
     if (node == null) return null;
     if (node.isTextual()) {
       Matcher m = BRACES.matcher(node.textValue());
-      while (m.find()) if (!T.matcher(m.group()).matches()) return m.group();
+      while (m.find()) if (!T.matcher(m.group()).matches() || GAP.matcher(m.group()).find()) return m.group();
     } else if (node.isContainerNode()) {
       for (JsonNode n : node) { String bad = malformed(n); if (bad != null) return bad; }
     }
