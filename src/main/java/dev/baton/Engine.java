@@ -1696,7 +1696,7 @@ public final class Engine implements AutoCloseable {
       }
       case "key.create" -> {
         keys.put(d.path("id").asText(), new AccessKey(d.path("id").asText(), d.path("name").asText(), d.path("prefix").asText(),
-            HexFormat.of().parseHex(e.path("hash").asText()), e.path("ts").asLong(), e.path("by").asText()));
+            HexFormat.of().parseHex(e.path("hash").asText()), e.path("ts").asLong(), e.path("by").asText(), Role.recorded(d.path("role"))));
         keyList = List.copyOf(keys.values());
       }
       case "key.revoke" -> { keys.remove(d.path("id").asText()); keyList = List.copyOf(keys.values()); }
@@ -1742,7 +1742,7 @@ public final class Engine implements AutoCloseable {
     ArrayNode ks = e.putArray("keys");
     for (AccessKey k : keys.values())
       ks.addObject().put("id", k.id()).put("name", k.name()).put("prefix", k.prefix()).put("hash", HexFormat.of().formatHex(k.hash()))
-          .put("created_at", k.createdAt()).put("created_by", k.createdBy());
+          .put("created_at", k.createdAt()).put("created_by", k.createdBy()).put("role", k.role().word());
     return e;
   }
 
@@ -1760,7 +1760,7 @@ public final class Engine implements AutoCloseable {
     keys.clear();
     for (JsonNode k : e.path("keys"))
       keys.put(k.path("id").asText(), new AccessKey(k.path("id").asText(), k.path("name").asText(), k.path("prefix").asText(),
-          HexFormat.of().parseHex(k.path("hash").asText()), k.path("created_at").asLong(), k.path("created_by").asText()));
+          HexFormat.of().parseHex(k.path("hash").asText()), k.path("created_at").asLong(), k.path("created_by").asText(), Role.recorded(k.path("role"))));
     keyList = List.copyOf(keys.values());
   }
 
@@ -1914,8 +1914,39 @@ public final class Engine implements AutoCloseable {
 
   // ---------------------------------------------------------------- access keys
 
+  /** What the holder of an access key may do. Each can do what the ones before it can. */
+  public enum Role {
+    /** See everything but the Admin page: workflows, runs with their inputs and outputs, figures. */
+    READ,
+    /** Also start, signal, cancel, retry and undo runs. */
+    OPERATE,
+    /** Also save and delete workflows, and everything on the Admin page, keys included. */
+    ADMIN;
+
+    public boolean covers(Role needed) { return compareTo(needed) >= 0; }
+
+    /** The name used in the API and the journal. */
+    public String word() { return name().toLowerCase(Locale.ROOT); }
+
+    /** The role of that name, or null if there is none. */
+    public static Role of(String word) {
+      for (Role r : values()) if (r.word().equals(word)) return r;
+      return null;
+    }
+
+    /** As recorded with a key. Keys made before there were roles could do everything, and still can; what is not understood gives the least. */
+    private static Role recorded(JsonNode role) {
+      if (role.isMissingNode()) return ADMIN;
+      Role r = of(role.asText());
+      return r == null ? READ : r;
+    }
+  }
+
+  /** Whose key it is, and what they may do with it. */
+  public record Holder(String name, Role role) {}
+
   /** A key for the API. Only the SHA-256 of the key is kept, in memory and in the journal; the key itself is shown once. */
-  private record AccessKey(String id, String name, String prefix, byte[] hash, long createdAt, String createdBy) {}
+  private record AccessKey(String id, String name, String prefix, byte[] hash, long createdAt, String createdBy, Role role) {}
 
   private static final int MAX_KEYS = 100;
   private static final java.util.Set<String> RESERVED_KEY_NAMES = java.util.Set.of("no key", "the start-up key", "unknown");
@@ -1929,23 +1960,37 @@ public final class Engine implements AutoCloseable {
   public boolean hasKeys() { return !keyList.isEmpty(); }
 
   /**
-   * The name of the access key this is, or null if it is none of them. The hash of what was sent is compared
+   * Whose access key this is, or null if it is none of them. The hash of what was sent is compared
    * with the hash of every key, each in constant time and without stopping at a match, so how long the answer
    * takes says nothing about how close a guess was or which key it matched.
    */
-  public String keyName(String presented) {
+  public Holder holder(String presented) {
     if (presented == null) return null;
     byte[] hash = sha256(presented);
-    String name = null;
-    for (AccessKey k : keyList) if (MessageDigest.isEqual(hash, k.hash())) name = k.name();
-    return name;
+    AccessKey found = null;
+    for (AccessKey k : keyList) if (MessageDigest.isEqual(hash, k.hash())) found = k;
+    return found == null ? null : new Holder(found.name(), found.role());
   }
+
+  /** The name of the access key this is, or null if it is none of them. */
+  public String keyName(String presented) {
+    Holder h = holder(presented);
+    return h == null ? null : h.name();
+  }
+
+  private boolean adminKeyBeside(String id) { return keys.values().stream().anyMatch(k -> k.role() == Role.ADMIN && !k.id().equals(id)); }
+
+  /** Makes a key that can do everything. */
+  public ObjectNode createKey(String name, String by) { return createKey(name, Role.ADMIN, false, by); }
 
   /**
    * Makes a new access key. The answer is the only place the key itself ever appears: 32 random bytes, of
    * which the engine keeps the SHA-256.
+   *
+   * @param otherAdmin whether someone can administer the engine without an access key, as with the server's start-up
+   *                   key; if not, the first key has to be an admin one, since from then on nobody could make another
    */
-  public ObjectNode createKey(String name, String by) {
+  public ObjectNode createKey(String name, Role role, boolean otherAdmin, String by) {
     ObjectNode out;
     lock.lock();
     try {
@@ -1956,13 +2001,16 @@ public final class Engine implements AutoCloseable {
         throw new IllegalArgumentException("a key cannot be called '" + n + "': the audit trail uses that name for calls made without an access key");
       if (keys.values().stream().anyMatch(k -> k.name().equals(n))) throw new Conflict("there is already an access key called '" + n + "'");
       if (keys.size() >= MAX_KEYS) throw new Conflict("there are already " + MAX_KEYS + " access keys; revoke one first");
+      if (role != Role.ADMIN && !otherAdmin && !adminKeyBeside(null))
+        throw new Conflict("the first key has to have the role admin: once a key exists every call needs one, and nobody could make another or change a workflow");
       byte[] secret = new byte[32], idBytes = new byte[4];
       random.nextBytes(secret);
       String key = "baton_" + Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
       String id;
       do { random.nextBytes(idBytes); id = "key_" + HexFormat.of().formatHex(idBytes); } while (keys.containsKey(id));
       String prefix = key.substring(0, 11);
-      ObjectNode e = adminEvent("key.create", by, "Created the access key '" + n + "'", Json.obj().put("id", id).put("name", n).put("prefix", prefix));
+      ObjectNode e = adminEvent("key.create", by, "Created the access key '" + n + "' with the role " + role.word(),
+          Json.obj().put("id", id).put("name", n).put("prefix", prefix).put("role", role.word()));
       e.put("hash", HexFormat.of().formatHex(sha256(key)));
       emit(e);
       out = keyJson(keys.get(id)).put("key", key);
@@ -1974,11 +2022,16 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Stops an access key working, at once. When the last one is revoked the API no longer asks for a key. */
-  public ObjectNode revokeKey(String id, String by) {
+  public ObjectNode revokeKey(String id, String by) { return revokeKey(id, false, by); }
+
+  /** @param otherAdmin as for {@link #createKey}: if not, the last admin key cannot go while others are left that could not make a new one */
+  public ObjectNode revokeKey(String id, boolean otherAdmin, String by) {
     lock.lock();
     try {
       AccessKey k = keys.get(id);
       if (k == null) throw new NotFound("there is no access key '" + id + "'");
+      if (k.role() == Role.ADMIN && !otherAdmin && keys.size() > 1 && !adminKeyBeside(id))
+        throw new Conflict("'" + k.name() + "' is the last key with the role admin, and the other keys could not make a new one; create another admin key or revoke the others first");
       admin("key.revoke", by, "Revoked the access key '" + k.name() + "'", Json.obj().put("id", id).put("name", k.name()));
     } finally {
       lock.unlock();
@@ -1988,7 +2041,8 @@ public final class Engine implements AutoCloseable {
   }
 
   private static ObjectNode keyJson(AccessKey k) {
-    return Json.obj().put("id", k.id()).put("name", k.name()).put("prefix", k.prefix()).put("created_at", k.createdAt()).put("created_by", k.createdBy());
+    return Json.obj().put("id", k.id()).put("name", k.name()).put("prefix", k.prefix()).put("role", k.role().word())
+        .put("created_at", k.createdAt()).put("created_by", k.createdBy());
   }
 
   /** The access keys, oldest first: their names and how each begins, never the keys or their hashes. */

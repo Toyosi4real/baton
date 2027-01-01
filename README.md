@@ -29,7 +29,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
 - **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, a step reads the output of a step that is not certain to have finished first, a step, its `params` or the workflow itself has a field the engine would ignore, such as `retries` for `retry` or, on a `wait`, `timeout` for `timeout_ms` (the message names the field that was probably meant), or a parameter holds something written like a placeholder that is not one, such as `{{input.items[0]}}` for `{{input.items.0}}`.
 - **Console.** Live overview, searchable run list, and for each run a step graph, a timeline of every attempt, the event history, and each step's parameters and output. When a run is undone, the graph numbers the steps in the order they were undone and the page lists every undo and each of its attempts. Approve, reject, cancel, retry, undo and resume from the page. Light and dark, and usable on a phone.
-- **Admin.** Pause and resume the whole engine or one workflow, change how many steps may run at once (overall and per workflow) without a restart, delete old finished runs, compact the journal, retry every failed run or cancel every waiting run of a workflow, and create and revoke API keys. Everything set here survives a restart, and every action is kept in an audit trail. See [Admin](#admin).
+- **Admin.** Pause and resume the whole engine or one workflow, change how many steps may run at once (overall and per workflow) without a restart, delete old finished runs, compact the journal, retry every failed run or cancel every waiting run of a workflow, and create and revoke API keys that may read, operate or administer. Everything set here survives a restart, and every action is kept in an audit trail. See [Admin](#admin).
 
 ![One run: step graph, a timeline of each attempt including retries, and the event history](docs/run.png)
 
@@ -276,7 +276,15 @@ For one workflow: retry every failed run from the step that failed, or cancel ev
 
 **Access keys**
 
-A key is made on the Admin page with a name saying who or what it is for. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call that reads or changes anything needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up, or in the `BATON_KEY` environment variable, which unlike an option does not show in the machine's list of processes, keeps working beside these, which is also the way back in if every key has been lost.
+A key is made on the Admin page with a name saying who or what it is for, and a role saying what it may do. It is shown once. The engine keeps only its SHA-256, in memory and in the journal, and checks a request against every key in constant time. As soon as one key exists, every call that reads or changes anything needs one (`Authorization: Bearer <key>`), and the console asks for one; the console that made the first key signs in with it. Revoking a key takes effect on the next call, and an event stream opened with it ends. When the last key is revoked the API is open again. A key given with `--key` at start-up, or in the `BATON_KEY` environment variable, which unlike an option does not show in the machine's list of processes, keeps working beside these, which is also the way back in if every key has been lost.
+
+| Role | May do |
+|---|---|
+| `read` | See workflows, runs with their inputs and outputs, the figures, metrics and the event stream |
+| `operate` | That, and start, signal, cancel, retry and undo runs |
+| `admin` | That, and save, check and delete workflows, and everything on the Admin page and under `/api/admin` |
+
+Saving a workflow takes an admin key because a workflow can send any of the server's secrets to any public address, and call the internal ones that were opened. A call that needs more than its key's role is refused with `403`, which names the role it needs, and nothing is done. The console shows what its key may do and leaves out the rest. The start-up key is an admin one, and so is every key made before there were roles. So that nobody is locked out, the first key has to be an admin one, and the last admin key cannot be revoked while others are left, unless the server was started with a key.
 
 **Status and audit trail**
 
@@ -327,9 +335,10 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written. Run counts are of the runs the engine remembers, so they are gauges |
 | `GET /api/events` | Server-sent stream that says when something changed |
 | `GET /api/health` | For a load balancer or a monitor: 200 while the engine can do its work, 503 with the reason while it cannot write its journal or is shutting down. A paused engine is well. Never needs the key |
+| `GET /api/me` | The name and role of the key that makes the call |
 | `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
-Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal. With `--key`, or once an access key has been created, every call except `/api/meta` and `/api/health` needs `Authorization: Bearer <key>`.
+Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal. With `--key`, or once an access key has been created, every call except `/api/meta` and `/api/health` needs `Authorization: Bearer <key>`. A `read` key may make the `GET` calls above, an `operate` key also those that start a run or act on one, and the rest take an `admin` key; see [Access keys](#admin).
 
 The calls behind the Admin page:
 
@@ -337,7 +346,7 @@ The calls behind the Admin page:
 curl -X POST localhost:7800/api/admin/engine/pause
 curl localhost:7800/api/admin/limits -d '{"workflow": "order-checkout", "max_steps": 4}'
 curl 'localhost:7800/api/admin/retention?days=30'
-curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline"}'
+curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline", "role": "operate"}'
 ```
 
 | Method and path | Purpose |
@@ -351,7 +360,7 @@ curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline"}'
 | `POST /api/admin/retention` | `{"days": N}` deletes them. Add the `before` from the count to delete exactly what was counted |
 | `GET /api/admin/bulk?action=&workflow=` | How many runs `retry_failed` or `cancel_waiting` would act on |
 | `POST /api/admin/bulk` | `{"action": "retry_failed", "workflow": "name"}`, or `cancel_waiting`. Answers with how many runs it acted on |
-| `GET` `POST /api/admin/keys` | List keys (name, first characters, when and by whom; never the key). `{"name": "..."}` creates one and answers with the key, once |
+| `GET` `POST /api/admin/keys` | List keys (name, role, first characters, when and by whom; never the key). `{"name": "...", "role": "read"}` creates one and answers with the key, once. `role` is `read`, `operate` or `admin`; left out, it is `admin` |
 | `DELETE /api/admin/keys/{id}` | Revoke a key |
 | `GET /api/admin/audit?limit=` | The audit trail, newest first, up to 2,000 entries |
 
@@ -388,7 +397,7 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-225 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+230 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 The journal is tested against what goes wrong with files. Torn and corrupted tails are cut off or set aside. A stand-in for a disk that fills up writes half of a record and then fails, and the tests check that a step which finished meanwhile is recorded once there is room and not done again, that a cancel which could not be recorded interrupts nothing, that a rewrite of the journal which fails leaves the old one in use, and that everything reads back whole afterwards.
 
@@ -398,7 +407,7 @@ Going through a list is tested with lists of different lengths in the same workf
 
 Where `http` steps may call is tested with names that are made up for the test and servers it starts itself: addresses of every closed kind, written in every form, are refused on saving and on running, a redirect into the network is not followed, and a call arrives at the address that was checked without the name being looked up again.
 
-What the server refuses is tested as well as what it does: calls without a key, or with a revoked one; changes sent by a page on another site and requests addressed to a name that is not the server's; bodies over the limit, unknown fields, and wrong methods.
+What the server refuses is tested as well as what it does: calls without a key, or with a revoked one; every route with a key of each role; changes sent by a page on another site and requests addressed to a name that is not the server's; bodies over the limit, unknown fields, and wrong methods.
 
 Undoing is tested the same way: the order, retries, an undo that fails for good and is resumed, cancelling with and without undo, manual workflows, and stopping the undoing by hand. For restarts, one test stops the engine while an undo is running and checks that the finished undo is not repeated. Another records a whole undone run and then opens an engine on every prefix of its journal, as if the process had died after each event in turn, and checks that each one ends undone with every undo run exactly as many times as it still needed.
 
@@ -431,7 +440,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - Workflows are fixed graphs. One step can be [repeated](#repeating-a-step), and one step can be run [for each item of a list](#going-through-a-list), but not a group of steps together.
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
 - `http` steps are kept from internal addresses, not from public ones: there is no list of the only places they may call. Only let trusted people save workflows, since one can send any `BATON_SECRET_` value to any public address. If Java is told to use a proxy, where a call ends up is also up to the proxy.
-- Keys are sent in clear text; put TLS in front for anything beyond a private network. Every key can do everything, the Admin page included; there are no roles.
+- Keys are sent in clear text; put TLS in front for anything beyond a private network. A key's [role](#admin) holds for every workflow: there is no key for only some of them, and a `read` key sees the inputs and outputs of every run.
 - Until a key exists (or `--key` is given), anyone who can reach the port can use the API, and can create the first key. The server listens on 127.0.0.1 unless told otherwise, and warns at start-up when `--host` makes it reachable from other machines with no key. While it is open like this, a change sent by a web page from another site is refused with `403`, so a page open in the same browser cannot drive the engine; the console itself, and clients such as curl, are not affected. For the same reason an open server answers only when it is addressed by an IP address, as `localhost`, or by the name given with `--host`: a page that points its own domain at 127.0.0.1 after it has loaded (DNS rebinding) is refused with `403`. To reach a server by another name, give it a key; with a key any name is accepted.
 - Pausing a workflow refuses new runs of it; it does not hold back the runs already started. Pausing the engine does.
 

@@ -74,12 +74,13 @@ public final class Api implements AutoCloseable {
           json(x, wrong == null ? 200 : 503, wrong == null ? Json.obj().put("status", "ok") : Json.obj().put("status", "failing").put("error", wrong));
           return;
         }
-        String who = caller(x);
-        if (who == null) {
+        Engine.Holder caller = caller(x);
+        if (caller == null) {
           x.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"baton\"");
           json(x, 401, error("this server needs a key: send 'Authorization: Bearer <key>'"));
           return;
         }
+        String who = caller.name();
         if (who.equals(NO_KEY) && !ownName(x)) {
           json(x, 403, error("this request was addressed to '" + x.getRequestHeaders().getFirst("Host") + "', which is not a name this server goes by, "
               + "and it asks for no key, so it was refused; use its IP address or localhost, or create an access key, after which any name is accepted"));
@@ -92,6 +93,18 @@ public final class Api implements AutoCloseable {
         }
         String[] p = path.substring(5).split("/");
         if (p.length == 0) p = new String[] {""};   // nothing but slashes after /api/, which split() makes into no parts at all
+        // Nothing gets past here but the paths and methods allow() lists, so none can be added below without a role.
+        String allowed = allow(p);
+        if (allowed == null || !List.of(allowed.split(", ")).contains(x.getRequestMethod())) { noSuch(x, p); return; }
+        Engine.Role needed = needed(x.getRequestMethod(), p);
+        if (!caller.role().covers(needed)) {
+          json(x, 403, error("this call needs a key with the role " + needed.word() + (needed == Engine.Role.ADMIN ? "" : " or admin") + ", and the key '" + who + "' has the role " + caller.role().word()));
+          return;
+        }
+        if (p[0].equals("me")) {
+          json(x, 200, Json.obj().put("name", who).put("role", caller.role().word()).put("key_required", key != null || engine.hasKeys()));
+          return;
+        }
         if (p[0].equals("admin")) admin(x, p, who); else route(x, p, who);
       } catch (Engine.NotFound e) {
         json(x, 404, error(e.getMessage()));
@@ -247,13 +260,17 @@ public final class Api implements AutoCloseable {
       if (m.equals("GET")) { json(x, 200, Json.obj().put("key_required", key != null || engine.hasKeys()).set("keys", engine.keys())); return; }
       if (m.equals("POST")) {
         JsonNode b = body(x);
-        if (!b.isObject() || !b.path("name").isTextual()) throw new IllegalArgumentException("send {\"name\": \"...\"}: who or what the key is for");
-        only(b, "name");
-        json(x, 201, engine.createKey(b.get("name").textValue(), who));
+        if (!b.isObject() || !b.path("name").isTextual()) throw new IllegalArgumentException("send {\"name\": \"...\", \"role\": \"read\", \"operate\" or \"admin\"}: who or what the key is for, and what it may do");
+        only(b, "name", "role");
+        // Left out it is admin, as every key was before there were roles; a word that is not a role is never taken for one.
+        JsonNode word = b.get("role");
+        Engine.Role role = word == null ? Engine.Role.ADMIN : word.isTextual() ? Engine.Role.of(word.textValue()) : null;
+        if (role == null) throw new IllegalArgumentException("'role' must be \"read\", \"operate\" or \"admin\"");
+        json(x, 201, engine.createKey(b.get("name").textValue(), role, key != null, who));
         return;
       }
     }
-    if (p.length == 3 && p[1].equals("keys") && m.equals("DELETE")) { json(x, 200, engine.revokeKey(p[2], who)); return; }
+    if (p.length == 3 && p[1].equals("keys") && m.equals("DELETE")) { json(x, 200, engine.revokeKey(p[2], key != null, who)); return; }
     if (p.length == 2 && p[1].equals("audit") && m.equals("GET")) {
       json(x, 200, Json.obj().set("audit", engine.audit(number(query(x), "limit", 100, 1, 2000))));
       return;
@@ -320,7 +337,7 @@ public final class Api implements AutoCloseable {
   static String allow(String[] p) {
     int n = p.length;
     return switch (p[0]) {
-      case "stats", "metrics", "events", "health", "meta" -> n == 1 ? READ : null;
+      case "stats", "metrics", "events", "health", "meta", "me" -> n == 1 ? READ : null;
       case "workflows" -> n == 1 ? BOTH : n == 2 ? (p[1].equals("validate") ? WRITE : "GET, HEAD, DELETE") : n == 3 && p[2].equals("runs") ? WRITE : null;
       case "runs" -> n <= 2 ? READ : n == 3 && java.util.Set.of("cancel", "compensate", "retry", "signal").contains(p[2]) ? WRITE : null;
       case "admin" -> n == 1 ? READ : switch (p[1]) {
@@ -334,6 +351,17 @@ public final class Api implements AutoCloseable {
       };
       default -> null;
     };
+  }
+
+  /**
+   * What a caller has to be allowed to do to make this call. Saving a workflow takes an admin: one can send any of the
+   * server's secrets to any public address, and call the internal ones that were opened. What is not named here does too.
+   */
+  static Engine.Role needed(String method, String[] p) {
+    if (p[0].equals("admin")) return Engine.Role.ADMIN;
+    if (method.equals("GET") || method.equals("HEAD")) return Engine.Role.READ;
+    boolean running = p[0].equals("runs") || (p[0].equals("workflows") && p.length == 3 && p[2].equals("runs"));
+    return running ? Engine.Role.OPERATE : Engine.Role.ADMIN;
   }
 
   /** Nothing answered: 405 and the methods that would have, if the path is a real one sent the wrong way; 404 if it is not. */
@@ -424,16 +452,16 @@ public final class Api implements AutoCloseable {
     return IPV4.matcher(name).matches() || name.equals("localhost") || name.endsWith(".localhost") || name.equalsIgnoreCase(host);
   }
 
-  /** Who is calling, as the audit trail will name them; null if a key is needed and the right one was not sent. */
-  private String caller(HttpExchange x) {
-    if (key == null && !engine.hasKeys()) return NO_KEY;
+  /** Who is calling, as the audit trail will name them, and what they may do; null if a key is needed and the right one was not sent. */
+  private Engine.Holder caller(HttpExchange x) {
+    if (key == null && !engine.hasKeys()) return new Engine.Holder(NO_KEY, Engine.Role.ADMIN);
     String h = x.getRequestHeaders().getFirst("Authorization");
     if (h == null || !h.regionMatches(true, 0, "Bearer ", 0, 7)) return null;   // the scheme's name may be in any case
     String sent = h.substring(7).strip();
     // Both checks are always made, so the time taken does not say which kind of key was nearly right.
     boolean startUp = key != null & MessageDigest.isEqual(sent.getBytes(StandardCharsets.UTF_8), (key == null ? "" : key).getBytes(StandardCharsets.UTF_8));
-    String name = engine.keyName(sent);
-    return startUp ? "the start-up key" : name;
+    Engine.Holder holder = engine.holder(sent);
+    return startUp ? new Engine.Holder("the start-up key", Engine.Role.ADMIN) : holder;
   }
 
   private static Map<String, String> query(HttpExchange x) {
