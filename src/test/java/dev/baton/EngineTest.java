@@ -866,4 +866,23 @@ class EngineTest {
     // Written out, the output of 'fetch' would have kept the folder from being opened again.
     try (Engine e = new Engine(dir, 8, 100, deep)) { assertEquals(2, e.listRuns(null, null, null, 10).get("total").asInt()); }
   }
+
+  @Test void aWaitThatIsAnsweredOrCancelledLeavesNoTimerBehind() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"ask\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\",\"timeout_ms\":2592000000}}]}"));
+      e.saveWorkflow(Json.parse("""
+          {"name":"later","steps":[{"id":"nap","type":"sleep","params":{"duration_ms":2592000000}},
+            {"id":"again","type":"simulate","retry":{"max_attempts":5,"backoff_ms":3600000,"max_backoff_ms":3600000},"params":{"fail_first":4}}]}"""));
+      for (int i = 0; i < 20; i++) {
+        String id = start(e, "ask", "{}");
+        e.signal(id, "go", null);
+        await(e, id, "COMPLETED");
+        String other = start(e, "later", "{}");
+        awaitStep(e, other, "again", "RETRYING");
+        e.cancel(other);
+      }
+      // Each used to keep its timer, and what the timer refers to, for the whole month.
+      assertTrue(e.timersSet() < 5, e.timersSet() + " timers are still set");
+    }
+  }
 }

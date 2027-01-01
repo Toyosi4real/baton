@@ -199,6 +199,7 @@ public final class Engine implements AutoCloseable {
     return t;
   });
   private final Map<String, Future<?>> limits = new HashMap<>();   // by run: the timer that ends it if it takes too long
+  private final Map<String, Future<?>> alarms = new HashMap<>();   // by run and step: the timer that ends its wait or tries it again
   private final Slots slots;
   private final int workers;
   private final int retain;
@@ -247,6 +248,7 @@ public final class Engine implements AutoCloseable {
     this.retain = Math.max(1, retain);
     this.journal = dataDir == null ? Journal.memory()
         : Journal.open(dataDir.resolve("journal.log"), bytes -> { apply((ObjectNode) Json.parse(bytes)); liveEvents++; });
+    timers.setRemoveOnCancelPolicy(true);   // a run that finished in a second must not leave a timer behind for the rest of its day
     lock.lock();
     try {
       evict();
@@ -264,7 +266,6 @@ public final class Engine implements AutoCloseable {
     } finally {
       lock.unlock();
     }
-    timers.setRemoveOnCancelPolicy(true);   // a run that finished in a second must not leave a timer behind for the rest of its day
     timers.scheduleWithFixedDelay(this::flush, 20, 20, TimeUnit.MILLISECONDS);
   }
 
@@ -390,6 +391,7 @@ public final class Engine implements AutoCloseable {
     StepState st = e.has("step") ? r.steps.get(e.get("step").asText()) : null;
     switch (t) {
       case "step_started" -> {
+        unset(r.id + "/" + e.get("step").asText());
         st.status = StepStatus.RUNNING;
         st.attempt = e.get("attempt").asInt();
         st.params = e.get("params");
@@ -409,6 +411,7 @@ public final class Engine implements AutoCloseable {
         st.attempts.add(new Attempt(st.attempt, ts));
       }
       case "step_completed" -> {
+        unset(r.id + "/" + e.get("step").asText());
         st.status = StepStatus.COMPLETED;
         st.output = e.get("output");
         st.endedAt = ts;
@@ -474,6 +477,7 @@ public final class Engine implements AutoCloseable {
       }
       case "undo_started" -> {
         UndoState u = st.undo;
+        unset(r.id + "/" + e.get("step").asText() + "/undo");
         u.status = UndoStatus.RUNNING;
         u.attempt = e.get("attempt").asInt();
         u.params = e.get("params");
@@ -542,8 +546,11 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Marks every step that has not finished as cancelled: nothing more of the run's own work will happen. */
-  private static void stopSteps(Run r, long ts) {
-    for (StepState s : r.steps.values()) {
+  private void stopSteps(Run r, long ts) {
+    for (Map.Entry<String, StepState> en : r.steps.entrySet()) {
+      StepState s = en.getValue();
+      unset(r.id + "/" + en.getKey());
+      if (s.undo != null) unset(r.id + "/" + en.getKey() + "/undo");
       if (s.status == StepStatus.PENDING || s.status == StepStatus.RUNNING || s.status == StepStatus.WAITING || s.status == StepStatus.RETRYING) {
         if (!s.attempts.isEmpty() && s.attempts.get(s.attempts.size() - 1).end == 0) s.attempts.get(s.attempts.size() - 1).end = ts;
         s.status = StepStatus.CANCELLED;
@@ -951,7 +958,19 @@ public final class Engine implements AutoCloseable {
 
   private void scheduleUndo(String runId, String stepId, long delayMs) {
     if (closed) return;
-    timers.schedule(() -> onUndoTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS);
+    set(runId + "/" + stepId + "/undo", timers.schedule(() -> onUndoTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS));
+  }
+
+  /** Keeps a step's timer, in place of the one it had. Caller holds the lock. */
+  private void set(String key, Future<?> timer) {
+    Future<?> old = alarms.put(key, timer);
+    if (old != null) old.cancel(false);
+  }
+
+  /** A wait that is answered in a minute may have a month to run: its timer goes with it. Caller holds the lock. */
+  private void unset(String key) {
+    Future<?> f = alarms.remove(key);
+    if (f != null) f.cancel(false);
   }
 
   /** It is time to try a failed undo again. */
@@ -989,7 +1008,7 @@ public final class Engine implements AutoCloseable {
 
   private void schedule(String runId, String stepId, long delayMs) {
     if (closed) return;
-    timers.schedule(() -> onTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS);
+    set(runId + "/" + stepId, timers.schedule(() -> onTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS));
   }
 
   /** A sleep ended, a wait ran out of time, or it is time to try a failed step again. */
