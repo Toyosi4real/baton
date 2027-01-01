@@ -86,4 +86,9 @@ class MainTest {
     assertTrue(refused("serve", "--drain", "-1").contains("--drain must be a whole number from 0 to 3600"));
     assertEquals("--key must not be empty", refused("serve", "--key", " "));
   }
+
+  @Test void aFileWithAByteOrderMarkIsReadLikeAnyOther(@TempDir Path dir) throws Exception {
+    Path file = Files.writeString(dir.resolve("bom.json"), "\uFEFF{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
+    assertEquals("ok: 'w' with 1 step", printed(false, 0, "validate", file.toString()));
+  }
 }

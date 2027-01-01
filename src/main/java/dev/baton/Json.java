@@ -38,6 +38,7 @@ public final class Json {
 
   /** Parses text sent by a client; a problem is the client's, so it is an IllegalArgumentException. */
   public static JsonNode parse(String s) {
+    if (s != null && s.startsWith("\uFEFF")) s = s.substring(1);
     try {
       JsonNode n = s == null || s.isBlank() ? null : STRICT.readTree(s);
       if (n == null || n.isMissingNode()) throw new IllegalArgumentException("the body is empty; send JSON");
