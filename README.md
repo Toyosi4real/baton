@@ -77,6 +77,19 @@ baton --version
 }
 ```
 
+A step's `when` is a condition. Without one the step always runs; when it is false the step is `SKIPPED`, and the steps after it still run.
+
+| In a condition | What it means |
+|---|---|
+| `input.total`, `input.items.0.sku` | A value from the run's input. Lists are counted from 0. |
+| `steps.ID.output.field`, `steps.ID.status` | What a step this one depends on returned, and how it ended: `'COMPLETED'` or `'SKIPPED'` |
+| `run.id`, `run.workflow` | The run's id, and the name of its workflow |
+| `42`, `-1.5`, `'text'`, `"text"`, `true`, `false`, `null` | Values written out. Text has no escapes: use one kind of quote around the other. |
+| `==` `!=` `>` `>=` `<` `<=` | Numbers are compared as numbers and text letter by letter. Between two different kinds, such as `5 > '4'`, only `!=` is true. |
+| `&&` `\|\|` `!` `( )` | And, or, not. `&&` binds tighter than `\|\|`. |
+
+A value that is not there is `null`. On its own, a value counts as false when it is `null`, `false`, `0`, or an empty text, list or object.
+
 | Step type | What it does |
 |---|---|
 | `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried, no sooner than a `Retry-After` in the answer asks (up to an hour); other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step. A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. A user name and password in the URL (`https://user:password@host/`) are sent as basic authentication. |

@@ -375,4 +375,14 @@ class DefsTest {
     assertEquals("'description' must be text", reason(one.formatted("[\"line one\",\"line two\"]")));
     assertEquals("", parse(one.formatted("null")).description());
   }
+
+  /** What the README says about conditions. */
+  @Test void conditionsTreatMissingAndMismatchedValuesAsDocumented() {
+    JsonNode ctx = Json.parse("{\"input\":{\"n\":5,\"zero\":0,\"text\":\"b\",\"none\":[],\"items\":[{\"sku\":\"X\"}]}}");
+    for (String yes : new String[] {"5 != '4'", "input.gone == null", "!input.gone", "!input.zero", "!input.none", "!input.empty", "input.items.0.sku == 'X'", "input.text > 'a'",
+        "false && false || true", "true || true && false", "\"it's\" == \"it's\"", "input.n >= 5 && input.n <= 5.0"})
+      assertTrue(Expr.truthy(Expr.eval(Expr.parse(yes), ctx)), yes);
+    for (String no : new String[] {"5 > '4'", "5 < '4'", "5 == '5'", "input.gone > 1", "input.gone < 1"})
+      assertFalse(Expr.truthy(Expr.eval(Expr.parse(no), ctx)), no);
+  }
 }
