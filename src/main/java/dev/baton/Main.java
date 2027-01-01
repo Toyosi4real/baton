@@ -1,12 +1,14 @@
 package dev.baton;
 
 import java.io.IOException;
-import java.net.BindException;
+import java.net.InetSocketAddress;
+import java.net.SocketException;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.Locale;
 
 public final class Main {
   private Main() {}
@@ -142,6 +144,15 @@ public final class Main {
     throw new Usage(flag + " must be a whole number from " + min + " to " + max + ", got '" + value + "'");
   }
 
+  private static String whyNot(SocketException e, String host) {
+    if (new InetSocketAddress(host, 0).isUnresolved()) return "there is no address called '" + host + "'";
+    String m = String.valueOf(e.getMessage()), low = m.toLowerCase(Locale.ROOT);
+    if (low.contains("in use")) return "something else is using that port";
+    if (low.contains("assign")) return "that is not an address of this machine";
+    if (low.contains("permission") || low.contains("denied")) return "this user may not listen on that port; use one from 1024 up";
+    return m;
+  }
+
   /** The server's address as a URL. An IPv6 one goes in brackets, or its last part would read as the port. */
   static String address(String host, int port) { return "http://" + (host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host) + ":" + port; }
 
@@ -214,9 +225,9 @@ public final class Main {
       api = new Api(engine, host, port, key, demo, VERSION);
       // After the port is known: one sample calls this server, and its example has to name the port it is really on.
       if (demo) Demo.install(engine, api.port());
-    } catch (BindException e) {
+    } catch (SocketException e) {
       engine.close();
-      System.err.println("baton: cannot listen on " + host + ":" + port + " (is something else using it?)");
+      System.err.println("baton: cannot listen on " + host + ":" + port + ": " + whyNot(e, host));
       return 1;
     } catch (IOException | RuntimeException e) {
       if (api != null) api.close();

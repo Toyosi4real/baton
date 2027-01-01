@@ -97,4 +97,13 @@ class MainTest {
     assertEquals("http://[::1]:7800", Main.address("[::1]", 7800));
     assertEquals("http://127.0.0.1:80", Main.address("127.0.0.1", 80));
   }
+
+  @Test void sayingWhereToListenWrongIsExplained() throws Exception {
+    assertEquals("baton: cannot listen on no-such-host.invalid:0: there is no address called 'no-such-host.invalid'",
+        printed(true, 1, "serve", "--memory", "--port", "0", "--host", "no-such-host.invalid"));
+    assertTrue(printed(true, 1, "serve", "--memory", "--port", "0", "--host", "192.0.2.1").endsWith("that is not an address of this machine"));   // set aside for documentation
+    try (java.net.ServerSocket taken = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+      assertTrue(printed(true, 1, "serve", "--memory", "--port", "" + taken.getLocalPort()).endsWith("something else is using that port"));
+    }
+  }
 }
