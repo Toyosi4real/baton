@@ -243,6 +243,7 @@ public final class Api implements AutoCloseable {
       if (m.equals("POST")) {
         JsonNode b = body(x);
         if (!b.isObject() || !b.path("name").isTextual()) throw new IllegalArgumentException("send {\"name\": \"...\"}: who or what the key is for");
+        only(b, "name");
         json(x, 201, engine.createKey(b.get("name").textValue(), who));
         return;
       }
@@ -266,6 +267,7 @@ public final class Api implements AutoCloseable {
         JsonNode b = body(x), max = b.get("max_steps"), wf = b.get("workflow");
         if (!b.isObject() || max == null || !(max.isNull() || max.isInt()) || (wf != null && !wf.isNull() && !wf.isTextual()))
           throw new IllegalArgumentException("send {\"max_steps\": 32} for the limit across all workflows, or {\"workflow\": \"name\", \"max_steps\": 4} for one; null removes a limit");
+        only(b, "workflow", "max_steps");   // a misspelt 'workflow' would set the limit of the whole engine
         json(x, 200, engine.setLimit(wf == null || wf.isNull() ? null : wf.textValue(), max.isNull() ? null : max.intValue(), who));
         return;
       }
@@ -283,6 +285,7 @@ public final class Api implements AutoCloseable {
         JsonNode asOf = b.get("before");
         if (!b.isObject() || !b.path("days").isInt() || (asOf != null && !asOf.isNull() && !asOf.isIntegralNumber()))
           throw new IllegalArgumentException("send {\"days\": 30} to delete finished runs older than 30 days; add the \"before\" a preview returned to delete exactly what it counted");
+        only(b, "days", "before");
         json(x, 200, engine.purge(b.get("days").intValue(), asOf == null || asOf.isNull() ? null : asOf.longValue(), who));
         return;
       }
@@ -297,6 +300,7 @@ public final class Api implements AutoCloseable {
         JsonNode b = body(x);
         if (!b.isObject() || !b.path("action").isTextual() || !b.path("workflow").isTextual())
           throw new IllegalArgumentException("send {\"action\": \"retry_failed\" or \"cancel_waiting\", \"workflow\": \"name\"}");
+        only(b, "action", "workflow");
         json(x, 200, engine.bulk(b.get("action").textValue(), b.get("workflow").textValue(), who));
         return;
       }

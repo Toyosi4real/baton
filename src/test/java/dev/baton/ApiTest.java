@@ -639,4 +639,18 @@ class ApiTest {
       assertTrue(r.body().get("error").asText().startsWith("no such endpoint"), path);
     }
   }
+
+  @Test void aMisspeltFieldInAnAdminCallChangesNothing() throws Exception {
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
+    int before = get("/api/admin/limits").body().get("max_steps").asInt();
+    // It was taken for a limit on the whole engine, because nothing it read said otherwise.
+    Res r = post("/api/admin/limits", "{\"workflw\":\"w\",\"max_steps\":1}");
+    assertEquals(400, r.status());
+    assertTrue(r.body().get("error").asText().contains("does not take a field 'workflw'; it reads only 'workflow' and 'max_steps'"), r.body().toString());
+    assertEquals(before, get("/api/admin/limits").body().get("max_steps").asInt());
+    assertEquals(400, post("/api/admin/retention", "{\"days\":0,\"befor\":1}").status());
+    assertEquals(400, post("/api/admin/keys", "{\"name\":\"ci\",\"expires\":\"tomorrow\"}").status());
+    assertEquals(0, get("/api/admin/keys").body().get("keys").size());
+    assertEquals(400, post("/api/admin/bulk", "{\"action\":\"retry_failed\",\"workflow\":\"w\",\"limit\":5}").status());
+  }
 }
