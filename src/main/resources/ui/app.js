@@ -804,8 +804,15 @@ const STARTER = {
 const Editor = {
   mount(main, params) {
     const from = params.get('from'), fromVersion = /^\d+$/.test(params.get('version') || '') ? params.get('version') : null;
-    const area = h('textarea', { rows: 22, spellcheck: 'false', 'aria-label': 'Workflow definition (JSON)' }, from ? 'Loading…' : JSON.stringify(STARTER, null, 2));
-    const msg = h('div', {}), preview = h('div', {});
+    const area = h('textarea', { rows: 22, spellcheck: 'false', 'aria-label': 'Workflow definition (JSON)' }, 'Loading…');
+    const msg = h('div', {}), preview = h('div', {}), kept = h('div', {});
+    // Kept for this tab until it is saved or discarded, so that a wrong click or a reload does not lose an hour's work.
+    const draftKey = `baton-draft:${from || ''}:${fromVersion || ''}`, draft = sessionStorage.getItem(draftKey);
+    const forget = () => { sessionStorage.removeItem(draftKey); kept.replaceChildren(); };
+    area.addEventListener('input', () => sessionStorage.setItem(draftKey, area.value));
+    const fresh = () => (from
+      ? api(`/workflows/${from}${fromVersion ? `?version=${fromVersion}` : ''}`).then((w) => { area.value = JSON.stringify(w.definition, null, 2); check(); }).catch((e) => { area.value = ''; msg.replaceChildren(h('div', { class: 'err' }, e.message)); })
+      : (area.value = JSON.stringify(STARTER, null, 2), check()));
     const parse = () => { try { return JSON.parse(area.value); } catch (e) { throw new Error(`This is not valid JSON: ${e.message}`); } };
     const check = async () => {
       try {
@@ -818,6 +825,7 @@ const Editor = {
     const save = async () => {
       try {
         const w = await api('/workflows', { method: 'POST', body: parse() });
+        forget();
         toast(`Saved ${w.name} as version ${w.version}`);
         location.hash = `#/workflows/${w.name}`;
       } catch (e) { msg.replaceChildren(h('div', { class: 'err' }, e.message)); }
@@ -826,12 +834,16 @@ const Editor = {
       h('div', { class: 'crumbs' }, h('a', { href: '#/workflows' }, 'Workflows'), '/', h('span', {}, from ? `New version of ${from}` : 'New')),
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, from ? `Edit ${from}` : 'New workflow'), h('p', {}, 'Step types: http, sleep, wait (for a signal), transform and simulate. A step reads earlier results with {{steps.ID.output.field}} and the run\'s input with {{input.field}}. {{secret.NAME}} in an http step is the server\'s BATON_SECRET_NAME, and is never stored. Give a step an "undo" (a type and params, like a step) to have it reversed if the run later fails or is cancelled.'))),
       fromVersion && h('div', { class: 'banner s-WAITING' }, h('b', {}, `This is version ${fromVersion}, as it was. `), 'Saving it makes it the newest version; the versions since are kept.'),
+      kept,
       h('div', { class: 'stack' },
         h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'Preview'), h('span', { class: 'sub' }, 'Updates when you check')), preview),
         h('section', { class: 'card' }, h('div', { class: 'card-body', style: 'display:grid;gap:12px' }, area,
           h('div', { style: 'display:flex;gap:8px' }, h('button', { class: 'btn', type: 'button', onclick: check }, 'Check'), h('button', { class: 'btn primary', type: 'button', onclick: save }, 'Save')), msg))));
-    if (from) api(`/workflows/${from}${fromVersion ? `?version=${fromVersion}` : ''}`).then((w) => { area.value = JSON.stringify(w.definition, null, 2); check(); }).catch((e) => { area.value = ''; msg.replaceChildren(h('div', { class: 'err' }, e.message)); });
-    else check();
+    if (draft == null) { fresh(); return; }
+    area.value = draft;
+    put(kept, h('div', { class: 'banner s-WAITING' }, h('b', {}, 'Not saved yet. '), 'These are the changes you were making. ',
+      h('button', { class: 'pick inline', type: 'button', onclick: () => { forget(); fresh(); } }, from ? 'Discard them' : 'Start again')));
+    check();
   },
 };
 
