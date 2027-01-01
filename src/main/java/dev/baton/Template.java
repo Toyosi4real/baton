@@ -73,6 +73,8 @@ final class Template {
 
   private static final Pattern BRACES = Pattern.compile("\\{\\{[^{}]*\\}\\}");
   private static final Pattern GAP = Pattern.compile("\\.\\.|\\.\\s*\\}");
+  /** Only what starts like a path into the run: two braces may open anything else in a body that is not JSON. */
+  private static final Pattern OPEN = Pattern.compile("\\{\\{\\s*(?:input|steps|run)\\b[^{}\\s]*+(?!\\s*\\}\\})(?:\\s*\\})?");
 
   /**
    * The first thing in this value that is written like a placeholder but is not one, or null. Left alone it
@@ -83,6 +85,8 @@ final class Template {
     if (node.isTextual()) {
       Matcher m = BRACES.matcher(node.textValue());
       while (m.find()) if (!T.matcher(m.group()).matches() || GAP.matcher(m.group()).find()) return m.group();
+      Matcher open = OPEN.matcher(node.textValue());
+      if (open.find()) return open.group().strip();
     } else if (node.isContainerNode()) {
       for (JsonNode n : node) { String bad = malformed(n); if (bad != null) return bad; }
     }

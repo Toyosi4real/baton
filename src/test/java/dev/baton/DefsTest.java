@@ -218,7 +218,7 @@ class DefsTest {
   @Test void refusesSomethingWrittenLikeAPlaceholderThatIsNotOne() {
     String one = "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\",%s}]}";
     // Each of these was saved before, and sent to the service with its braces.
-    for (String bad : new String[] {"{{input.items[0]}}", "{{ input.first name }}", "{{input.total | round}}", "{{}}", "{{.input}}", "{{input..id}}", "{{input.id.}}", "{{ input. }}"}) {
+    for (String bad : new String[] {"{{input.items[0]}}", "{{ input.first name }}", "{{input.total | round}}", "{{}}", "{{.input}}", "{{input..id}}", "{{input.id.}}", "{{ input. }}", "{{input.id}", "{{steps.a.output", "{{ run.id }"}) {
       String why = reason(one.formatted("\"params\":{\"output\":{\"deep\":[\"order " + bad + "\"]}}"));
       assertTrue(why.contains("step 'a' has '" + bad + "' in its params") && why.contains("{{input.items.0.sku}}"), why);
       String undo = reason(one.formatted("\"undo\":{\"type\":\"transform\",\"params\":{\"output\":\"" + bad + "\"}}"));
