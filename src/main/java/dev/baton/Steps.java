@@ -230,7 +230,7 @@ public final class Steps {
       if (text.startsWith("\uFEFF")) text = text.substring(1);
       JsonNode parsed = null;
       if (type.contains("json")) {
-        try { parsed = Json.M.readTree(text); } catch (Exception ignored) { /* keep the text */ }
+        try { parsed = Json.M.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text); } catch (Exception ignored) { /* keep the text */ }
       }
       if (parsed != null) out.set("body", parsed); else out.put("body", text);
       return out;

@@ -823,4 +823,9 @@ class ApiTest {
   @Test void aJsonAnswerWithAByteOrderMarkIsReadAsJson() throws Exception {
     assertEquals(7, readAsJson("\uFEFF{\"id\":7}").path("id").asInt());
   }
+
+  @Test void anAnswerOfSeveralJsonValuesIsKeptWhole() throws Exception {
+    assertEquals("{\"id\":1}\n{\"id\":2}\n", readAsJson("{\"id\":1}\n{\"id\":2}\n").textValue());
+    assertEquals(1, readAsJson("{\"id\":1}\n\n").path("id").asInt());
+  }
 }
