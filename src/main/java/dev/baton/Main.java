@@ -139,12 +139,23 @@ public final class Main {
     }
   }
 
+  private static final List<String> VALUED = List.of("--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--runs");
+
   /** "--port=8080" as the two arguments it stands for. */
   private static String[] apart(String[] args) {
     List<String> out = new ArrayList<>();
-    for (String a : args) {
+    for (int i = 0; i < args.length; i++) {
+      String a = args[i];
       int eq = a.startsWith("--") ? a.indexOf('=') : -1;
-      if (eq < 0) { out.add(a); continue; }
+      if (eq < 0) {
+        out.add(a);
+        // "--key --demo" would start a server whose key is "--demo", and "--data --memory" make a folder of that name.
+        if (VALUED.contains(a) && i + 1 < args.length) {
+          if (args[i + 1].startsWith("--")) throw new Usage(a + " needs a value, and '" + args[i + 1] + "' comes after it; if that is the value, write " + a + "=" + args[i + 1]);
+          out.add(args[++i]);
+        }
+        continue;
+      }
       String name = a.substring(0, eq);
       if (name.equals("--memory") || name.equals("--demo")) throw new Usage(name + " takes no value");
       out.add(name);

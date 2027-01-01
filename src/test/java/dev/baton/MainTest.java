@@ -114,4 +114,11 @@ class MainTest {
     assertEquals("--memory takes no value", refused("serve", "--memory=yes"));
     assertEquals("--key must not be empty", refused("serve", "--key="));
   }
+
+  @Test void anOptionDoesNotTakeTheNextOneForItsValue() {
+    assertEquals("--key needs a value, and '--demo' comes after it; if that is the value, write --key=--demo", refused("serve", "--key", "--demo"));
+    assertTrue(refused("serve", "--data", "--memory").startsWith("--data needs a value"));
+    assertTrue(refused("serve", "--key", "a=b", "--port", "x").contains("--port must be"));   // a value with '=' in it is left whole
+    assertTrue(refused("serve", "--key=--demo", "--port", "x").contains("--port must be"));
+  }
 }
