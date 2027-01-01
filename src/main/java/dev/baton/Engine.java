@@ -2216,12 +2216,17 @@ public final class Engine implements AutoCloseable {
     try {
       ObjectNode out = Json.obj();
       ArrayNode list = out.putArray("workflows");
+      Map<String, int[]> counts = new HashMap<>();   // total, active
+      for (Run r : runs.values()) {
+        int[] c = counts.computeIfAbsent(r.def.name(), k -> new int[2]);
+        c[0]++;
+        if (r.status == RunStatus.RUNNING || r.status == RunStatus.COMPENSATING) c[1]++;
+      }
       for (TreeMap<Integer, Defs.Workflow> versions : workflows.values()) {
         Defs.Workflow w = versions.lastEntry().getValue();
         ObjectNode o = workflowJson(w, versions.size());
-        int total = 0, active = 0;
-        for (Run r : runs.values()) if (r.def.name().equals(w.name())) { total++; if (r.status == RunStatus.RUNNING || r.status == RunStatus.COMPENSATING) active++; }
-        o.put("runs", total).put("active", active);
+        int[] c = counts.getOrDefault(w.name(), new int[2]);
+        o.put("runs", c[0]).put("active", c[1]);
         list.add(o);
       }
       ArrayNode types = out.putArray("step_types");

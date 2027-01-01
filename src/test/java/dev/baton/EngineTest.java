@@ -995,4 +995,17 @@ class EngineTest {
     }
     assertFalse(Files.readString(dir.resolve("journal.log"), java.nio.charset.StandardCharsets.ISO_8859_1).contains("hunter2"));
   }
+
+  @Test void theListOfWorkflowsCountsTheRunsOfEach() throws Exception {
+    try (Engine e = memory()) {
+      for (String name : new String[] {"quick", "held", "idle"})
+        e.saveWorkflow(Json.parse("{\"name\":\"" + name + "\",\"steps\":[{\"id\":\"a\",\"type\":" + (name.equals("held") ? "\"wait\",\"params\":{\"signal\":\"go\"}" : "\"transform\"") + "}]}"));
+      await(e, start(e, "quick", "{}"), "COMPLETED");
+      await(e, start(e, "quick", "{}"), "COMPLETED");
+      start(e, "held", "{}");
+      Map<String, String> seen = new java.util.TreeMap<>();
+      e.workflows().get("workflows").forEach(w -> seen.put(w.get("name").asText(), w.get("runs").asInt() + " runs, " + w.get("active").asInt() + " active"));
+      assertEquals(Map.of("quick", "2 runs, 0 active", "held", "1 runs, 1 active", "idle", "0 runs, 0 active"), seen);
+    }
+  }
 }
