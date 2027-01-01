@@ -1008,4 +1008,18 @@ class EngineTest {
       assertEquals(Map.of("quick", "2 runs, 0 active", "held", "1 runs, 1 active", "idle", "0 runs, 0 active"), seen);
     }
   }
+
+  @Test void theFiguresCountEveryWaitingStepButListOnlyTheOldest() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"go\"}},{\"id\":\"b\",\"type\":\"wait\",\"params\":{\"signal\":\"ok\"}}]}"));
+      String first = start(e, "w", "{}");
+      for (int i = 0; i < Engine.MAX_WAITING_LISTED; i++) start(e, "w", "{}");
+      long give = System.currentTimeMillis() + 10_000;
+      while (e.waiting().size() < 2 * Engine.MAX_WAITING_LISTED + 2 && System.currentTimeMillis() < give) Thread.sleep(5);
+      JsonNode s = e.stats();
+      assertEquals(2 * Engine.MAX_WAITING_LISTED + 2, s.get("waiting_count").asInt());
+      assertEquals(Engine.MAX_WAITING_LISTED, s.get("waiting").size());
+      assertEquals(first, s.get("waiting").get(0).get("run").asText());
+    }
+  }
 }

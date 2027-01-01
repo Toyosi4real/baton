@@ -238,7 +238,7 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `POST /api/runs/{id}/cancel` | Stop a run. Its completed steps are undone if the workflow undoes automatically; `{"undo": true}` or `{"undo": false}` overrides that. On a run that is undoing, stops the undoing |
 | `POST /api/runs/{id}/retry` | Continue a failed run from the failure, or a run whose undoing failed from the undo that failed |
 | `POST /api/runs/{id}/compensate` | Undo the completed steps of a failed or cancelled run that still has them |
-| `GET /api/stats` | Counts, durations, waiting runs, failing steps |
+| `GET /api/stats` | Counts, durations, failing steps, and the 20 steps that have waited longest for a signal; `waiting_count` is how many there are |
 | `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written. Run counts are of the runs the engine remembers, so they are gauges |
 | `GET /api/events` | Server-sent stream that says when something changed |
 | `GET /api/health` | For a load balancer or a monitor: 200 while the engine can do its work, 503 with the reason while it cannot write its journal or is shutting down. A paused engine is well. Never needs the key |

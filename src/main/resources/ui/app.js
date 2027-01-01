@@ -307,7 +307,7 @@ const Overview = {
     const tile = (k, v, unit, status) => h('div', { class: 'tile' }, h('div', { class: 'k' }, status && h('span', { class: `dot s-${status}` }), k), h('div', { class: 'v' }, v, unit && h('small', {}, unit)));
     $('#tiles').replaceChildren(
       tile('Running now', num(t.running + (t.compensating || 0)), null, 'RUNNING'),
-      tile('Waiting on a person', num(d.waiting.length), null, 'WAITING'),
+      tile('Waiting on a person', num(d.waiting_count), null, 'WAITING'),
       tile('Completed', num(t.completed), null, 'COMPLETED'),
       tile('Failed', num(t.failed + undone + stuck), undone ? `· ${num(undone)} undone` : null, 'FAILED'),
       tile('Success rate', finished ? (t.completed / finished * 100).toFixed(1) : '-', finished ? '%' : null),
@@ -334,7 +334,7 @@ const Overview = {
           h('td', { class: 'num hide-s' }, w.completed ? dur(w.p50_ms) : '-'), h('td', { class: 'num hide-s' }, w.completed ? dur(w.p95_ms) : '-'));
       }))));
 
-    $('#wait-count').replaceChildren(d.waiting.length > 6 ? h('a', { class: 'inline', href: '#/runs?status=waiting', 'data-focus': 'all-waiting' }, `See all ${num(d.waiting.length)}`) : d.waiting.length ? `${d.waiting.length} open` : '');
+    $('#wait-count').replaceChildren(d.waiting_count > 6 ? h('a', { class: 'inline', href: '#/runs?status=waiting', 'data-focus': 'all-waiting' }, `See all ${num(d.waiting_count)}`) : d.waiting_count ? `${d.waiting_count} open` : '');
     $('#waiting').replaceChildren(...(d.waiting.length ? d.waiting.slice(0, 6).map((w) => h('div', { class: 'row' },
       h('a', { class: 'grow', href: `#/runs/${w.run}` }, h('div', { class: 't' }, `${w.workflow} · ${w.step}`), h('div', { class: 's' }, `${inputSummary(w.input) || w.run} · waiting ${dur(d.now - w.since)}`)),
       h('div', { class: 'actions' }, w.signal === 'approve'

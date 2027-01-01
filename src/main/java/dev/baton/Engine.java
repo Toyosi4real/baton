@@ -2266,7 +2266,9 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Runs that are stopped until a person or another system sends a signal. Oldest first. */
-  public ArrayNode waiting() {
+  public ArrayNode waiting() { return waiting(Integer.MAX_VALUE); }
+
+  private ArrayNode waiting(int most) {
     lock.lock();
     try {
       ArrayNode out = Json.arr();
@@ -2275,6 +2277,7 @@ public final class Engine implements AutoCloseable {
         for (Map.Entry<String, StepState> en : r.steps.entrySet()) {
           StepState st = en.getValue();
           if (st.status != StepStatus.WAITING || !"signal".equals(st.waitKind)) continue;
+          if (out.size() == most) return out;
           ObjectNode o = out.addObject().put("run", r.id).put("workflow", r.def.name()).put("step", en.getKey())
               .put("signal", st.signal).put("since", st.attempts.get(st.attempts.size() - 1).start).put("until", st.wakeAt);
           o.set("input", r.input == null ? NullNode.instance : r.input.deepCopy());
@@ -2286,13 +2289,16 @@ public final class Engine implements AutoCloseable {
     }
   }
 
+  /** How many waiting steps the figures list with their inputs. */
+  static final int MAX_WAITING_LISTED = 20;
+
   public ObjectNode stats() {
     lock.lock();
     try {
       long now = now();
       final int minutes = 30;
       long[] completed = new long[minutes], failed = new long[minutes];
-      int running = 0, done = 0, fail = 0, cancelled = 0, retries = 0, undoing = 0, undone = 0, undoFailed = 0, waitingRuns = 0;
+      int running = 0, done = 0, fail = 0, cancelled = 0, retries = 0, undoing = 0, undone = 0, undoFailed = 0, waitingRuns = 0, waitingSteps = 0;
       List<Long> durations = new ArrayList<>();
       Map<String, long[]> perWf = new TreeMap<>();            // total, active, completed, failed
       Map<String, List<Long>> perWfDur = new HashMap<>();
@@ -2332,6 +2338,7 @@ public final class Engine implements AutoCloseable {
           }
         }
         for (Map.Entry<String, StepState> en : r.steps.entrySet()) {
+          if (r.status == RunStatus.RUNNING && en.getValue().status == StepStatus.WAITING && "signal".equals(en.getValue().waitKind)) waitingSteps++;
           long[] s = perStep.computeIfAbsent(r.def.name() + "\n" + en.getKey(), k -> new long[2]);
           for (Attempt a : en.getValue().attempts) {
             s[0]++;
@@ -2363,7 +2370,9 @@ public final class Engine implements AutoCloseable {
             String[] k = en.getKey().split("\n");
             flaky.addObject().put("workflow", k[0]).put("step", k[1]).put("attempts", en.getValue()[0]).put("failed", en.getValue()[1]);
           });
-      out.set("waiting", waiting());
+      // How many there are, and the ones that have waited longest: their inputs may be a megabyte each.
+      out.put("waiting_count", waitingSteps);
+      out.set("waiting", waiting(MAX_WAITING_LISTED));
       out.set("recent_failures", failures);
       out.putObject("storage").put("journal_bytes", journal.size()).put("events", liveEvents).put("retained_runs_limit", retain)
           .put("recovered_runs", recoveredRuns).put("interrupted_steps", interruptedSteps).put("dropped_bytes", journal.droppedBytes());
