@@ -37,9 +37,29 @@ public final class Defs {
   /** Runs a step again, after it succeeded, until a condition on what it returned is true; and how often at the most. */
   public record Repeat(String until, Expr.Node cond, int maxTimes, long delayMs) {}
 
-  /** @param repeat null for a step that is done once it has succeeded */
+  /**
+   * What a 'map' step does with each item of its list: a step that takes no part in the order of the workflow, and
+   * is run once for every item.
+   *
+   * @param maxAtOnce how many items may be in progress at the same moment
+   */
+  public record Each(Step step, int maxAtOnce) {}
+
+  /**
+   * @param repeat null for a step that is done once it has succeeded
+   * @param each   null for every type but 'map'
+   */
   public record Step(String id, String type, List<String> needs, JsonNode params, Retry retry, long timeoutMs,
-                     String when, Expr.Node cond, Undo undo, Repeat repeat) {}
+                     String when, Expr.Node cond, Undo undo, Repeat repeat, Each each) {
+    /** Whether it, or what it does with each item, has an undo. */
+    boolean undoable() { return undo != null || (each != null && each.step().undo() != null); }
+
+    /** One item of a 'map' step as a step of its own, under the id its events are recorded with. */
+    Step item(String itemId) {
+      Step e = each.step();
+      return new Step(itemId, e.type(), List.of(), e.params(), e.retry(), e.timeoutMs(), null, null, e.undo(), null, null);
+    }
+  }
 
   /**
    * @param autoCompensate whether a run that fails or is cancelled undoes its completed steps by itself,
@@ -48,7 +68,7 @@ public final class Defs {
    */
   public record Workflow(String name, int version, String description, List<Step> steps, ObjectNode raw, boolean autoCompensate, long timeoutMs) {
     public boolean hasUndo() {
-      for (Step s : steps) if (s.undo() != null) return true;
+      for (Step s : steps) if (s.undoable()) return true;
       return false;
     }
 
@@ -61,6 +81,9 @@ public final class Defs {
   private static final Pattern NAME = Pattern.compile("[a-z0-9][a-z0-9_-]{0,62}");
   /** Every time a step runs is kept with its run, so there has to be an end to it. */
   private static final int MAX_REPEATS = 1000;
+  /** Every item is kept with its run as well, and its events are in the run's history. */
+  static final int MAX_ITEMS = 1000;
+  private static final int ITEMS_AT_ONCE = 10;
   private static final long MAX_WAIT_MS = 366L * 24 * 3600 * 1000;
 
   static Workflow parse(JsonNode j, int version, Map<String, Steps.Handler> handlers) {
@@ -126,6 +149,12 @@ public final class Defs {
             JsonNode t = params.get("timeout_ms");
             if (t != null && (!t.isNumber() || t.asLong() < 0 || t.asLong() > MAX_WAIT_MS)) throw new Invalid("params.timeout_ms must be a number of milliseconds up to one year");
           }
+          case "map" -> {
+            JsonNode over = params.get("over");
+            if (over == null || !(over.isArray() || (over.isTextual() && Template.isPlaceholder(over.textValue()))))
+              throw new Invalid("a map step needs params.over, the list to go through: one placeholder such as {{steps.ID.output.items}}, or a list written out");
+            if (over.size() > MAX_ITEMS) throw new Invalid("params.over has " + over.size() + " items; a map step takes at most " + MAX_ITEMS);
+          }
           default -> { if (checkParams) handlers.get(type).validate(params); }
         }
       } catch (Invalid e) {
@@ -137,9 +166,13 @@ public final class Defs {
       // The engine handles these two itself and never applies a step's own time limit to them, so say where it belongs.
       if (checkParams && timeout > 0 && type.equals("wait"))
         throw new Invalid("step '" + id + "': a wait step's time limit goes in params.timeout_ms, not in the step's timeout_ms");
+      if (checkParams && timeout > 0 && type.equals("map"))
+        throw new Invalid("step '" + id + "': a map step has no timeout_ms of its own; put one in 'each', for every try of an item, or on the workflow");
       if (checkParams && timeout > 0 && type.equals("sleep"))
         throw new Invalid("step '" + id + "': a sleep step cannot have a timeout_ms; it ends after params.duration_ms");
       // Nor does it try them again: a sleep cannot fail, and a wait that ran out of time is not helped by waiting once more.
+      if (checkParams && s.hasNonNull("retry") && type.equals("map"))
+        throw new Invalid("step '" + id + "': a map step tries its items again, not itself; put the 'retry' in 'each'");
       if (checkParams && s.hasNonNull("retry") && Steps.NATIVE.contains(type))
         throw new Invalid("step '" + id + "': a " + type + " step is never tried again, so it cannot have a 'retry'"
             + (type.equals("wait") ? "; give it a longer params.timeout_ms instead" : ""));
@@ -155,7 +188,10 @@ public final class Defs {
       try { undo = undo(s.get("undo"), id, type, handlers, checkParams); } catch (Invalid e) { if (checkParams) throw e; }
       Repeat repeat = null;
       try { repeat = repeat(s.get("repeat"), id, type, checkParams); } catch (Invalid e) { if (checkParams) throw e; }   // ignored before there was such a thing, like an undo
-      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id, checkParams), timeout, when, cond, undo, repeat));
+      Each each = null;
+      if (type.equals("map")) each = each(s.get("each"), params, id, handlers, checkParams);
+      else if (checkParams && s.hasNonNull("each")) throw new Invalid("step '" + id + "': only a map step can have an 'each'; this one is of type " + type);
+      byId.put(id, new Step(id, type, List.copyOf(needs), params, retry(s.get("retry"), id, checkParams), timeout, when, cond, undo, repeat, each));
     }
 
     for (Step s : byId.values())
@@ -241,6 +277,41 @@ public final class Defs {
       if (!looks) throw new Invalid(who + " has an 'until' that does not look at what the step returned, so repeating it could not change the answer; read " + own);
     }
 
+    // What is done with each item reads what the map step could, and the item. Its undo can also read what it returned for that item.
+    for (Step s : byId.values()) {
+      if (s.each() == null || !checkParams) continue;
+      Step e = s.each().step();
+      Set<String> anc = ancestors(s.id(), byId, before);
+      for (boolean undo : new boolean[] {false, true}) {
+        if (undo && e.undo() == null) continue;
+        JsonNode params = undo ? e.undo().params() : e.params();
+        String who = (undo ? "the undo in the 'each' of step '" : "the 'each' of step '") + s.id() + "'";
+        wellFormed(params, who);
+        plainNames(params, who);
+        List<List<String>> refs = new ArrayList<>();
+        Template.refs(params, refs);
+        for (List<String> r : refs) {
+          String shown = String.join(".", r);
+          switch (r.get(0)) {
+            case "input", "item" -> { }
+            case "index" -> { if (r.size() > 1) throw new Invalid(who + " reads '" + shown + "'; index is a number, the item's place in the list from 0"); }
+            case "run" -> runPath(r, who);
+            case "secret" -> secretPath(r, undo ? e.undo().type() : e.type(), who);
+            case "steps" -> {
+              if (r.size() < 3 || !(r.get(2).equals("output") || r.get(2).equals("status")))
+                throw new Invalid(who + " reads '" + shown + "'; use steps.ID.output or steps.ID.status");
+              if (!byId.containsKey(r.get(1))) throw new Invalid(who + " reads '" + shown + "', but there is no step '" + r.get(1) + "'");
+              if (r.get(1).equals(s.id()) ? !undo : !anc.contains(r.get(1)))
+                throw new Invalid(who + " reads '" + shown + "', but " + (r.get(1).equals(s.id())
+                    ? "that does not exist until every item is done; only an undo can read it, as what was returned for its item"
+                    : "'" + r.get(1) + "' is not certain to finish before '" + s.id() + "'; add it to 'needs'"));
+            }
+            default -> throw new Invalid(who + " reads '" + shown + "'; a path starts with item, index, input, steps, run or secret");
+          }
+        }
+      }
+    }
+
     // An undo runs after its step completed, so it can read that step and whatever was certain to finish before it.
     for (Step s : byId.values()) {
       if (s.undo() == null || !checkParams) continue;
@@ -275,7 +346,7 @@ public final class Defs {
       if (checkParams && (!mode.isTextual() || !(mode.textValue().equals("automatic") || mode.textValue().equals("manual"))))
         throw new Invalid("'compensation' must be \"automatic\" or \"manual\"");
       auto = !mode.asText().equals("manual");
-      if (checkParams && byId.values().stream().noneMatch(s -> s.undo() != null))
+      if (checkParams && byId.values().stream().noneMatch(Step::undoable))
         throw new Invalid("'compensation' is set, but no step has an 'undo'");
     }
 
@@ -324,6 +395,31 @@ public final class Defs {
       throw new Invalid(who + " reads '" + String.join(".", r) + "'; the run has only run.id and run.workflow");
   }
 
+  /** Reads what a map step does with each item. Its events are recorded under the map step's id and the item's number. */
+  private static Each each(JsonNode e, JsonNode mapParams, String id, Map<String, Steps.Handler> handlers, boolean checkParams) {
+    String who = "step '" + id + "': ";
+    if (e == null || !e.isObject()) throw new Invalid(who + "a map step needs an 'each', what to do with each item: an object with a 'type' and 'params', like a step");
+    for (String field : List.of("id", "needs", "when", "repeat", "each"))
+      if (e.has(field)) throw new Invalid(who + "'each' cannot have '" + field + "'; it is one step, run once for every item");
+    if (checkParams) known(e, EACH_FIELDS, "the 'each' of step '" + id + "'", "It");
+    String type = e.path("type").asText("");
+    if (type.isBlank()) throw new Invalid(who + "'each' needs a 'type' such as http or transform");
+    if (Steps.NATIVE.contains(type)) throw new Invalid(who + "'each' cannot be a " + type + "; it has to do something with the item, such as an http call");
+    if (!handlers.containsKey(type))
+      throw new Invalid(who + "'each' has unknown type '" + type + "'; known types: " + String.join(", ", handlers.keySet().stream().sorted().toList()));
+    JsonNode params = e.get("params");
+    if (params == null || params.isNull()) params = Json.obj();
+    if (!params.isObject()) throw new Invalid(who + "the 'params' of 'each' must be an object");
+    if (checkParams) {
+      knownParams(params, type, handlers, "the params in the 'each' of step '" + id + "'");
+      try { handlers.get(type).validate(params); }
+      catch (IllegalArgumentException x) { throw new Invalid(who + "each: " + x.getMessage()); }
+    }
+    Step step = new Step(id, type, List.of(), params, retry(e.get("retry"), id, checkParams), longField(e, "timeout_ms", 0, 0, MAX_WAIT_MS, id),
+        null, null, undo(e.get("undo"), id, type, handlers, checkParams), null, null);
+    return new Each(step, (int) longField(mapParams, "max_at_once", ITEMS_AT_ONCE, 1, MAX_ITEMS, id));
+  }
+
   private static Repeat repeat(JsonNode r, String id, String type, boolean checkParams) {
     if (r == null || r.isNull()) return null;
     String who = "step '" + id + "': ";
@@ -343,6 +439,7 @@ public final class Defs {
     if (u == null || u.isNull()) return null;
     String who = "step '" + id + "': ";
     if (!u.isObject()) throw new Invalid(who + "'undo' must be an object with a 'type' and 'params', like a step");
+    if (stepType.equals("map")) throw new Invalid(who + "a map step is undone item by item, so its 'undo' goes in 'each'");
     if (stepType.equals("sleep")) throw new Invalid(who + "a sleep step changes nothing, so it cannot have an 'undo'");
     if (stepType.equals("wait")) throw new Invalid(who + "a wait step changes nothing, so it cannot have an 'undo'; put the undo on the step that acts on the signal");
     for (String field : List.of("needs", "when", "undo", "id", "repeat"))
@@ -374,7 +471,8 @@ public final class Defs {
   }
 
   private static final List<String> WORKFLOW_FIELDS = List.of("name", "description", "steps", "timeout_ms", "compensation", "example_input");
-  private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo", "repeat");
+  private static final List<String> STEP_FIELDS = List.of("id", "type", "needs", "params", "retry", "timeout_ms", "when", "undo", "repeat", "each");
+  private static final List<String> EACH_FIELDS = List.of("type", "params", "retry", "timeout_ms", "undo");
   private static final List<String> REPEAT_FIELDS = List.of("until", "max_times", "delay_ms");
   private static final List<String> UNDO_FIELDS = List.of("type", "params", "retry", "timeout_ms");
   private static final List<String> RETRY_FIELDS = List.of("max_attempts", "backoff_ms", "multiplier", "max_backoff_ms");
@@ -405,6 +503,7 @@ public final class Defs {
     List<String> reads = switch (type) {
       case "sleep" -> List.of("duration_ms");
       case "wait" -> List.of("signal", "timeout_ms");
+      case "map" -> List.of("over", "max_at_once");
       default -> handlers.get(type).reads();
     };
     if (reads != null) known(params, reads, where, (type.equals("http") ? "An " : "A ") + type + " step");

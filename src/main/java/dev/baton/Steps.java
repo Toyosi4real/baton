@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** The kinds of work a step can do. "sleep" and "wait" are handled by the engine itself. */
+/** The kinds of work a step can do. "sleep", "wait" and "map" are handled by the engine itself. */
 public final class Steps {
   private Steps() {}
 
@@ -51,6 +51,7 @@ public final class Steps {
   /**
    * What a handler is given: the step's parameters with placeholders already filled in.
    *
+   * @param stepId    the step's id; for an item of a 'map' step, that step's id and the item's place in the list, as in "resize/3"
    * @param timeoutMs the step's own time limit, after which the engine stops waiting for it; 0 if it has none
    * @param time      which time a step with a 'repeat' is running, from 1; attempts that failed are tries at the same time
    */
@@ -77,7 +78,7 @@ public final class Steps {
     default List<String> reads() { return null; }
   }
 
-  static final Set<String> NATIVE = Set.of("sleep", "wait");
+  static final Set<String> NATIVE = Set.of("sleep", "wait", "map");
 
   /** @param reach where http steps may call */
   static Map<String, Handler> builtins(Reach reach) {

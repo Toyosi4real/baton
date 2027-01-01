@@ -80,6 +80,9 @@ final class Template {
     return node;
   }
 
+  /** Whether this text is one placeholder and nothing else, and so becomes the value itself. */
+  static boolean isPlaceholder(String text) { return T.matcher(text).matches(); }
+
   static boolean isSecret(List<String> path) { return path.get(0).equals("secret"); }
 
   private static String secret(Matcher m, Secrets secrets) {

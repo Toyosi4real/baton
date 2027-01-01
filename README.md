@@ -19,6 +19,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Waiting for the outside world.** A `wait` step pauses the run until a named signal arrives, by API or from the console, for as long as it takes. A `sleep` step is a timer that survives restarts.
 - **Branching.** `when` conditions such as `input.total > 400 && steps.check.output.ok == true`. A skipped step does not block the steps after it.
 - **Repeating a step.** A `repeat` runs a step again until a condition on what it returned is true, such as polling a URL until an export is ready, and at most as often as it says. See [Repeating a step](#repeating-a-step).
+- **One step for each item of a list.** A `map` step takes a list an earlier step made, of any length, does one thing with each item, several at once, and returns the outputs in the order of the list. After a crash only the items that had not finished are run. See [Going through a list](#going-through-a-list).
 - **Passing data along.** `{{input.field}}` and `{{steps.ID.output.field}}` in a step's parameters are filled in when it runs. A parameter that is one placeholder and nothing else takes the value as it is: a number stays a number, and a value that is not there is `null`. Inside longer text, such as `"/orders/{{input.order_id}}"`, a value that is not there fails the step at once, without retries, and the error names the placeholder; it is never written out as `/orders/null`.
 - **Secrets.** `{{secret.NAME}}` in the parameters of an `http` step, or of one of your own, is filled in from the server's environment variable `BATON_SECRET_NAME` at the moment of the call. The journal, the API and the console keep the placeholder, also where an answer or an error repeats the value. A step that asks for one that is not set fails and names it.
 - **A fence around `http` steps.** They can call public addresses and nothing inside: not this machine, a private network or a cloud provider's metadata address, unless the server was started with it on a list. A workflow that tries is refused when it is saved, and again when it runs. See [Where http steps may call](#where-http-steps-may-call).
@@ -101,6 +102,7 @@ A value that is not there is `null`. On its own, a value counts as false when it
 | `http` | Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried, no sooner than a `Retry-After` in the answer asks (up to an hour); other statuses fail at once. The error of a refused call includes the start of what the server answered. Sends an `Idempotency-Key` header that is the same for every attempt of that step (a step that is [repeated](#repeating-a-step) has one for each time). A header in `params.headers` that cannot be sent, because its value came out empty or with a line break in it, fails the step rather than being left out. A user name and password in the URL (`https://user:password@host/`) are sent as basic authentication. Up to five redirects are followed, though not from https down to http, and an `Authorization` or `Cookie` header is not passed on to another server. |
 | `wait` | Pauses until a named signal arrives. The signal's payload becomes the step's output. Optional `params.timeout_ms`, after which the step fails. |
 | `sleep` | Pauses for `duration_ms`. |
+| `map` | Runs one step for each item of a list and returns the outputs as a list. See [Going through a list](#going-through-a-list). |
 | `transform` | Builds a value from the run's data. |
 | `simulate` | Waits, then succeeds or fails at a set rate. For demos and tests. |
 
@@ -139,6 +141,33 @@ Some work is started in one call and finished later: an export, a transcription,
 - `timeout_ms` on the step is for one try, `when` is looked at once, before the first time, and the workflow's `timeout_ms` covers the whole run as ever.
 
 Everything returned is kept with the run until the run is forgotten, so poll something that answers briefly. `sleep` and `wait` steps, and undos, cannot be repeated.
+
+### Going through a list
+
+How many pages a document has, or how many lines an order, is only known when the run gets there. A `map` step does one thing for each:
+
+```json
+{"id": "embed", "type": "map", "needs": ["split"],
+ "params": {"over": "{{steps.split.output.body.pages}}", "max_at_once": 4},
+ "each": {"type": "http", "timeout_ms": 20000,
+          "retry": {"max_attempts": 4, "backoff_ms": 1000},
+          "params": {"method": "POST", "url": "https://embeddings.example/v1/embed",
+                     "body": {"page": "{{index}}", "text": "{{item.text}}"}}}}
+```
+
+| Field | What it sets | Left out |
+|---|---|---|
+| `params.over` | The list: one placeholder, or a list written out. At most 1,000 items | refused |
+| `params.max_at_once` | How many items may be in progress at once, 1 to 1000. One that is waiting to be tried again counts. The limits of the engine and the workflow hold as well | 10 |
+| `each` | What to do with an item: a `type` and `params`, and optionally `retry`, `timeout_ms` and `undo`, as for a step | refused |
+
+- **What an item can read.** `{{item}}` is the item, `{{item.field}}` a part of it, and `{{index}}` its place in the list, from 0. The run's input and the steps the `map` step needs are there as ever.
+- **What comes back** is a list with what was returned for each item, in the order of the list and not the order they finished in: `{{steps.embed.output}}`, or `{{steps.embed.output.0}}` for the first. An empty list gives an empty list. Each item may return up to 256 KB.
+- **Each item is recorded by itself**, as `embed/0`, `embed/1` and so on. After a restart the items whose result is in the journal are not run again, those that were cut off are, and the rest still follow. Each has its own retries and its own `Idempotency-Key`.
+- **When an item fails for good**, no more are started, those running finish, and the step fails with the item's number and error. Retrying the run carries on with that item and the ones not done.
+- **Undo** goes in `each`, and is run for every item that was done, newest first. In it, `{{steps.embed.output}}` is what was returned for its own item.
+
+If what came out is not a list, or is too long, the step fails and says so. `each` is one step: it cannot be a `wait`, a `sleep` or another `map`. To do two things with every item, follow one `map` with another over its output.
 
 ### Where http steps may call
 
@@ -216,7 +245,7 @@ A run started with a key keeps that key after it is undone, so a new run needs a
 
 **Leaving the choice to a person.** By default a workflow undoes automatically. With `"compensation": "manual"` at the top of the workflow, a run that fails stops as `FAILED` with its steps in place. Someone can then fix the cause and retry it from the failure, or decide it is lost and ask for it to be undone (`POST /api/runs/{id}/compensate`, or *Undo completed steps* in the console). Cancelling follows the same setting, and either way can be told what to do: `{"undo": true}` or `{"undo": false}` in the body of the cancel.
 
-**What is refused when saving.** An `undo` on a `sleep` or `wait` step, which change nothing; an undo that is itself a `sleep` or `wait`; an undo with `needs`, `when` or an `undo` of its own; an undo that reads the output of a step not certain to have finished before its own; and `compensation` set on a workflow where no step has an `undo`.
+**What is refused when saving.** An `undo` on a `sleep` or `wait` step, which change nothing, or on a `map` step itself rather than in its `each`; an undo that is itself a `sleep` or `wait`; an undo with `needs`, `when` or an `undo` of its own; an undo that reads the output of a step not certain to have finished before its own; and `compensation` set on a workflow where no step has an `undo`.
 
 **Undos run at least once**, like steps. If the process dies after an undo did its work but before that reached the disk, it runs again on restart, so make undos safe to repeat. The `http` type sends an undo its own `Idempotency-Key`, different from the step's and the same on every attempt.
 
@@ -268,7 +297,7 @@ Throwing any exception fails the attempt, which is tried again if the step has a
 
 To let `http` steps call internal addresses, add `Reach.allowing("10.0.0.0/8", "orders.internal")` as a last argument. The fence is around `http` steps only; your own types call what you write them to. Create the engine before the program first uses Java's own `HttpClient`, or start Java with `-Djdk.httpclient.allowRestrictedHeaders=host`: without that, a step that calls a name over plain http fails and says so.
 
-A type registered this way can be used as an `undo` as well as a step; `ctx.undo()` says which of the two a call is. On a step that is [repeated](#repeating-a-step), `ctx.time()` says which time it is. A type written as a class rather than a lambda can also check its parameters when a workflow is saved (`validate`) and name the ones it reads (`reads`), so that a misspelt one is refused as it is for the built-in types.
+A type registered this way can be used as an `undo` as well as a step; `ctx.undo()` says which of the two a call is. On a step that is [repeated](#repeating-a-step), `ctx.time()` says which time it is, and in a [`map`](#going-through-a-list) step `ctx.stepId()` is the step's id and the item's number, as in `embed/3`. A type written as a class rather than a lambda can also check its parameters when a workflow is saved (`validate`) and name the ones it reads (`reads`), so that a misspelt one is refused as it is for the built-in types.
 
 ## API
 
@@ -328,7 +357,7 @@ curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline"}'
 
 ## What "durable" means here
 
-Each run is a list of events: `run_started`, `step_started`, `step_failed`, `step_completed`, `step_repeated`, `signal`, `run_finished` and a few more. Undoing has its own: `compensation_started` (with the order), `undo_started`, `undo_failed`, `undo_completed` and `compensation_resumed`. One function applies an event to the run in memory, and it is the only code that changes state. Live operation and recovery both go through it, so a restarted engine is in exactly the state the journal describes.
+Each run is a list of events: `run_started`, `step_started`, `step_failed`, `step_completed`, `step_repeated`, `map_started`, `signal`, `run_finished` and a few more. Undoing has its own: `compensation_started` (with the order), `undo_started`, `undo_failed`, `undo_completed` and `compensation_resumed`. One function applies an event to the run in memory, and it is the only code that changes state. Live operation and recovery both go through it, so a restarted engine is in exactly the state the journal describes.
 
 The journal is a file of records, each `[length][crc32][payload]`. A record cut short by a crash fails its check on the next start and is dropped. A record that is complete but damaged ends the journal there as well, and since good records may follow it, everything from it on is first copied to `journal.log.damaged-<time>` beside the journal, and the start-up message and the Admin page say so. Only one process may open a data folder. A new journal can be read only by the user the engine runs as, since it holds the inputs, outputs and headers of every run; to let others read it, change its permissions, which a rewrite keeps.
 
@@ -359,11 +388,13 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-212 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+225 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 The journal is tested against what goes wrong with files. Torn and corrupted tails are cut off or set aside. A stand-in for a disk that fills up writes half of a record and then fails, and the tests check that a step which finished meanwhile is recorded once there is room and not done again, that a cancel which could not be recorded interrupts nothing, that a rewrite of the journal which fails leaves the old one in use, and that everything reads back whole afterwards.
 
 Repeating is tested against a server that is not ready at first: the step stops at the answer it waits for and at its maximum, and an engine opened on every prefix of the journal of such a run still ends with exactly as many times as allowed.
+
+Going through a list is tested with lists of different lengths in the same workflow, items that finish out of order, fail, are undone or are interrupted, and, as above, an engine opened on every prefix of the journal, which has to run exactly the items with no result in it.
 
 Where `http` steps may call is tested with names that are made up for the test and servers it starts itself: addresses of every closed kind, written in every form, are refused on saving and on running, a redirect into the network is not followed, and a call arrives at the address that was checked without the name being looked up again.
 
@@ -397,7 +428,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - Everything the engine remembers is held in memory; `--retain` bounds it.
 - All state changes take one lock. That keeps the event order simple to reason about and is the reason for the throughput ceiling above.
 - A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB; neither may be nested more than 500 levels deep, and nor may a run's input. A step over one of these limits fails without being retried, and says which.
-- Workflows are fixed graphs. One step can be [repeated](#repeating-a-step), but not a group of steps together, and there is no fan-out over a list whose length is only known at run time.
+- Workflows are fixed graphs. One step can be [repeated](#repeating-a-step), and one step can be run [for each item of a list](#going-through-a-list), but not a group of steps together.
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
 - `http` steps are kept from internal addresses, not from public ones: there is no list of the only places they may call. Only let trusted people save workflows, since one can send any `BATON_SECRET_` value to any public address. If Java is told to use a proxy, where a call ends up is also up to the proxy.
 - Keys are sent in clear text; put TLS in front for anything beyond a private network. Every key can do everything, the Admin page included; there are no roles.
