@@ -301,7 +301,8 @@ const Overview = {
       tile('Typical duration', ...(t.completed ? dur(t.p50_ms).split(' ') : ['-'])));
 
     const sc = d.series.completed, sf = d.series.failed, max = Math.max(1, ...sc.map((c, i) => c + sf[i]));
-    const chart = h('div', { class: 'chart' });
+    const sum = (a) => a.reduce((x, y) => x + y, 0);
+    const chart = h('div', { class: 'chart', role: 'img', 'aria-label': `Runs finished in the last 30 minutes: ${num(sum(sc))} completed and ${num(sum(sf))} failed, at most ${max} in one minute. ${num(sc.at(-1))} completed and ${num(sf.at(-1))} failed in this minute.` });
     sc.forEach((c, i) => {
       const col = h('div', { class: 'col' }, h('span', { class: 'ok', style: `height:${c / max * 100}%` }), h('span', { class: 'bad', style: `height:${sf[i] / max * 100}%` }));
       const minsAgo = sc.length - 1 - i;
