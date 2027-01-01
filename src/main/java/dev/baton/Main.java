@@ -3,6 +3,7 @@ package dev.baton;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
+import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -22,7 +23,9 @@ public final class Main {
 
       Usage:
         baton serve [options]        start the engine, API and console
-        baton validate <file.json>   check a workflow definition
+        baton validate <file.json>...
+                                     check workflow definitions; - reads one
+                                     from a pipe
         baton bench [--runs <n>]     measure runs per second on this machine
         baton --version
 
@@ -70,26 +73,40 @@ public final class Main {
   }
 
   private static int validate(String[] args) {
-    if (args.length != 2) throw new Usage("usage: baton validate <file.json>");
+    if (args.length < 2) throw new Usage("usage: baton validate <file.json>...");
+    for (int i = 1; i < args.length; i++) if (args[i].startsWith("--")) throw new Usage("unknown option '" + args[i] + "' (see baton --help)");
+    int exit = 0;
+    for (int i = 1; i < args.length; i++) exit = Math.max(exit, validate(args[i], args.length > 2));
+    return exit;
+  }
+
+  /** Checks one file, or what is piped in for "-". */
+  private static int validate(String name, boolean oneOfSeveral) {
+    String shown = name.equals("-") ? "the input" : name;
     try (Engine engine = new Engine(null, 1, 1, null)) {
-      Path file = Path.of(args[1]);
-      if (Files.isDirectory(file)) { System.err.println("baton: " + args[1] + " is a folder, not a file"); return 1; }
-      String text = Files.readString(file, StandardCharsets.UTF_8);
-      if (text.isBlank()) { System.err.println("baton: " + args[1] + " is empty"); return 1; }
+      String text;
+      if (name.equals("-")) {
+        text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(System.in.readAllBytes())).toString();
+      } else {
+        Path file = Path.of(name);
+        if (Files.isDirectory(file)) { System.err.println("baton: " + name + " is a folder, not a file"); return 1; }
+        text = Files.readString(file, StandardCharsets.UTF_8);
+      }
+      if (text.isBlank()) { System.err.println("baton: " + shown + " is empty"); return 1; }
       var w = engine.validate(Json.parse(text));
-      System.out.println("ok: '" + w.get("name").asText() + "' with " + w.get("steps").size() + (w.get("steps").size() == 1 ? " step" : " steps"));
+      System.out.println((oneOfSeveral ? shown + ": " : "") + "ok: '" + w.get("name").asText() + "' with " + w.get("steps").size() + (w.get("steps").size() == 1 ? " step" : " steps"));
       return 0;
     } catch (IllegalArgumentException e) {
-      System.err.println("baton: " + args[1] + " is not a valid workflow: " + e.getMessage());
+      System.err.println("baton: " + shown + " is not a valid workflow: " + e.getMessage());
       return 1;
     } catch (NoSuchFileException e) {
-      System.err.println("baton: there is no file " + args[1]);
+      System.err.println("baton: there is no file " + name);
       return 1;
     } catch (CharacterCodingException e) {
-      System.err.println("baton: " + args[1] + " is not UTF-8 text");
+      System.err.println("baton: " + shown + " is not UTF-8 text");
       return 1;
     } catch (IOException e) {
-      System.err.println("baton: cannot read " + args[1]);
+      System.err.println("baton: cannot read " + shown);
       return 1;
     }
   }

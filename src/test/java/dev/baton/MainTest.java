@@ -121,4 +121,23 @@ class MainTest {
     assertTrue(refused("serve", "--key", "a=b", "--port", "x").contains("--port must be"));   // a value with '=' in it is left whole
     assertTrue(refused("serve", "--key=--demo", "--port", "x").contains("--port must be"));
   }
+
+  @Test void validateTakesSeveralFilesAndAPipe(@TempDir Path dir) throws Exception {
+    String def = "{\"name\":\"%s\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}";
+    String one = Files.writeString(dir.resolve("one.json"), def.formatted("one")).toString(), two = Files.writeString(dir.resolve("two.json"), def.formatted("two")).toString();
+    String bad = Files.writeString(dir.resolve("bad.json"), def.formatted("Not This")).toString();
+    assertEquals(one + ": ok: 'one' with 1 step" + System.lineSeparator() + two + ": ok: 'two' with 1 step", printed(false, 0, "validate", one, two));
+    // One that is refused does not keep the rest from being looked at.
+    assertEquals(two + ": ok: 'two' with 1 step", printed(false, 1, "validate", bad, two));
+    java.io.InputStream before = System.in;
+    try {
+      System.setIn(new java.io.ByteArrayInputStream(def.formatted("piped").getBytes(StandardCharsets.UTF_8)));
+      assertEquals("ok: 'piped' with 1 step", printed(false, 0, "validate", "-"));
+      System.setIn(new java.io.ByteArrayInputStream(new byte[0]));
+      assertEquals("baton: the input is empty", printed(true, 1, "validate", "-"));
+    } finally {
+      System.setIn(before);
+    }
+    assertTrue(refused("validate", "--strict", one).contains("unknown option '--strict'"));
+  }
 }

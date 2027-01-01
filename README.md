@@ -46,12 +46,12 @@ Open http://127.0.0.1:7800. `--demo` adds five sample workflows and starts a run
 ```
 baton serve [--port 7800] [--host 127.0.0.1] [--data ./baton-data] [--memory]
             [--key <secret>] [--workers 64] [--retain 2000] [--drain 5] [--demo]
-baton validate <file.json>
+baton validate <file.json>...
 baton bench [--runs 20000]
 baton --version
 ```
 
-`baton validate` checks a definition against the same rules as saving it, without starting a server: it prints the reason and exits with 1 if the workflow is refused. A mistyped command or option exits with 2.
+`baton validate` checks a definition against the same rules as saving it, without starting a server: it prints the reason and exits with 1 if the workflow is refused. Given several files it checks them all, and `-` reads a definition from a pipe. A mistyped command or option exits with 2.
 
 ## A workflow
 
