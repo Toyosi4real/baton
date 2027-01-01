@@ -165,17 +165,24 @@ function setLive(on) {
 /** Listens for "something changed" and refreshes the page in view. Reconnects for ever. */
 async function listen() {
   while (true) {
+    // The engine says something at least every 15 seconds, so a stream silent for three times as long is dead.
+    const dead = new AbortController();
+    let silence;
+    const heard = () => { clearTimeout(silence); silence = setTimeout(() => dead.abort(), 45_000); };
+    heard();
     try {
-      const res = await fetch('/api/events', { headers: state.key ? { Authorization: `Bearer ${state.key}` } : {} });
+      const res = await fetch('/api/events', { signal: dead.signal, headers: state.key ? { Authorization: `Bearer ${state.key}` } : {} });
       if (!res.ok || !res.body) throw new Error('no stream');
       setLive(true);
       const reader = res.body.getReader();
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        heard();
         if (new TextDecoder().decode(value).includes('data:')) refresh(600);
       }
     } catch { /* fall through to retry */ }
+    clearTimeout(silence);
     setLive(false);
     await new Promise((r) => setTimeout(r, 2000));
   }
