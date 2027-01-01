@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.ConnectException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
@@ -99,6 +100,7 @@ public final class Steps {
       String u = url.textValue();
       if (!u.contains("{{") && !u.startsWith("http://") && !u.startsWith("https://"))
         throw new IllegalArgumentException("params.url must start with http:// or https://, got '" + u + "'");
+      if (!u.contains("{{")) address(u);
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       if (!Set.of("GET", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException("params.method must be GET, POST, PUT, PATCH or DELETE");
       if (p.has("headers") && !p.get("headers").isObject()) throw new IllegalArgumentException("params.headers must be an object");
@@ -107,6 +109,21 @@ public final class Steps {
         boolean later = h.getValue().isTextual() && h.getValue().textValue().contains("{{");
         header(HttpRequest.newBuilder(), h.getKey(), later ? com.fasterxml.jackson.databind.node.TextNode.valueOf("x") : h.getValue());
       });
+    }
+
+    /** Reads a URL, or says what is wrong with it. No number of attempts would fix it, such as a placeholder that left no host. */
+    private static URI address(String url) {
+      String not = "'" + url + "' is not an http or https URL";
+      URI uri;
+      try { uri = new URI(url); } catch (URISyntaxException e) {
+        throw new IllegalArgumentException(not + ": " + e.getReason().toLowerCase(Locale.ROOT) + (e.getIndex() < 0 ? "" : " at position " + (e.getIndex() + 1))
+            + (e.getReason().startsWith("Illegal character") ? "; a space or a letter outside ASCII has to be written as %20 and the like" : ""));
+      }
+      if (uri.getScheme() == null || !(uri.getScheme().equals("http") || uri.getScheme().equals("https"))) throw new IllegalArgumentException(not);
+      if (uri.getRawAuthority() == null) throw new IllegalArgumentException(not + ": it names no host");
+      if (uri.getHost() == null)
+        throw new IllegalArgumentException(not + " that can be called: the host '" + uri.getRawAuthority() + "' may have only letters, digits, '-' and '.' in it, and then a port");
+      return uri;
     }
 
     /** Sets a header, or says which one cannot be sent: leaving it out quietly would make the call without its credentials. */
@@ -159,12 +176,7 @@ public final class Steps {
     @Override public JsonNode run(Ctx ctx) throws Exception {
       JsonNode p = ctx.params();
       URI uri;
-      try {
-        uri = URI.create(p.path("url").asText());
-        if (uri.getScheme() == null || !(uri.getScheme().equals("http") || uri.getScheme().equals("https"))) throw new IllegalArgumentException();
-        // A placeholder that filled in as nothing can leave a URL with no host, which no number of attempts will fix.
-        if (uri.getHost() == null) throw new IllegalArgumentException();
-      } catch (IllegalArgumentException e) { throw new Fatal("'" + p.path("url").asText() + "' is not an http or https URL"); }
+      try { uri = address(p.path("url").asText()); } catch (IllegalArgumentException e) { throw new Fatal(e.getMessage()); }
       String method = p.path("method").asText("GET").toUpperCase(Locale.ROOT);
       Duration patience = ctx.timeoutMs() > 0 ? patience(ctx) : usual;
       long began = System.nanoTime();

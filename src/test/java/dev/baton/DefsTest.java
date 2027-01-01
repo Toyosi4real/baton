@@ -326,4 +326,18 @@ class DefsTest {
     assertTrue(error.startsWith("not valid JSON: the field 'retry' is given twice in the same object (line 2"), error);
     Json.parse("[{\"id\":1},{\"id\":2}]");
   }
+
+  @Test void aUrlThatCouldNeverBeCalledIsRefusedWithWhatIsWrongWithIt() {
+    String[][] cases = {
+        {"http://orders.internal/a b", "illegal character in path at position 25; a space"},
+        {"https://", "is not an http or https URL: expected authority"},
+        {"http:///orders", "it names no host"},
+        {"http://order_service:8080/x", "the host 'order_service:8080' may have only letters, digits, '-' and '.'"}};
+    for (String[] c : cases) {
+      String why = reason("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"" + c[0] + "\"}}]}");
+      assertTrue(why.startsWith("step 'a': '" + c[0] + "' is not") && why.contains(c[1]), why);
+    }
+    parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://[::1]:80/a%20b?q={{input.q}}\"}}]}");
+    parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://[::1]:80/a%20b\"}}]}");
+  }
 }
