@@ -784,4 +784,15 @@ class ApiTest {
       assertEquals(304, http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("If-None-Match", has).build(), HttpResponse.BodyHandlers.ofString()).statusCode(), has);
     assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("If-None-Match", "\"older\"").build(), HttpResponse.BodyHandlers.ofString()).statusCode());
   }
+
+  @Test void aConsoleFileIsSentCompressedToABrowserThatTakesIt() throws Exception {
+    byte[] plain = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).build(), HttpResponse.BodyHandlers.ofByteArray()).body();
+    HttpResponse<byte[]> packed = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("Accept-Encoding", "br, gzip;q=0.8").build(), HttpResponse.BodyHandlers.ofByteArray());
+    assertEquals("gzip", packed.headers().firstValue("Content-Encoding").orElse(null));
+    assertTrue(packed.body().length * 3 < plain.length, packed.body().length + " of " + plain.length);
+    org.junit.jupiter.api.Assertions.assertArrayEquals(plain, new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(packed.body())).readAllBytes());
+    HttpResponse<byte[]> refused = http.send(HttpRequest.newBuilder(URI.create(base + "/app.js")).header("Accept-Encoding", "gzip;q=0").build(), HttpResponse.BodyHandlers.ofByteArray());
+    assertTrue(refused.headers().firstValue("Content-Encoding").isEmpty());
+    assertTrue(!refused.headers().firstValue("ETag").equals(packed.headers().firstValue("ETag")));
+  }
 }

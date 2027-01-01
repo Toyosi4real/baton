@@ -4,9 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -16,7 +18,9 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.zip.GZIPOutputStream;
 
 /** The HTTP API and the console's files. */
 public final class Api implements AutoCloseable {
@@ -485,6 +489,25 @@ public final class Api implements AutoCloseable {
     return false;
   }
 
+  private static final Map<String, byte[]> gzipped = new ConcurrentHashMap<>();
+
+  private static byte[] gzip(byte[] b) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    try (GZIPOutputStream z = new GZIPOutputStream(out)) { z.write(b); }
+    catch (IOException e) { throw new UncheckedIOException(e); }   // nothing is written but memory
+    return out.toByteArray();
+  }
+
+  /** Whether an Accept-Encoding takes gzip; "gzip;q=0" is how to refuse it. */
+  private static boolean takesGzip(List<String> header) {
+    if (header == null) return false;
+    for (String line : header) for (String one : line.toLowerCase(Locale.ROOT).split(",")) {
+      String[] p = one.replace(" ", "").split(";");
+      if (p.length > 0 && p[0].equals("gzip")) return p.length == 1 || !p[1].matches("q=0(\\.0*)?");
+    }
+    return false;
+  }
+
   /** Sends the headers and the body; a HEAD request gets the same headers, the length included, and no body. */
   private static void send(HttpExchange x, int status, byte[] b) throws IOException {
     if (x.getRequestMethod().equals("HEAD")) {
@@ -530,8 +553,11 @@ public final class Api implements AutoCloseable {
     try (InputStream in = Api.class.getResourceAsStream("/ui/" + f[0])) {
       if (in == null) { json(x, 404, error("not found")); return; }
       byte[] b = in.readAllBytes();
+      boolean packed = takesGzip(x.getRequestHeaders().get("Accept-Encoding"));
       // The browser asks every time, so a new build is seen at once; when nothing changed it is told so and keeps its copy.
-      String tag = tags.computeIfAbsent(f[0], k -> '"' + HexFormat.of().formatHex(sha256(b), 0, 12) + '"');
+      String plain = tags.computeIfAbsent(f[0], k -> HexFormat.of().formatHex(sha256(b), 0, 12));
+      String tag = '"' + plain + (packed ? "-gzip\"" : "\"");   // a tag names the very bytes that were sent
+      x.getResponseHeaders().set("Vary", "Accept-Encoding");
       x.getResponseHeaders().set("ETag", tag);
       x.getResponseHeaders().set("Cache-Control", "no-cache");
       if (names(x.getRequestHeaders().get("If-None-Match"), tag)) { x.sendResponseHeaders(304, -1); return; }
@@ -540,7 +566,8 @@ public final class Api implements AutoCloseable {
       x.getResponseHeaders().set("Content-Security-Policy", CONSOLE_POLICY);
       x.getResponseHeaders().set("X-Frame-Options", "DENY");
       x.getResponseHeaders().set("Referrer-Policy", "no-referrer");
-      send(x, 200, b);
+      if (packed) x.getResponseHeaders().set("Content-Encoding", "gzip");
+      send(x, 200, packed ? gzipped.computeIfAbsent(f[0], k -> gzip(b)) : b);
     }
   }
 }
