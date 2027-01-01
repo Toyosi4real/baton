@@ -183,4 +183,17 @@ class JournalTest {
     // The failed attempt did not keep the file locked, so the folder can be opened again without restarting the process.
     assertEquals(List.of("one"), readAll(file, null));
   }
+
+  @Test void aRewriteKeepsWhoMayReadTheFile() throws IOException {
+    org.junit.jupiter.api.Assumptions.assumeTrue(Files.getFileStore(dir).supportsFileAttributeView("posix"));
+    Path file = dir.resolve("journal.log");
+    try (Journal j = Journal.open(file, r -> { })) {
+      j.append(b("one"));
+      for (String mode : new String[] {"rw-------", "rw-r-----"}) {
+        Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString(mode));
+        j.rewrite(List.of(b("kept")));
+        assertEquals(mode, java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(file)));
+      }
+    }
+  }
 }

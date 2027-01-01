@@ -15,6 +15,7 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
@@ -84,7 +85,7 @@ final class Journal implements AutoCloseable {
       // What is cut off is kept beside the journal, so it can still be examined, rather than destroyed.
       if (damaged) {
         setAside = path.resolveSibling(path.getFileName() + ".damaged-" + System.currentTimeMillis());
-        try (FileChannel out = FileChannel.open(setAside, CREATE, WRITE, TRUNCATE_EXISTING)) {
+        try (FileChannel out = createLikeJournal(setAside)) {
           long at = good;
           while (at < size) at += ch.transferTo(at, size - at, out);
           out.force(true);
@@ -94,6 +95,18 @@ final class Journal implements AutoCloseable {
       raf.getFD().sync();
     }
     raf.seek(good);
+  }
+
+  /** Opens an empty file that whoever may read the journal, and nobody else, may read: it is about to hold the same things. */
+  private FileChannel createLikeJournal(Path file) throws IOException {
+    FileChannel out = FileChannel.open(file, CREATE, WRITE, TRUNCATE_EXISTING);
+    try {
+      if (Files.getFileAttributeView(file, PosixFileAttributeView.class) != null) Files.setPosixFilePermissions(file, Files.getPosixFilePermissions(path));
+    } catch (IOException e) {
+      out.close();
+      throw e;
+    }
+    return out;
   }
 
   /**
@@ -208,7 +221,7 @@ final class Journal implements AutoCloseable {
     if (ch == null) return;
     Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
     try {
-      try (FileChannel out = FileChannel.open(tmp, CREATE, WRITE, TRUNCATE_EXISTING)) {
+      try (FileChannel out = createLikeJournal(tmp)) {
         for (byte[] r : records) { ByteBuffer buf = frame(r); while (buf.hasRemaining()) out.write(buf); }
         out.force(true);
       }
