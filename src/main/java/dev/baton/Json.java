@@ -36,6 +36,22 @@ public final class Json {
   public static ObjectNode obj() { return M.createObjectNode(); }
   public static ArrayNode arr() { return M.createArrayNode(); }
 
+  /**
+   * How deep objects and lists may be nested in what a run is given and passes along. Reading stops at 1,000 levels,
+   * and a value gains a few each time it is put inside another: one that was written but could not be read back
+   * would keep the journal from opening.
+   */
+  static final int MAX_DEPTH = 500;
+
+  static boolean tooDeep(JsonNode n) { return deeper(n, MAX_DEPTH); }
+
+  private static boolean deeper(JsonNode n, int levels) {
+    if (n == null || !n.isContainerNode()) return false;
+    if (levels == 0) return true;
+    for (JsonNode c : n) if (deeper(c, levels - 1)) return true;
+    return false;
+  }
+
   /** Parses text sent by a client; a problem is the client's, so it is an IllegalArgumentException. */
   public static JsonNode parse(String s) {
     if (s != null && s.startsWith("\uFEFF")) s = s.substring(1);

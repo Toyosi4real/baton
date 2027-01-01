@@ -310,7 +310,7 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 - One process on one machine. There is no clustering, so the machine is a single point of failure and the ceiling on throughput.
 - Everything the engine remembers is held in memory; `--retain` bounds it.
 - All state changes take one lock. That keeps the event order simple to reason about and is the reason for the throughput ceiling above.
-- A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB. A step over either limit fails without being retried, and says which.
+- A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB; neither may be nested more than 500 levels deep, and nor may a run's input. A step over one of these limits fails without being retried, and says which.
 - Workflows are fixed graphs: no loops, and no fan-out over a list whose length is only known at run time.
 - Undos run one at a time, and a run that completed cannot be undone afterwards. A step that was in the middle of running when its run was cancelled is not undone, even if it had already had an effect.
 - An `http` step can call any address the server can reach, including internal ones. Only let trusted people save workflows.

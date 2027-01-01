@@ -847,4 +847,23 @@ class EngineTest {
     }
     assertEquals("[1E+999]", Json.text(Json.parse("[1e999]")));
   }
+
+  @Test void whatIsNestedTooDeepToBeReadBackIsNeverWritten() throws Exception {
+    Map<String, Steps.Handler> deep = Map.of("deep", ctx -> Json.parse("[".repeat(998) + "]".repeat(998)));
+    try (Engine e = new Engine(dir, 8, 100, deep)) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"wrap","steps":[{"id":"a","type":"transform","params":{"output":{"x":{"y":"{{input}}"}}}},
+            {"id":"b","type":"transform","needs":["a"],"params":{"output":{"x":{"y":"{{steps.a.output}}"}}}}]}"""));
+      e.saveWorkflow(Json.parse("{\"name\":\"fetch\",\"steps\":[{\"id\":\"a\",\"type\":\"deep\",\"retry\":{\"max_attempts\":3}}]}"));
+      String most = "[".repeat(497) + "]".repeat(497);
+      assertTrue(assertThrows(IllegalArgumentException.class, () -> start(e, "wrap", "[[[[" + most + "]]]]")).getMessage().contains("nested more than 500 levels deep"));
+      JsonNode r = await(e, start(e, "wrap", most), "FAILED");   // 'a' is just within the limit, and 'b' would put it inside two more
+      assertEquals("step 'b' failed: its parameters, once filled in, are nested more than 500 levels deep", r.get("error").asText());
+      JsonNode f = await(e, start(e, "fetch", "{}"), "FAILED");
+      assertEquals(1, step(f, "a").get("attempts").size());
+      assertTrue(f.get("error").asText().contains("output is nested more than 500"), f.get("error").asText());
+    }
+    // Written out, the output of 'fetch' would have kept the folder from being opened again.
+    try (Engine e = new Engine(dir, 8, 100, deep)) { assertEquals(2, e.listRuns(null, null, null, 10).get("total").asInt()); }
+  }
 }

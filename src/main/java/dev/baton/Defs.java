@@ -71,6 +71,7 @@ public final class Defs {
     if (name == null || !NAME.matcher(name).matches())
       throw new Invalid("'name' must be 1 to 63 characters: lower-case letters, digits, '-' or '_', starting with a letter or digit");
     // 'compensate' for 'compensation' would otherwise be saved and ignored, and the run undone when it was meant to stop.
+    if (checkParams && Json.tooDeep(j)) throw new Invalid("the workflow is nested more than " + Json.MAX_DEPTH + " levels deep");
     if (checkParams) known(j, WORKFLOW_FIELDS, "the workflow", "A workflow");
     JsonNode steps = j.get("steps");
     if (steps == null || !steps.isArray() || steps.isEmpty()) throw new Invalid("'steps' must be a list with at least one step");

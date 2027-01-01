@@ -102,6 +102,7 @@ public final class Engine implements AutoCloseable {
   private Filled fill(JsonNode params, Run run) {
     try {
       JsonNode p = Template.resolve(params, context(run));
+      if (Json.tooDeep(p)) return new Filled(null, "its parameters, once filled in, are nested more than " + Json.MAX_DEPTH + " levels deep");
       return tooLarge(p) ? new Filled(null, PARAMS_TOO_LARGE) : new Filled(p, null);
     } catch (Template.Missing e) {
       return new Filled(null, e.getMessage());
@@ -752,7 +753,8 @@ public final class Engine implements AutoCloseable {
       }
       if (err == null) {
         if (out == null) out = NullNode.instance;
-        if (Json.bytes(out).length > MAX_OUTPUT_BYTES) { err = "the step's output is larger than 256 KB"; fatal = true; }
+        if (Json.tooDeep(out)) { err = "the step's output is nested more than " + Json.MAX_DEPTH + " levels deep"; fatal = true; }
+        else if (Json.bytes(out).length > MAX_OUTPUT_BYTES) { err = "the step's output is larger than 256 KB"; fatal = true; }
       }
     } catch (InterruptedException ie) {
       if (held) settled();
@@ -1222,6 +1224,7 @@ public final class Engine implements AutoCloseable {
       TreeMap<Integer, Defs.Workflow> versions = workflows.get(workflow);
       if (versions == null) throw new NotFound("there is no workflow called '" + workflow + "'");
       if (key != null && (key.isBlank() || key.length() > 200)) throw new IllegalArgumentException("'key' must be 1 to 200 characters");
+      if (Json.tooDeep(input)) throw new IllegalArgumentException("the input is nested more than " + Json.MAX_DEPTH + " levels deep");
       if (key != null) {
         Run existing = runs.get(byKey.getOrDefault(workflow + "\n" + key, ""));
         if (existing != null) return new Started(summary(existing), false);
@@ -1269,6 +1272,7 @@ public final class Engine implements AutoCloseable {
       // The payload becomes the output of the step that waits for it, and is held to the same limit as any other output.
       if (payload != null && Json.bytes(payload).length > MAX_OUTPUT_BYTES)
         throw new IllegalArgumentException("the signal's payload is larger than 256 KB, the most a step's output can be");
+      if (Json.tooDeep(payload)) throw new IllegalArgumentException("the signal's payload is nested more than " + Json.MAX_DEPTH + " levels deep");
       if (run.status != RunStatus.RUNNING) throw new Conflict("this run " + said(run.status) + " and no longer accepts signals");
       unheard(run, name);
       ObjectNode e = ev("signal", run).put("name", name);
