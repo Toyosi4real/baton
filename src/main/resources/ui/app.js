@@ -334,7 +334,7 @@ const Overview = {
           h('td', { class: 'num hide-s' }, w.completed ? dur(w.p50_ms) : '-'), h('td', { class: 'num hide-s' }, w.completed ? dur(w.p95_ms) : '-'));
       }))));
 
-    $('#wait-count').textContent = d.waiting.length ? `${d.waiting.length} open` : '';
+    $('#wait-count').replaceChildren(d.waiting.length > 6 ? h('a', { class: 'inline', href: '#/runs?status=waiting', 'data-focus': 'all-waiting' }, `See all ${num(d.waiting.length)}`) : d.waiting.length ? `${d.waiting.length} open` : '');
     $('#waiting').replaceChildren(...(d.waiting.length ? d.waiting.slice(0, 6).map((w) => h('div', { class: 'row' },
       h('a', { class: 'grow', href: `#/runs/${w.run}` }, h('div', { class: 't' }, `${w.workflow} · ${w.step}`), h('div', { class: 's' }, `${inputSummary(w.input) || w.run} · waiting ${dur(d.now - w.since)}`)),
       h('div', { class: 'actions' }, w.signal === 'approve'
