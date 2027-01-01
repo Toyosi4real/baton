@@ -351,4 +351,13 @@ class DefsTest {
     assertTrue(reason(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")).contains("max_backoff_ms (2000) is less than backoff_ms (5000)"));
     Defs.parse(Json.parse(one.formatted("\"backoff_ms\":5000,\"max_backoff_ms\":2000")), 1, Steps.builtins(), false);
   }
+
+  @Test void aNameTheConsoleOrTheApiUsesItselfIsRefused() {
+    for (String name : new String[] {"new", "validate"}) {
+      String one = "{\"name\":\"" + name + "\",\"steps\":[{\"id\":\"a\",\"type\":\"simulate\"}]}";
+      assertTrue(reason(one).startsWith("a workflow cannot be called '" + name + "'"));
+      Defs.parse(Json.parse(one), 1, Steps.builtins(), false);
+    }
+    parse("{\"name\":\"new-order\",\"steps\":[{\"id\":\"validate\",\"type\":\"simulate\"}]}");
+  }
 }
