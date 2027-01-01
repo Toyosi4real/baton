@@ -699,10 +699,19 @@ class ApiTest {
       step.usual = java.time.Duration.ofMillis(300);
       JsonNode params = Json.obj().put("url", "http://127.0.0.1:" + stalling.getAddress().getPort() + "/");
       org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(5), () ->
-          org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> step.run(new Steps.Ctx("run_x", "call", 1, params))));
+          assertEquals("no complete answer from 127.0.0.1:" + stalling.getAddress().getPort() + " within 300 ms",
+              org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () -> step.run(new Steps.Ctx("run_x", "call", 1, params))).getMessage()));
     } finally {
       over.countDown();
       stalling.stop(0);
     }
+  }
+
+  @Test void anHttpStepThatCannotConnectSaysWhereTo() throws Exception {
+    int port;
+    try (java.net.ServerSocket s = new java.net.ServerSocket(0)) { port = s.getLocalPort(); }   // nobody listens on it once this is closed
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://127.0.0.1:" + port + "/x\"}}]}");
+    String error = awaitRun(post("/api/workflows/w/runs", "{}").body().get("id").asText(), "FAILED").get("error").asText();
+    assertTrue(error.startsWith("step 'a' failed: could not connect to 127.0.0.1:" + port), error);
   }
 }

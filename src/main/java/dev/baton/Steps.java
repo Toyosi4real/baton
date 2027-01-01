@@ -5,11 +5,14 @@ import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.channels.UnresolvedAddressException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -83,8 +86,9 @@ public final class Steps {
   /** Calls a URL. 2xx succeeds; 408, 429 and 5xx are retried; other statuses fail at once. */
   static final class Http implements Handler {
     private static final int MAX_BODY = 1 << 20;
+    private static final Duration CONNECT = Duration.ofSeconds(10);
     private final HttpClient client = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(10)).followRedirects(HttpClient.Redirect.NORMAL).build();
+        .connectTimeout(CONNECT).followRedirects(HttpClient.Redirect.NORMAL).build();
 
     @Override public List<String> reads() { return List.of("url", "method", "headers", "body"); }
 
@@ -124,6 +128,8 @@ public final class Steps {
      * allowed two minutes is not given up on after thirty seconds, and thirty seconds when it has none.
      */
     static Duration patience(Ctx ctx) { return ctx.timeoutMs() > 0 ? Duration.ofMillis(ctx.timeoutMs()) : Duration.ofSeconds(30); }
+
+    private static String span(Duration d) { return d.toMillis() % 1000 == 0 ? d.toSeconds() + " s" : d.toMillis() + " ms"; }
 
     Duration usual = Duration.ofSeconds(30);   // not final, so a test need not wait that long
 
@@ -172,10 +178,22 @@ public final class Steps {
       b.method(method, hasBody ? HttpRequest.BodyPublishers.ofString(body.isTextual() ? body.textValue() : Json.text(body))
                                : HttpRequest.BodyPublishers.noBody());
       // Read as a stream and stop just past the limit, so a huge or endless response cannot fill the memory.
-      HttpResponse<InputStream> res = client.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
-      byte[] bytes = read(res.body(), patience.minusNanos(System.nanoTime() - began));
-      int code = res.statusCode();
       String host = uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "");
+      HttpResponse<InputStream> res;
+      byte[] bytes;
+      try {
+        res = client.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+        bytes = read(res.body(), patience.minusNanos(System.nanoTime() - began));
+      } catch (HttpConnectTimeoutException e) {
+        throw new IOException("could not connect to " + host + " within " + span(patience.compareTo(CONNECT) < 0 ? patience : CONNECT));
+      } catch (HttpTimeoutException e) {
+        throw new IOException("no complete answer from " + host + " within " + span(patience));
+      } catch (ConnectException e) {
+        for (Throwable t = e; t != null; t = t.getCause())
+          if (t instanceof UnresolvedAddressException) throw new IOException("could not connect to " + host + ": no address was found for that name");
+        throw new IOException("could not connect to " + host + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+      }
+      int code = res.statusCode();
       if (code == 408 || code == 429 || code >= 500) {
         String why = "HTTP " + code + " from " + host + said(bytes);
         throw new Later(why, retryAfter(res.headers().firstValue("retry-after").orElse(""), System.currentTimeMillis()));
