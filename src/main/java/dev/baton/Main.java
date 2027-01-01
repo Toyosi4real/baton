@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 public final class Main {
@@ -95,6 +97,7 @@ public final class Main {
   /** Starts many runs of a three-step workflow and times them, in memory and then with the journal on disk. */
   private static int bench(String[] args) {
     int runs = 20_000;
+    args = apart(args);
     for (int i = 1; i < args.length; i++) {
       if (args[i].equals("--runs")) {
         if (i + 1 >= args.length) throw new Usage("--runs needs a value");
@@ -134,6 +137,20 @@ public final class Main {
       System.err.println("baton: bench failed: " + e.getMessage());
       return 1;
     }
+  }
+
+  /** "--port=8080" as the two arguments it stands for. */
+  private static String[] apart(String[] args) {
+    List<String> out = new ArrayList<>();
+    for (String a : args) {
+      int eq = a.startsWith("--") ? a.indexOf('=') : -1;
+      if (eq < 0) { out.add(a); continue; }
+      String name = a.substring(0, eq);
+      if (name.equals("--memory") || name.equals("--demo")) throw new Usage(name + " takes no value");
+      out.add(name);
+      out.add(a.substring(eq + 1));
+    }
+    return out.toArray(new String[0]);
   }
 
   private static int number(String flag, String value, int min, int max) {
@@ -184,6 +201,7 @@ public final class Main {
     String host = "127.0.0.1", key = null;
     Path data = Path.of("baton-data");
     boolean memory = false, demo = false;
+    args = apart(args);
     for (int i = 1; i < args.length; i++) {
       String a = args[i];
       switch (a) {

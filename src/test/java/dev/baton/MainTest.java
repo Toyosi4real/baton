@@ -106,4 +106,12 @@ class MainTest {
       assertTrue(printed(true, 1, "serve", "--memory", "--port", "" + taken.getLocalPort()).endsWith("something else is using that port"));
     }
   }
+
+  @Test void anOptionAndItsValueMayBeJoinedByAnEqualsSign() {
+    assertTrue(refused("serve", "--port=70000").contains("--port must be a whole number from 0 to 65535, got '70000'"));
+    assertTrue(refused("bench", "--runs=many").contains("got 'many'"));
+    assertTrue(refused("serve", "--prot=80").contains("unknown option '--prot'"));
+    assertEquals("--memory takes no value", refused("serve", "--memory=yes"));
+    assertEquals("--key must not be empty", refused("serve", "--key="));
+  }
 }
