@@ -1148,7 +1148,11 @@ function route() {
   else if (parts[0] === 'workflows') { page = parts[1] === 'new' ? Editor : parts[1] ? WorkflowPage : Workflows; arg = parts[1]; }
   else if (parts[0] === 'admin') page = Admin;
   if (state.page && state.page.unmount) state.page.unmount();
-  document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('on', a.dataset.r === (parts[0] || 'overview')));
+  document.querySelectorAll('#nav a').forEach((a) => {
+    const on = a.dataset.r === (parts[0] || 'overview');
+    a.classList.toggle('on', on);
+    if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
   document.title = `${parts[0] === 'runs' ? (arg || 'Runs') : parts[0] === 'workflows' ? (arg && arg !== 'new' ? arg : 'Workflows') : parts[0] === 'admin' ? 'Admin' : 'Overview'} · Baton`;
   if (tipEl) tipEl.hidden = true;
   state.page = page;
@@ -1163,7 +1167,9 @@ $('#theme').addEventListener('click', () => {
   document.documentElement.dataset.theme = next;
   localStorage.setItem('baton-theme', next);
 });
-window.addEventListener('hashchange', route);
+// The link that was followed is gone or behind the reader, so the keyboard goes where the new page begins.
+window.addEventListener('hashchange', () => { route(); $('#main').focus({ preventScroll: true }); });
+$('#skip').addEventListener('click', (e) => { e.preventDefault(); $('#main').focus(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(0); });
 
 (async function boot() {
