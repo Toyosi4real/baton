@@ -920,4 +920,18 @@ class EngineTest {
       assertThrows(Defs.Invalid.class, () -> e.saveWorkflow(Json.parse("{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"wait\",\"params\":{\"signal\":\"" + "x".repeat(201) + "\"}}]}")));
     }
   }
+
+  @Test void aSecondEarlySignalDoesNotReplaceTheFirst() throws Exception {
+    try (Engine e = memory()) {
+      e.saveWorkflow(Json.parse("""
+          {"name":"w","steps":[{"id":"open","type":"wait","params":{"signal":"open"}},
+            {"id":"ask","type":"wait","needs":["open"],"params":{"signal":"approve"}}]}"""));
+      String id = start(e, "w", "{}");
+      e.signal(id, "approve", Json.parse("{\"approved\":false}"));
+      String why = assertThrows(Engine.Conflict.class, () -> e.signal(id, "approve", Json.parse("{\"approved\":true}"))).getMessage();
+      assertTrue(why.contains("already being kept"), why);
+      e.signal(id, "open", null);
+      assertFalse(step(await(e, id, "COMPLETED"), "ask").get("output").get("approved").asBoolean());
+    }
+  }
 }

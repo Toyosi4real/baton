@@ -1305,6 +1305,8 @@ public final class Engine implements AutoCloseable {
       if (Json.tooDeep(payload)) throw new IllegalArgumentException("the signal's payload is nested more than " + Json.MAX_DEPTH + " levels deep");
       if (run.status != RunStatus.RUNNING) throw new Conflict("this run " + said(run.status) + " and no longer accepts signals");
       unheard(run, name);
+      if (run.signals.containsKey(name))
+        throw new Conflict("a '" + name + "' signal is already being kept for a step that has not started, so this one was not delivered");
       ObjectNode e = ev("signal", run).put("name", name);
       e.set("payload", payload == null ? NullNode.instance : payload);
       emit(e);
