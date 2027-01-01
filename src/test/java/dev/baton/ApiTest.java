@@ -660,4 +660,15 @@ class ApiTest {
       assertEquals(Integer.parseInt(c[1]), r.statusCode(), c[0]);
     }
   }
+
+  @Test void whatFollowsTheEndOfABodyIsRefusedRatherThanDropped() throws Exception {
+    post("/api/workflows", "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"transform\"}]}");
+    for (String more : new String[] {"{\"input\":{}} {\"key\":\"k\"}", "{\"input\":{}},", "{\"input\":{}}}"}) {
+      Res r = post("/api/workflows/w/runs", more);
+      assertEquals(400, r.status(), more);
+      assertTrue(r.body().get("error").asText().startsWith("not valid JSON: "), r.body().toString());
+    }
+    assertTrue(post("/api/workflows/w/runs", "{} {}").body().get("error").asText().contains("something after the end of it (line 1, column "));
+    assertEquals(201, post("/api/workflows/w/runs", "{\"input\":{}}\n\n").status());
+  }
 }

@@ -1,10 +1,13 @@
 package dev.baton;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 
@@ -14,15 +17,21 @@ public final class Json {
 
   public static final ObjectMapper M = new ObjectMapper();
 
+  /** For text a person or a client wrote: whatever plain reading would drop quietly is an error here. */
+  private static final ObjectReader STRICT = M.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
   public static ObjectNode obj() { return M.createObjectNode(); }
   public static ArrayNode arr() { return M.createArrayNode(); }
 
   /** Parses text sent by a client; a problem is the client's, so it is an IllegalArgumentException. */
   public static JsonNode parse(String s) {
     try {
-      JsonNode n = s == null || s.isBlank() ? null : M.readTree(s);
+      JsonNode n = s == null || s.isBlank() ? null : STRICT.readTree(s);
       if (n == null || n.isMissingNode()) throw new IllegalArgumentException("the body is empty; send JSON");
       return n;
+    } catch (MismatchedInputException e) {
+      // The one way reading into a tree can mismatch: the value was complete and then more followed.
+      throw new IllegalArgumentException("not valid JSON: there is something after the end of it" + where(e));
     } catch (JsonProcessingException e) {
       throw new IllegalArgumentException("not valid JSON: " + describe(e));
     }
@@ -33,7 +42,11 @@ public final class Json {
     String why = e.getOriginalMessage().replaceAll("\\[Source: [^\\]]*; line: (\\d+), column: (\\d+)\\]", "line $1, column $2");
     int nl = why.indexOf('\n');
     if (nl >= 0) why = why.substring(0, nl);
-    return e.getLocation() == null ? why : why + " (line " + e.getLocation().getLineNr() + ", column " + e.getLocation().getColumnNr() + ")";
+    return why + where(e);
+  }
+
+  private static String where(JsonProcessingException e) {
+    return e.getLocation() == null ? "" : " (line " + e.getLocation().getLineNr() + ", column " + e.getLocation().getColumnNr() + ")";
   }
 
   public static JsonNode parse(byte[] b) {
