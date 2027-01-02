@@ -79,7 +79,7 @@ final class Demo {
             wf = "uptime-probe";
             input.put("url", "http://127.0.0.1:" + port + "/api/meta");
           }
-          try { engine.start(wf, input, null); } catch (Engine.Conflict | Engine.NotFound | Engine.JournalDown held) { /* the workflow is paused or was deleted, or the disk is full; try again next time round */ }
+          try { engine.start(wf, input, null); } catch (Engine.Conflict | Engine.NotFound | Engine.JournalDown | Engine.NotPrimary held) { /* the workflow is paused or was deleted, or the disk is full; try again next time round */ }
 
           // Approve or reject most waiting orders after a few seconds; leave some for whoever is watching.
           long now = System.currentTimeMillis();
@@ -88,7 +88,7 @@ final class Demo {
           for (JsonNode r : engine.listRuns("COMPENSATION_FAILED", "order-checkout", null, 50).get("runs")) {
             String id = r.get("id").asText();
             if (Math.floorMod(id.hashCode(), 3) == 0 || now - r.get("ended_at").asLong() < 20_000) continue;
-            try { engine.retry(id); } catch (Engine.Conflict | Engine.NotFound gone) { /* someone else did */ }
+            try { engine.retry(id); } catch (Engine.Conflict | Engine.NotFound | Engine.NotPrimary gone) { /* someone else did */ }
           }
           for (JsonNode w : engine.waiting()) {
             if (!w.get("signal").asText().equals("approve")) continue;
@@ -98,7 +98,7 @@ final class Demo {
             if (age < 4000 + Math.floorMod(w.get("run").asText().hashCode(), 9000)) continue;
             try {
               engine.signal(w.get("run").asText(), "approve", Json.obj().put("approved", rnd.nextInt(10) > 0).put("by", "demo-approver"));
-            } catch (Engine.Conflict | Engine.NotFound gone) { /* it finished meanwhile */ }
+            } catch (Engine.Conflict | Engine.NotFound | Engine.NotPrimary gone) { /* it finished meanwhile */ }
           }
         }
       } catch (InterruptedException | RuntimeException stop) {

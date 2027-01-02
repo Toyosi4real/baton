@@ -3,6 +3,7 @@ package dev.baton;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +49,11 @@ public final class Main {
                          :port, or a range such as 10.0.0.0/8; several are
                          separated by commas. Without it they can call public
                          addresses only
+        --follow <url>   be the standby of the server at this address: copy its
+                         journal, and do no work until promoted
+        --follow-key <secret>
+                         a key of that server with the role admin
+                         (or set BATON_FOLLOW_KEY)
         --demo           add sample workflows and a stream of sample runs
       """.formatted(VERSION);
 
@@ -178,7 +184,7 @@ public final class Main {
     }
   }
 
-  private static final List<String> VALUED = List.of("--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--runs", "--allow-http");
+  private static final List<String> VALUED = List.of("--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--runs", "--allow-http", "--follow", "--follow-key");
 
   /** "--port=8080" as the two arguments it stands for. */
   private static String[] apart(String[] args) {
@@ -238,6 +244,20 @@ public final class Main {
         + "calls from it, and use the Admin page; start with --key <secret>, or create an access key on the Admin page now";
   }
 
+  /** The address given with --follow. */
+  static URI toFollow(String url) {
+    String why = null;
+    URI u = null;
+    try { u = new URI(url.strip().replaceFirst("/+$", "")); } catch (java.net.URISyntaxException e) { why = "is not an address"; }
+    if (u != null) {
+      if (u.getScheme() == null || !u.getScheme().matches("(?i)https?") || u.getHost() == null) why = "must be an address such as http://10.0.0.5:7800";
+      else if (u.getRawUserInfo() != null) why = "must not have a password in it, since it is shown and written down; give the key with --follow-key";
+      else if (u.getRawQuery() != null || u.getRawFragment() != null) why = "must be only the server's address";
+    }
+    if (why != null) throw new Usage("--follow " + why + ", got '" + (why.startsWith("must not") ? "..." : url) + "'");
+    return u;
+  }
+
   /** The start-up key: the one given with --key, or else the BATON_KEY environment variable, or null for neither. */
   static String startUpKey(String option, String variable) {
     if (option != null || variable == null) return option;
@@ -248,7 +268,8 @@ public final class Main {
 
   private static int serve(String[] args) {
     int port = 7800, workers = 64, retain = 2000, drain = 5;
-    String host = "127.0.0.1", key = null;
+    String host = "127.0.0.1", key = null, followKey = null;
+    URI follow = null;
     Path data = Path.of("baton-data");
     boolean memory = false, demo = false;
     Reach reach = new Reach();
@@ -258,7 +279,7 @@ public final class Main {
       switch (a) {
         case "--memory" -> memory = true;
         case "--demo" -> demo = true;
-        case "--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--allow-http" -> {
+        case "--port", "--host", "--data", "--key", "--workers", "--retain", "--drain", "--allow-http", "--follow", "--follow-key" -> {
           if (i + 1 >= args.length) throw new Usage(a + " needs a value");
           String v = args[++i];
           switch (a) {
@@ -269,6 +290,8 @@ public final class Main {
             case "--host" -> host = v;
             case "--allow-http" -> allow(reach, v);
             case "--data" -> data = Path.of(v);
+            case "--follow" -> follow = toFollow(v);
+            case "--follow-key" -> { if (v.isBlank()) throw new Usage("--follow-key must not be empty"); followKey = v; }
             default -> { if (v.isBlank()) throw new Usage("--key must not be empty"); key = v; }
           }
         }
@@ -276,6 +299,13 @@ public final class Main {
       }
     }
 
+    if (follow == null && followKey != null) throw new Usage("--follow-key goes with --follow, which says which server to follow");
+    if (follow != null && memory) throw new Usage("--follow keeps a copy of the other server's journal on disk, so it does not go with --memory");
+    if (follow != null && demo) throw new Usage("--demo does not go with --follow: a standby has the workflows and runs of the server it follows");
+    if (follow != null && followKey == null) {
+      followKey = System.getenv("BATON_FOLLOW_KEY");
+      if (followKey != null && followKey.isBlank()) throw new Usage("BATON_FOLLOW_KEY is set but empty; give it a value, or unset it if the server to follow asks for no key");
+    }
     boolean fromVariable = key == null;
     key = startUpKey(key, System.getenv("BATON_KEY"));
 
@@ -288,7 +318,7 @@ public final class Main {
     if (demo && port != 0) reach.allow("127.0.0.1:" + port);
     Engine engine;
     try {
-      engine = new Engine(memory ? null : data, workers, retain, null, reach);
+      engine = new Engine(memory ? null : data, workers, retain, null, name -> System.getenv(Template.ENV + name), reach, follow == null ? null : new Engine.Following(follow, followKey));
     } catch (IOException | RuntimeException e) {
       System.err.println("baton: cannot open " + data.toAbsolutePath() + ": " + e.getMessage());
       return 1;
@@ -298,7 +328,7 @@ public final class Main {
       api = new Api(engine, host, port, key, demo, VERSION);
       // After the port is known: one sample calls this server, and its example has to name the port it is really on.
       if (demo && port == 0) reach.allow("127.0.0.1:" + api.port());
-      if (demo) Demo.install(engine, api.port());
+      if (demo && engine.standingNow() == Engine.Standing.PRIMARY) Demo.install(engine, api.port());
     } catch (SocketException e) {
       engine.close();
       System.err.println("baton: cannot listen on " + host + ":" + port + ": " + whyNot(e, host));
@@ -314,24 +344,29 @@ public final class Main {
         + (memory ? "in memory" : "data in " + data.toAbsolutePath()) + ")");
     if (key != null) System.out.println("the API requires the key given " + (fromVariable ? "in BATON_KEY" : "with --key") + (engine.hasKeys() ? ", or an access key" : ""));
     else if (engine.hasKeys()) System.out.println("the API requires an access key; start with --key <secret> if every one has been lost");
+    if (engine.standingNow() == Engine.Standing.STANDBY) System.out.println("this is the standby of " + follow + ": it copies that server's journal and does no work until it is promoted");
+    else if (engine.standingNow() != Engine.Standing.PRIMARY) System.out.println("not working: " + engine.trouble());
+    else if (engine.keptPrimary()) System.out.println("this server was promoted in place of " + follow + ", so it does not follow it: it is the primary");
     if (!listed.isEmpty()) System.out.println("http steps may also call " + String.join(", ", listed));
     String exposed = exposure(host, key != null || engine.hasKeys());
     if (exposed != null) System.err.println("baton: warning: " + exposed);
     Api serving = api;
-    Thread demoThread = demo ? Demo.start(engine, api.port()) : null;
+    Thread demoThread = demo && engine.standingNow() == Engine.Standing.PRIMARY ? Demo.start(engine, api.port()) : null;
 
     int patience = drain;
     Thread main = Thread.currentThread();
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {
       if (demoThread != null) demoThread.interrupt();
-      serving.close();
+      serving.leave();
       try {
         int n = engine.working();
         if (n > 0 && patience > 0) System.out.println("letting " + n + (n == 1 ? " running step" : " running steps") + " finish, for up to " + patience + " s");
         if (!engine.drain(patience * 1000L)) System.out.println("stopping " + engine.working() + " unfinished; what was cut off runs again at the next start");
+        if (!engine.awaitStandby(2000)) System.out.println("the standby does not have everything yet; what it lacks is in this server's journal only");
       } catch (InterruptedException e) {
         // no longer waiting
       }
+      serving.close();
       engine.close();
       System.out.println("stopped cleanly");
       main.interrupt();

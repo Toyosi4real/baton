@@ -37,6 +37,7 @@ public final class Api implements AutoCloseable {
   private final boolean demo;
   private final String version;
   private volatile boolean stopping;
+  private volatile boolean leaving;   // the engine is finishing its steps: only its standby is still served
 
   public Api(Engine engine, String host, int port, String key, boolean demo, String version) throws IOException {
     this.engine = engine;
@@ -52,6 +53,9 @@ public final class Api implements AutoCloseable {
 
   public int port() { return server.getAddress().getPort(); }
 
+  /** Answers 503 to everybody from now on, except to the standby, which still has to get what the last steps did. */
+  public void leave() { leaving = true; }
+
   @Override public void close() {
     stopping = true;
     server.stop(0);
@@ -62,6 +66,9 @@ public final class Api implements AutoCloseable {
       String path = x.getRequestURI().getPath();
       try {
         if (!path.startsWith("/api/")) { serveFile(x, path); return; }
+        if (leaving && !path.startsWith("/api/admin/journal")) throw new Engine.Closed();
+        // On every answer, so that the console notices a change of place whichever page it is on.
+        if (engine.standingNow() != Engine.Standing.PRIMARY) x.getResponseHeaders().set("Baton-Standing", engine.standingNow().word());
         if (path.equals("/api/meta")) {
           json(x, 200, Json.obj().put("name", "baton").put("version", version).put("needs_key", key != null || engine.hasKeys()).put("demo", demo));
           return;
@@ -71,7 +78,8 @@ public final class Api implements AutoCloseable {
           if (!m.equals("GET") && !m.equals("HEAD")) { noSuch(x, new String[] {"health"}); return; }
           // Whoever asks may have no key, so it says what is wrong but not the system's own message about it.
           String wrong = engine.trouble();
-          json(x, wrong == null ? 200 : 503, wrong == null ? Json.obj().put("status", "ok") : Json.obj().put("status", "failing").put("error", wrong));
+          Engine.Standing st = engine.standingNow();
+          json(x, wrong == null ? 200 : 503, wrong == null ? Json.obj().put("status", "ok") : Json.obj().put("status", st == Engine.Standing.PRIMARY ? "failing" : st.word()).put("error", wrong));
           return;
         }
         Engine.Holder caller = caller(x);
@@ -105,11 +113,17 @@ public final class Api implements AutoCloseable {
           json(x, 200, Json.obj().put("name", who).put("role", caller.role().word()).put("key_required", key != null || engine.hasKeys()));
           return;
         }
+        // Said before anything about the call itself: a standby is not the one to say that a run does not exist.
+        if (changes(x.getRequestMethod(), p)) engine.needPrimary();
         if (p[0].equals("admin")) admin(x, p, who); else route(x, p, who);
       } catch (Engine.NotFound e) {
         json(x, 404, error(e.getMessage()));
       } catch (Engine.Conflict e) {
         json(x, 409, error(e.getMessage()));
+      } catch (Engine.NotPrimary e) {
+        json(x, 503, error(e.getMessage()));
+      } catch (Engine.NeedsCopy e) {
+        json(x, 410, e.body);
       } catch (Engine.Closed e) {
         json(x, 503, error("the engine is shutting down, so nothing was changed"));
       } catch (java.io.UncheckedIOException e) {
@@ -238,6 +252,12 @@ public final class Api implements AutoCloseable {
     gauge(sb, "baton_journal_bytes", "Size of the journal file.", st.get("storage").get("journal_bytes").asLong());
     gauge(sb, "baton_journal_failing", "1 while the journal cannot be written, so nothing is recorded and no run moves on.", st.get("storage").has("journal_error") ? 1 : 0);
     gauge(sb, "baton_journal_events", "Events the engine remembers.", st.get("storage").get("events").asLong());
+    JsonNode sg = st.get("standing"), other = sg.has("standby") ? sg.get("standby") : sg.get("primary");
+    gauge(sb, "baton_primary", "1 if this server does the work, 0 if it is a standby, was superseded or is held.", sg.get("role").asText().equals("primary") ? 1 : 0);
+    if (other != null) {
+      gauge(sb, "baton_standby_connected", "1 while the primary and its standby hear from each other; said by both.", other.path("connected").asBoolean() ? 1 : 0);
+      if (other.has("behind")) gauge(sb, "baton_standby_behind_events", "Events the primary has and the standby had not confirmed when they last spoke.", other.get("behind").asLong());
+    }
     gauge(sb, "baton_uptime_seconds", "Time since the engine started.", st.get("uptime_ms").asLong() / 1000.0);
     return sb.toString();
   }
@@ -294,6 +314,23 @@ public final class Api implements AutoCloseable {
         return;
       }
     }
+    if (p[1].equals("journal") && m.equals("GET")) { journal(x, p.length == 3, who); return; }
+    if (p[1].equals("promote") || p[1].equals("step-down")) {
+      JsonNode b = optionalBody(x);
+      if (p[1].equals("promote")) {
+        if (!b.isObject() || (b.has("other_stopped") && !b.get("other_stopped").isBoolean()))
+          throw new IllegalArgumentException("send nothing, or {\"other_stopped\": true} if the other server cannot be reached and you have made sure that it is stopped");
+        only(b, "other_stopped");
+        json(x, 200, engine.promote(b.path("other_stopped").asBoolean(false), who));
+        return;
+      }
+      if (!b.path("server").isTextual() || !b.path("history").isTextual() || !b.path("era").isInt()) throw new IllegalArgumentException("this call is made by a standby when it is promoted; to promote one, send it POST /api/admin/promote");
+      only(b, "server", "history", "era");
+      try { json(x, 200, engine.stepDown(b.get("server").textValue(), b.get("history").textValue(), b.get("era").intValue())); }
+      catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+      return;
+    }
+    if (p.length == 2 && p[1].equals("standby")) { json(x, 200, engine.forgetStandby(who)); return; }
     if (p.length == 2 && p[1].equals("compact") && m.equals("POST")) { json(x, 200, engine.compactNow(who)); return; }
     if (p.length == 2 && p[1].equals("retention")) {
       if (m.equals("GET")) {
@@ -331,6 +368,49 @@ public final class Api implements AutoCloseable {
     noSuch(x, p);
   }
 
+  /** What a standby asks for: the records after those it has, or the whole journal in parts. Records are sent as they stand in the file. */
+  private void journal(HttpExchange x, boolean whole, String who) throws IOException {
+    Map<String, String> q = query(x);
+    String server = q.getOrDefault("server", "");
+    if (!server.matches("srv_[0-9a-f]{16}")) throw new IllegalArgumentException("this call is made by a standby; start one with --follow and this server's address");
+    byte[] out;
+    if (whole) {
+      Engine.Part part = engine.part(server, big(q, "generation", -1), big(q, "from", 0), who);
+      x.getResponseHeaders().set("Baton-Generation", Long.toString(part.generation()));
+      x.getResponseHeaders().set("Baton-Size", Long.toString(part.size()));
+      out = part.bytes();
+    } else {
+      Integer crc = q.containsKey("crc") ? (int) big(q, "crc", Integer.MIN_VALUE) : null;
+      try {
+        Engine.Feed feed = engine.feed(new Engine.Position(server, q.getOrDefault("era", ""), big(q, "seq", 0), crc), number(q, "wait", 0, 0, (int) Standby.WAIT_MS), who);
+        x.getResponseHeaders().set("Baton-Records", Long.toString(feed.seq()));
+        if (!feed.working()) x.getResponseHeaders().set("Baton-Stepped-Down", "1");
+        out = feed.frames();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+    x.getResponseHeaders().set("Content-Type", "application/octet-stream");
+    x.getResponseHeaders().set("Cache-Control", "no-store");
+    x.sendResponseHeaders(200, out.length == 0 ? -1 : out.length);
+    if (out.length > 0) try (OutputStream o = x.getResponseBody()) { o.write(out); }
+  }
+
+  private static long big(Map<String, String> q, String name, long min) {
+    try {
+      long n = Long.parseLong(q.getOrDefault(name, ""));
+      if (n >= min) return n;
+    } catch (NumberFormatException e) { /* reported below */ }
+    throw new IllegalArgumentException("'" + name + "' must be a whole number from " + min + " up");
+  }
+
+  /** Whether a call would change something, which only the primary does. Promoting a server, or telling one that another was, is how it changes places. */
+  private static boolean changes(String method, String[] p) {
+    if (method.equals("GET") || method.equals("HEAD")) return false;
+    return !(p[0].equals("admin") && (p[1].equals("promote") || p[1].equals("step-down"))) && !(p[0].equals("workflows") && p.length == 2 && p[1].equals("validate"));
+  }
+
   private static final String READ = "GET, HEAD", WRITE = "POST", BOTH = "GET, HEAD, POST";
 
   /** The methods the path takes, or null if there is no such path whatever the method. */
@@ -344,7 +424,9 @@ public final class Api implements AutoCloseable {
         case "keys" -> n == 2 ? BOTH : n == 3 ? "DELETE" : null;
         case "limits", "retention", "bulk" -> n == 2 ? BOTH : null;
         case "audit" -> n == 2 ? READ : null;
-        case "compact" -> n == 2 ? WRITE : null;
+        case "compact", "promote", "step-down" -> n == 2 ? WRITE : null;
+        case "standby" -> n == 2 ? "DELETE" : null;
+        case "journal" -> n == 2 || (n == 3 && p[2].equals("copy")) ? "GET" : null;
         case "engine" -> n == 3 && (p[2].equals("pause") || p[2].equals("resume")) ? WRITE : null;
         case "workflows" -> n == 4 && (p[3].equals("pause") || p[3].equals("resume")) ? WRITE : null;
         default -> null;
@@ -403,7 +485,7 @@ public final class Api implements AutoCloseable {
     long seen = -1;
     try {
       // A stream opened with a key ends when that key is revoked, like any other use of it.
-      while (!stopping && caller(x) != null) {
+      while (!stopping && !leaving && caller(x) != null) {
         long v = engine.awaitChange(seen, 15_000);
         out.write((v == seen ? ": keep-alive\n\n" : "data: {\"v\":" + v + "}\n\n").getBytes(StandardCharsets.UTF_8));
         out.flush();

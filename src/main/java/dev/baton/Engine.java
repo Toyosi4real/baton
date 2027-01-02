@@ -85,6 +85,25 @@ public final class Engine implements AutoCloseable {
     JournalDown(String m, IOException cause) { super(m, cause); }
   }
 
+  /** This server is not the one that does the work, so it can change nothing. The message says which it is, and what to do. */
+  public static final class NotPrimary extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    NotPrimary(String m) { super(m); }
+  }
+
+  /**
+   * What this server is to the journal it holds. Only a PRIMARY starts anything or takes changes. A STANDBY copies
+   * another server's journal. SUPERSEDED: another server was promoted in this one's place. HELD: it was the primary of
+   * a standby when it stopped, and has not yet heard from it that it is a standby still.
+   */
+  public enum Standing {
+    PRIMARY, HELD, STANDBY, SUPERSEDED;
+    public String word() { return name().toLowerCase(Locale.ROOT); }
+  }
+
+  /** @param primary the address of the server to follow  @param key a key of that server with the role admin, or null if it asks for none */
+  public record Following(java.net.URI primary, String key) {}
+
   /** The result of asking for a run to start: the run, and whether this call created it. */
   public record Started(ObjectNode run, boolean created) {}
 
@@ -289,6 +308,25 @@ public final class Engine implements AutoCloseable {
   private boolean pausedAtOpen;
 
   /**
+   * One server's time as the primary. Each promotion begins another, with the next number and a random id, and the
+   * journal says after how many records: so two servers can tell whether one's journal is the beginning of the other's.
+   */
+  private record Era(String id, int number, long after, String sign) {}
+
+  // Who does the work. The eras and the standby are in the journal; that this server must not work is in a file beside it.
+  private volatile Standing standing = Standing.PRIMARY;
+  private final List<Era> eras = new ArrayList<>();   // empty until a first standby joins
+  private String standbyId;                           // the one standby there may be
+  private long baseSeq, baseRecords;                  // a rewritten journal begins with this many records, which stand for that many
+  private volatile Mark mark;
+  private volatile long heardAt, heardSeq;            // when the standby last called, and how many records it had by then
+  private boolean replacing;
+  private final ArrayDeque<String> unrecovered = new ArrayDeque<>();   // after a promotion, runs not yet picked up
+  private final Object promoting = new Object();
+  private final Standby link;                         // what follows the other server, or tells it that it has been replaced; or null
+  private boolean keptPrimary;
+
+  /**
    * @param dataDir where the journal lives, or null to keep everything in memory
    * @param workers how many steps may run at the same moment, unless a limit set later says otherwise
    * @param retain  how many finished runs to keep; older ones are forgotten
@@ -309,6 +347,12 @@ public final class Engine implements AutoCloseable {
   }
 
   public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra, java.util.function.UnaryOperator<String> secrets, Reach reach) throws IOException {
+    this(dataDir, workers, retain, extra, secrets, reach, null);
+  }
+
+  /** @param following the server whose journal to copy, to be able to take its place; or null for an engine of its own */
+  public Engine(Path dataDir, int workers, int retain, Map<String, Steps.Handler> extra, java.util.function.UnaryOperator<String> secrets, Reach reach, Following following) throws IOException {
+    if (following != null && dataDir == null) throw new IllegalArgumentException("a standby needs a data folder to keep its copy of the journal in");
     this.secrets = secrets::apply;
     handlers.putAll(Steps.builtins(reach));
     if (extra != null) {
@@ -323,17 +367,13 @@ public final class Engine implements AutoCloseable {
     timers.setRemoveOnCancelPolicy(true);   // a run that finished in a second must not leave a timer behind for the rest of its day
     lock.lock();
     try {
-      // A compacted journal has the events of one run after another, so the runs did not finish again in the order they once did.
-      List<String> byEnd = new ArrayList<>(finished);
-      byEnd.sort(java.util.Comparator.comparingLong(id -> runs.get(id).endedAt));
-      finished.clear();
-      finished.addAll(byEnd);
-      evict();
+      settle();
+      takeStand(dataDir, following);
       loadedWorkflows = workflows.size();
       loadedRuns = runs.size();
       pausedAtOpen = paused;
-      recover();
-    } catch (RuntimeException e) {
+      if (standing == Standing.PRIMARY) recover(); else slots.hold(true);
+    } catch (IOException | RuntimeException e) {
       // As when the disk is full: nobody has this engine to close it, and the folder would stay locked until the process ended.
       closed = true;
       timers.shutdownNow();
@@ -344,7 +384,22 @@ public final class Engine implements AutoCloseable {
       lock.unlock();
     }
     timers.scheduleWithFixedDelay(this::flush, 20, 20, TimeUnit.MILLISECONDS);
+    link = following == null ? null : new Standby(this, following);
+    if (standing == Standing.STANDBY) link.follow();
+    else if (link != null) link.tell(serverId(), last().number());
   }
+
+  /** A compacted journal has the events of one run after another, so the runs did not finish again in the order they once did. */
+  private void settle() {
+    List<String> byEnd = new ArrayList<>(finished);
+    byEnd.sort(java.util.Comparator.comparingLong(id -> runs.get(id).endedAt));
+    finished.clear();
+    finished.addAll(byEnd);
+    evict();
+  }
+
+  /** Whether this engine is to do nothing by itself: it is closed, or another server does the work. */
+  private boolean idle() { return closed || standing != Standing.PRIMARY; }
 
   private static long now() { return System.currentTimeMillis(); }
 
@@ -360,6 +415,7 @@ public final class Engine implements AutoCloseable {
   private void emit(ObjectNode e) {
     // After close() the journal takes nothing and no step can be started: better to say so than to change memory alone.
     if (closed) throw new Closed();
+    if (standing != Standing.PRIMARY) throw notPrimary();
     e.put("ts", now());
     try {
       journal.append(Json.bytes(e));
@@ -404,6 +460,7 @@ public final class Engine implements AutoCloseable {
   /** Moves on every run that may have been held up while the journal could not be written. Caller holds the lock. */
   private void pickUp() {
     heldUp = false;
+    recoverRest();
     for (Run run : new ArrayList<>(runs.values())) {
       if (run.status == RunStatus.RUNNING && run.deadline() > 0 && run.deadline() <= now()) {
         timeOut(run);
@@ -702,7 +759,7 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try {
       Run run = runs.get(runId);
-      if (closed || run == null || run.status != RunStatus.RUNNING || run.deadline() == 0) return;
+      if (idle() || run == null || run.status != RunStatus.RUNNING || run.deadline() == 0) return;
       if (run.deadline() > now()) startClock(run); else timeOut(run);
     } catch (JournalDown ex) {
       // picked up again once the journal can be written
@@ -1024,7 +1081,7 @@ public final class Engine implements AutoCloseable {
         Run run = runs.get(ctx.runId());
         StepState st = run == null ? null : run.state(ctx.stepId());
         // The run ended just now, and this step was counted as not begun.
-        if (closed || run == null || run.status != RunStatus.RUNNING || st.status != StepStatus.RUNNING || st.attempt != ctx.attempt()) throw new InterruptedException();
+        if (idle() || run == null || run.status != RunStatus.RUNNING || st.status != StepStatus.RUNNING || st.attempt != ctx.attempt()) throw new InterruptedException();
         a = st.attempts.get(st.attempts.size() - 1);
         a.begun = true;
       } finally {
@@ -1060,7 +1117,7 @@ public final class Engine implements AutoCloseable {
     while (true) {
       lock.lock();
       try {
-        if (closed) return;
+        if (idle()) return;
         Run run = runs.get(runId);
         if (run == null || run.status != RunStatus.RUNNING) return;
         StepState st = run.state(s.id());
@@ -1263,7 +1320,7 @@ public final class Engine implements AutoCloseable {
     while (true) {   // as for a step: the result is kept until the journal takes it
       lock.lock();
       try {
-        if (closed) return;
+        if (idle()) return;
         Run run = runs.get(runId);
         if (run == null || run.status != RunStatus.COMPENSATING) return;
         UndoState u = run.state(s.id()).undo;
@@ -1291,7 +1348,7 @@ public final class Engine implements AutoCloseable {
   }
 
   private void scheduleUndo(String runId, String stepId, long delayMs) {
-    if (closed) return;
+    if (idle()) return;
     set(runId + "/" + stepId + "/undo", timers.schedule(() -> onUndoTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS));
   }
 
@@ -1311,7 +1368,7 @@ public final class Engine implements AutoCloseable {
   private void onUndoTimer(String runId, String stepId) {
     lock.lock();
     try {
-      if (closed) return;
+      if (idle()) return;
       Run run = runs.get(runId);
       if (run == null || run.status != RunStatus.COMPENSATING) return;
       UndoState u = run.state(stepId).undo;
@@ -1342,7 +1399,7 @@ public final class Engine implements AutoCloseable {
   }
 
   private void schedule(String runId, String stepId, long delayMs) {
-    if (closed) return;
+    if (idle()) return;
     set(runId + "/" + stepId, timers.schedule(() -> onTimer(runId, stepId), Math.max(0, delayMs), TimeUnit.MILLISECONDS));
   }
 
@@ -1350,7 +1407,7 @@ public final class Engine implements AutoCloseable {
   private void onTimer(String runId, String stepId) {
     lock.lock();
     try {
-      if (closed) return;
+      if (idle()) return;
       Run run = runs.get(runId);
       if (run == null || run.status != RunStatus.RUNNING) return;
       StepState st = run.state(stepId);
@@ -1402,52 +1459,67 @@ public final class Engine implements AutoCloseable {
 
   /** After the journal has been replayed: pick up everything that was in progress. */
   private void recover() {
-    for (Run run : new ArrayList<>(runs.values())) {
-      if (run.status == RunStatus.COMPENSATING) {
-        recoveredRuns++;
-        for (String id : run.undoOrder) {
-          UndoState u = run.state(id).undo;
-          if (u.status == UndoStatus.RUNNING) {
-            // Cut off by the stop, with no result recorded: it runs again, and does not count against its retry limit.
-            interruptedSteps++;
-            emit(ev("undo_failed", run).put("step", id).put("attempt", u.attempt)
-                .put("error", "interrupted when the engine stopped").put("interrupted", true).put("retry_at", now()));
-            scheduleUndo(run.id, id, 0);
-          } else if (u.status == UndoStatus.RETRYING) {
-            scheduleUndo(run.id, id, u.wakeAt - now());
-          }
-        }
-        advanceUndo(run);
-        continue;
-      }
-      if (run.status != RunStatus.RUNNING) continue;
+    for (Run run : runs.values()) {
+      if (run.status != RunStatus.RUNNING && run.status != RunStatus.COMPENSATING) continue;
       recoveredRuns++;
+      unrecovered.add(run.id);
+      if (run.status != RunStatus.RUNNING) continue;
       for (Map.Entry<String, StepState> en : run.all()) {
         StepState st = en.getValue();
         // Whether it had begun when the engine stopped was not recorded, so it may have; and it is not at work any more.
         if (st.status == StepStatus.RUNNING && st.items == null) { Attempt a = st.attempts.get(st.attempts.size() - 1); a.begun = a.left = true; }
       }
-      // A run whose time ran out while the engine was stopped is not started on again only to be stopped.
-      if (run.deadline() > 0 && run.deadline() <= now()) { timeOut(run); continue; }
-      startClock(run);
-      for (Map.Entry<String, StepState> en : run.all()) {
-        StepState st = en.getValue();
-        String step = en.getKey();
-        if (st.items != null) continue;   // a map step goes on from where its items are
-        if (st.status == StepStatus.RUNNING) {
-          // The attempt was cut off by the stop. It does not count against the retry limit.
+    }
+    recoverRest();
+  }
+
+  /** Picks up what is left. If the journal shuts on the way, this goes on from there when it opens again. */
+  private void recoverRest() {
+    while (!unrecovered.isEmpty()) {
+      Run run = runs.get(unrecovered.peek());
+      if (run != null) recover(run);
+      unrecovered.poll();
+    }
+  }
+
+  private void recover(Run run) {
+    if (run.status == RunStatus.COMPENSATING) {
+      for (String id : run.undoOrder) {
+        UndoState u = run.state(id).undo;
+        if (u.status == UndoStatus.RUNNING && !inflight.containsKey(run.id + "/" + id + "/undo")) {
+          // Cut off by the stop, with no result recorded: it runs again, and does not count against its retry limit.
           interruptedSteps++;
-          emit(ev("step_failed", run).put("step", step).put("attempt", st.attempt)
+          emit(ev("undo_failed", run).put("step", id).put("attempt", u.attempt)
               .put("error", "interrupted when the engine stopped").put("interrupted", true).put("retry_at", now()));
-          schedule(run.id, step, 0);
-        } else if (st.status == StepStatus.RETRYING || (st.status == StepStatus.WAITING && st.wakeAt > 0)) {
-          schedule(run.id, step, st.wakeAt - now());
+          scheduleUndo(run.id, id, 0);
+        } else if (u.status == UndoStatus.RETRYING) {
+          scheduleUndo(run.id, id, u.wakeAt - now());
         }
       }
-      // A signal and its delivery are two records. If the stop came between them, the step would wait for ever for what the run already has.
-      for (String name : new ArrayList<>(run.signals.keySet())) deliver(run, name);
-      advance(run);
+      advanceUndo(run);
+      return;
     }
+    if (run.status != RunStatus.RUNNING) return;
+    // A run whose time ran out while the engine was stopped is not started on again only to be stopped.
+    if (run.deadline() > 0 && run.deadline() <= now()) { timeOut(run); return; }
+    startClock(run);
+    for (Map.Entry<String, StepState> en : run.all()) {
+      StepState st = en.getValue();
+      String step = en.getKey();
+      if (st.items != null) continue;   // a map step goes on from where its items are
+      if (st.status == StepStatus.RUNNING && !inflight.containsKey(run.id + "/" + step)) {
+        // The attempt was cut off by the stop. It does not count against the retry limit.
+        interruptedSteps++;
+        emit(ev("step_failed", run).put("step", step).put("attempt", st.attempt)
+            .put("error", "interrupted when the engine stopped").put("interrupted", true).put("retry_at", now()));
+        schedule(run.id, step, 0);
+      } else if (st.status == StepStatus.RETRYING || (st.status == StepStatus.WAITING && st.wakeAt > 0)) {
+        schedule(run.id, step, st.wakeAt - now());
+      }
+    }
+    // A signal and its delivery are two records. If the stop came between them, the step would wait for ever for what the run already has.
+    for (String name : new ArrayList<>(run.signals.keySet())) deliver(run, name);
+    advance(run);
   }
 
   /** Forgets the oldest finished runs beyond the number to keep. Caller holds the lock. */
@@ -1474,7 +1546,7 @@ public final class Engine implements AutoCloseable {
           // Asked of the journal itself: an engine with nothing to write would otherwise go on saying that it cannot.
           if (journal.accepts()) journalWorks(true);
         }
-        if (!closed && heldUp && journalError == null) follow(this::pickUp);
+        if (!idle() && heldUp && journalError == null) follow(this::pickUp);
       } finally {
         lock.unlock();
       }
@@ -1508,9 +1580,12 @@ public final class Engine implements AutoCloseable {
       for (ObjectNode e : defEvents) records.add(Json.bytes(e));
       // Past actions are kept as a record only; what they set is written once, as it stands now.
       for (ObjectNode e : audit) records.add(Json.bytes(e.deepCopy().put("t", "audit").without("hash")));
-      records.add(Json.bytes(settings()));
+      long all = records.size() + 1L, seq = seq();
+      for (Run r : runs.values()) all += r.history.size();
+      records.add(Json.bytes(settings(all)));
       for (Run r : runs.values()) for (ObjectNode e : r.history) records.add(Json.bytes(e));
       journal.rewrite(records);
+      if (!eras.isEmpty()) { baseSeq = seq; baseRecords = all; }
       liveEvents = records.size();
       droppedEvents = 0;
     } finally {
@@ -1538,7 +1613,10 @@ public final class Engine implements AutoCloseable {
   }
 
   /** Why the engine cannot do its work at this moment, or null if it can. Being paused is not trouble: someone chose it. */
-  public String trouble() { return closed ? "the engine is shutting down" : journalError != null ? "the journal cannot be written" : null; }
+  public String trouble() {
+    if (!closed && standing != Standing.PRIMARY) return notPrimary().getMessage();
+    return closed ? "the engine is shutting down" : journalError != null ? "the journal cannot be written" : null;
+  }
 
   Journal journal() { return journal; }
 
@@ -1819,10 +1897,16 @@ public final class Engine implements AutoCloseable {
       case "key.create" -> {
         keys.put(d.path("id").asText(), new AccessKey(d.path("id").asText(), d.path("name").asText(), d.path("prefix").asText(),
             HexFormat.of().parseHex(e.path("hash").asText()), e.path("ts").asLong(), e.path("by").asText(), Role.recorded(d.path("role"))));
-        keyList = List.copyOf(keys.values());
+        publishKeys();
       }
-      case "key.revoke" -> { keys.remove(d.path("id").asText()); keyList = List.copyOf(keys.values()); }
+      case "key.revoke" -> { keys.remove(d.path("id").asText()); publishKeys(); }
       // Finished runs that had ended by the moment given are forgotten, here and whenever the journal is read again.
+      case "standby.join" -> {
+        standbyId = d.path("server").asText();
+        if (eras.isEmpty()) eras.add(era(d.get("era")));
+      }
+      case "standby.forget" -> standbyId = null;
+      case "engine.promote" -> { eras.add(era(d.get("era"))); standbyId = null; }
       case "runs.purge" -> {
         long before = d.path("before").asLong();
         for (String id : new ArrayList<>(finished)) {
@@ -1851,8 +1935,12 @@ public final class Engine implements AutoCloseable {
     slots.limit(workflow, max == null ? Slots.UNLIMITED : max);
   }
 
-  /** Everything an administrator has set, as one record: what compaction writes in place of the actions that set it. */
-  private ObjectNode settings() {
+  /**
+   * Everything an administrator has set, as one record: what compaction writes in place of the actions that set it.
+   *
+   * @param records how many records the rewritten journal will begin with, this one included
+   */
+  private ObjectNode settings(long records) {
     ObjectNode e = Json.obj().put("t", "settings").put("ts", now()).put("paused", paused);
     if (paused) e.put("paused_at", pausedAt).put("paused_by", pausedBy);
     ObjectNode pw = e.putObject("paused_workflows");
@@ -1865,6 +1953,12 @@ public final class Engine implements AutoCloseable {
     for (AccessKey k : keys.values())
       ks.addObject().put("id", k.id()).put("name", k.name()).put("prefix", k.prefix()).put("hash", HexFormat.of().formatHex(k.hash()))
           .put("created_at", k.createdAt()).put("created_by", k.createdBy()).put("role", k.role().word());
+    if (!eras.isEmpty()) {
+      ObjectNode j = e.putObject("journal").put("seq", seq()).put("records", records);
+      if (standbyId != null) j.put("standby", standbyId);
+      ArrayNode es = j.putArray("eras");
+      for (Era one : eras) es.add(eraJson(one));
+    }
     return e;
   }
 
@@ -1883,8 +1977,19 @@ public final class Engine implements AutoCloseable {
     for (JsonNode k : e.path("keys"))
       keys.put(k.path("id").asText(), new AccessKey(k.path("id").asText(), k.path("name").asText(), k.path("prefix").asText(),
           HexFormat.of().parseHex(k.path("hash").asText()), k.path("created_at").asLong(), k.path("created_by").asText(), Role.recorded(k.path("role"))));
-    keyList = List.copyOf(keys.values());
+    publishKeys();
+    JsonNode j = e.get("journal");
+    if (j != null) {
+      baseSeq = j.path("seq").asLong();
+      baseRecords = j.path("records").asLong();
+      eras.clear();
+      for (JsonNode one : j.path("eras")) eras.add(era(one));
+      standbyId = j.path("standby").isTextual() ? j.get("standby").textValue() : null;
+    }
   }
+
+  /** While a standby reads a new copy of the journal the old keys stay in force: with none at all, for that moment, anyone could read it. */
+  private void publishKeys() { if (!replacing) keyList = List.copyOf(keys.values()); }
 
   /** Records an administrative action, which also applies it. The caller holds the lock. */
   private void admin(String action, String by, String text, ObjectNode detail) { emit(adminEvent(action, by, text, detail)); }
@@ -1920,24 +2025,27 @@ public final class Engine implements AutoCloseable {
     try {
       if (!paused) throw new Conflict("the engine is not paused");
       admin("engine.resume", by, "Resumed the engine", null);
-      follow(() -> {
-        for (Run run : new ArrayList<>(runs.values())) {
-          if (run.status == RunStatus.RUNNING) {
-            // A retry, or a repeat, whose time came during the pause was left alone; its timer is set again and fires at once.
-            for (Map.Entry<String, StepState> en : run.all())
-              if (en.getValue().status == StepStatus.RETRYING || en.getValue().repeating()) schedule(run.id, en.getKey(), en.getValue().wakeAt - now());
-            advance(run);
-          } else if (run.status == RunStatus.COMPENSATING) {
-            for (String id : run.undoOrder) if (run.state(id).undo.status == UndoStatus.RETRYING) scheduleUndo(run.id, id, run.state(id).undo.wakeAt - now());
-            advanceUndo(run);
-          }
-        }
-      });
+      follow(this::goOn);
     } finally {
       lock.unlock();
     }
     sync();
     return Json.obj().put("paused", false);
+  }
+
+  /** Starts everything that became ready while nothing was being started. */
+  private void goOn() {
+    for (Run run : new ArrayList<>(runs.values())) {
+      if (run.status == RunStatus.RUNNING) {
+        // A retry, or a repeat, whose time came during the pause was left alone; its timer is set again and fires at once.
+        for (Map.Entry<String, StepState> en : run.all())
+          if (en.getValue().status == StepStatus.RETRYING || en.getValue().repeating()) schedule(run.id, en.getKey(), en.getValue().wakeAt - now());
+        advance(run);
+      } else if (run.status == RunStatus.COMPENSATING) {
+        for (String id : run.undoOrder) if (run.state(id).undo.status == UndoStatus.RETRYING) scheduleUndo(run.id, id, run.state(id).undo.wakeAt - now());
+        advanceUndo(run);
+      }
+    }
   }
 
   /** Refuses new runs of one workflow until it is resumed. Runs of it that have started carry on. */
@@ -2032,6 +2140,411 @@ public final class Engine implements AutoCloseable {
     } finally {
       lock.unlock();
     }
+  }
+
+  // ---------------------------------------------------------------- a primary and its standby
+
+  private static Era era(JsonNode e) { return new Era(e.path("id").asText(), e.path("number").asInt(), e.path("after").asLong(), e.path("sign").asText("")); }
+
+  private static ObjectNode eraJson(Era e) { return Json.obj().put("id", e.id()).put("number", e.number()).put("after", e.after()).put("sign", e.sign()); }
+
+  private Era last() { return eras.isEmpty() ? new Era("", 0, 0, "") : eras.get(eras.size() - 1); }
+
+  private String token() { byte[] b = new byte[8]; random.nextBytes(b); return HexFormat.of().formatHex(b); }
+
+  /** How many records have been written since the journal was begun, those that a rewrite has dropped included. */
+  private long seq(long records) { return records <= baseRecords ? baseSeq : baseSeq + records - baseRecords; }
+
+  private long seq() { return seq(journal.count()); }
+
+  /** The name this server had as a standby, which the era it began by its promotion is signed with. */
+  private String serverId() { return mark != null ? mark.server() : last().sign().replaceFirst("/.*", ""); }
+
+  public Standing standingNow() { return standing; }
+
+  /** Whether the server to follow was named and is not followed, because this one has since been promoted in its place. */
+  boolean keptPrimary() { return keptPrimary; }
+
+  /** Works out from the journal, and the file beside it, whether this engine may do any work. */
+  private void takeStand(Path folder, Following following) throws IOException {
+    if (folder == null) return;
+    mark = Mark.read(folder);
+    // Promoted, and stopped before the file could be taken away: the journal has the last word.
+    if (mark != null && last().sign().equals(mark.server() + "/" + last().number())) { Mark.delete(folder); mark = null; }
+    if (following == null) {
+      if (mark != null && mark.standby())
+        throw new IOException("this folder holds a standby's copy of the journal of " + mark.primary() + ", so it is not started as an engine of its own: start it with --follow " + mark.primary() + ", and promote it if it is to take over");
+      standing = mark != null ? Standing.SUPERSEDED : standbyId != null ? Standing.HELD : Standing.PRIMARY;
+      return;
+    }
+    if (mark == null && last().number() > 1) {   // promoted here; started as before, it must not go back to following the server it replaced
+      keptPrimary = true;
+      standing = standbyId != null ? Standing.HELD : Standing.PRIMARY;
+      return;
+    }
+    if (mark == null && journal.count() > 0 && eras.isEmpty())
+      throw new IOException("this folder holds the journal of an engine that has never had a standby, and following " + following.primary() + " would replace it; give the standby a folder of its own");
+    String server = mark != null && mark.standby() ? mark.server() : "srv_" + token();
+    mark = new Mark("standby", server, following.primary().toString(), 0);
+    mark.write(folder);
+    standing = Standing.STANDBY;
+  }
+
+  private NotPrimary notPrimary() {
+    return new NotPrimary(switch (standing) {
+      case STANDBY -> "this server is a standby: it follows " + mark.primary() + ", starts nothing and takes no changes; send them there, or promote this server if that one is gone";
+      case SUPERSEDED -> "another server has been promoted in place of this one, so this one starts nothing and takes no changes; start it with --follow and that server's address to make it the standby";
+      default -> "this server had a standby when it last ran, and has not heard from it since it started, so it does not know whether the standby was promoted meanwhile; "
+          + "it starts nothing and takes no changes until the standby calls, or until it is promoted itself";
+    });
+  }
+
+  /** Throws unless this engine is the one that does the work. */
+  void needPrimary() { if (standing != Standing.PRIMARY) throw notPrimary(); }
+
+  /** Which server this is to the journal, and how the other one is. */
+  public ObjectNode standing() {
+    lock.lock();
+    try {
+      ObjectNode o = Json.obj().put("role", standing.word()).put("era", last().number()).put("records", seq());
+      if (standing != Standing.PRIMARY) o.put("why", notPrimary().getMessage());
+      if (standing == Standing.STANDBY) o.set("primary", link == null ? Json.obj() : link.view(seq()));
+      if (standbyId != null && (standing == Standing.PRIMARY || standing == Standing.HELD)) {
+        ObjectNode s = o.putObject("standby").put("id", standbyId).put("connected", standbyNear()).put("heard_at", heardAt);
+        if (heardAt > 0) s.put("behind", Math.max(0, seq() - heardSeq));
+      }
+      if (standing == Standing.PRIMARY && link != null && link.problem() != null) o.put("other_not_told", link.problem());
+      return o;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Whether the standby has called lately. It calls again at least this often. */
+  private boolean standbyNear() { return heardAt > 0 && now() - heardAt < Standby.WAIT_MS + 5000; }
+
+  /** What a standby says of itself when it calls. */
+  record Position(String server, String era, long seq, Integer crc) {}
+
+  Position position() {
+    lock.lock();
+    try {
+      // After a rewrite the last record is no longer the one it was, and says nothing about what came before it.
+      return new Position(mark.server(), last().id(), seq(), journal.count() > baseRecords ? journal.lastCrc() : null);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  String history() { lock.lock(); try { return eras.isEmpty() ? "" : eras.get(0).id(); } finally { lock.unlock(); } }
+
+  int eraNumber() { lock.lock(); try { return last().number(); } finally { lock.unlock(); } }
+
+  /** Records for a standby, how many there are in all, and whether this server still works as the primary. */
+  record Feed(byte[] frames, long seq, boolean working) {}
+
+  /** A part of the journal file for a standby that needs all of it. */
+  record Part(byte[] bytes, long generation, long size) {}
+
+  /** The standby cannot go on from where it is. 'why' is empty, behind, diverged, or ahead: then it has records that this server has lost. */
+  static final class NeedsCopy extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    final transient ObjectNode body;
+    NeedsCopy(ObjectNode body) { super("the standby cannot go on from where it is"); this.body = body; }
+  }
+
+  private NeedsCopy needsCopy(String why) {
+    return new NeedsCopy(Json.obj().put("error", "this server's journal does not go on from there, so a full copy is needed").put("why", why)
+        .put("history", history()).put("era", last().id()).put("number", last().number()));
+  }
+
+  private void mayFeed(String server) {
+    if (closed) throw new Closed();
+    if (!journal.onDisk()) throw new Conflict("this server keeps everything in memory, so it has no journal to follow");
+    if (standing == Standing.STANDBY) throw notPrimary();
+    if (standing == Standing.SUPERSEDED && !server.equals(mark.server())) throw notPrimary();
+    if (standbyId != null && !standbyId.equals(server))
+      throw new Conflict("this server already has a standby, and can have only one; if that one is gone for good, and was never promoted, make room with DELETE /api/admin/standby");
+  }
+
+  /** A standby is calling as a standby, so it has not been promoted: if that was what this server was waiting to hear, it goes to work. */
+  private void heard(String server, long seq, String who) {
+    if (standbyId == null) {
+      ObjectNode d = Json.obj().put("server", server);
+      if (eras.isEmpty()) d.set("era", eraJson(new Era(token(), 1, 0, "")));
+      admin("standby.join", who, "A standby began to follow this server", d);
+    }
+    heardAt = now();
+    heardSeq = seq;
+    if (standing != Standing.HELD) return;
+    standing = Standing.PRIMARY;
+    System.err.println("baton: the standby has called and was not promoted, so this server carries on as the primary");
+    toWork();
+  }
+
+  private void toWork() {
+    draining = false;
+    slots.hold(paused);
+    loadedWorkflows = workflows.size();
+    loadedRuns = runs.size();
+    pausedAtOpen = paused;
+    follow(this::recover);
+    synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+  }
+
+  /**
+   * What a standby asks for again and again: the records after those it has, waiting for one if there is none yet.
+   * By asking it confirms that it has the ones before on its own disk.
+   */
+  Feed feed(Position at, long maxWaitMs, String who) throws InterruptedException {
+    long generation, index;
+    lock.lock();
+    try {
+      mayFeed(at.server());
+      if (at.era().isEmpty()) { heard(at.server(), 0, who); throw needsCopy("empty"); }
+      int n = -1;
+      for (int i = 0; i < eras.size(); i++) if (eras.get(i).id().equals(at.era())) n = i;
+      if (n < 0) throw needsCopy("diverged");
+      boolean now = n == eras.size() - 1;
+      if (at.seq() > (now ? seq() : eras.get(n + 1).after())) throw needsCopy(now ? "ahead" : "diverged");
+      index = baseRecords + at.seq() - baseSeq;
+      if (at.crc() != null && at.seq() > baseSeq && journal.checksumOf(index) != at.crc()) throw needsCopy(now ? "ahead" : "diverged");
+      heard(at.server(), at.seq(), who);
+      if (at.seq() < baseSeq) throw needsCopy("behind");
+      generation = journal.generation();
+    } finally {
+      lock.unlock();
+    }
+    journal.awaitSynced(index, maxWaitMs, () -> standing == Standing.PRIMARY);
+    byte[] frames = journal.frames(generation, index, Standby.BATCH);   // none if the journal was rewritten just now; it asks again
+    return new Feed(frames, syncedSeq(), standing == Standing.PRIMARY);
+  }
+
+  private long syncedSeq() { lock.lock(); try { return seq(journal.synced()); } finally { lock.unlock(); } }
+
+  /** @param generation as the part before gave it, or -1 for the first */
+  Part part(String server, long generation, long from, String who) {
+    lock.lock();
+    try {
+      mayFeed(server);
+      if (from == 0) { heard(server, 0, who); sync(); generation = journal.generation(); }
+      else heardAt = now();
+    } finally {
+      lock.unlock();
+    }
+    byte[] b = journal.part(generation, from, Standby.BATCH);
+    if (b == null) throw new Conflict("the journal was rewritten while it was being copied; begin again");
+    return new Part(b, generation, journal.syncedBytes());
+  }
+
+  /** Adds records of the primary to this standby's journal, exactly as they are, and applies them. They are on disk when this returns. */
+  void receive(List<byte[]> records) {
+    lock.lock();
+    try {
+      if (closed) throw new Closed();
+      if (standing != Standing.STANDBY) throw new IllegalStateException("not a standby");
+      for (byte[] r : records) {
+        ObjectNode e = (ObjectNode) Json.parse(r);
+        // Found out before it is written: a step type that only the primary has could not be read back either.
+        if (e.path("t").asText().equals("workflow_saved")) Defs.parse(e.get("def"), e.get("version").asInt(), handlers, false);
+        try {
+          journal.append(r);
+        } catch (UncheckedIOException ex) {
+          throw new JournalDown("this standby cannot write its journal (" + journalFailed(ex, true) + ")", ex.getCause());
+        }
+        journalWorks(true);
+        apply(e);
+        liveEvents++;
+        if (e.path("t").asText().equals("run_finished")) evict();
+      }
+      synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+    } finally {
+      lock.unlock();
+    }
+    sync();
+  }
+
+  /**
+   * Puts a full copy of the primary's journal in place of this standby's own.
+   *
+   * @param keep whether the old one has records the copy does not, in which case it is kept beside it under another name
+   * @return what the old file is called now, or null
+   */
+  Path replace(Path copy, boolean keep) throws IOException {
+    lock.lock();
+    try {
+      if (closed) throw new Closed();
+      if (standing != Standing.STANDBY) throw new IllegalStateException("not a standby");
+      Path aside = keep ? journal.path().resolveSibling(journal.path().getFileName() + ".superseded-" + now()) : null;
+      replacing = true;
+      try {
+        journal.replace(copy, aside, this::forgetAll, bytes -> { apply((ObjectNode) Json.parse(bytes)); liveEvents++; });
+        settle();
+      } finally {
+        replacing = false;
+        publishKeys();
+      }
+      synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+      return aside;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void forgetAll() {
+    workflows.clear(); deleted.clear(); defEvents.clear(); runs.clear(); byKey.clear(); finished.clear(); audit.clear(); keys.clear();
+    eras.clear(); standbyId = null; baseSeq = baseRecords = 0; liveEvents = droppedEvents = 0;
+    paused = false; pausedAt = 0; pausedBy = null; pausedWorkflows.clear();
+    limitAll(null);
+    for (String name : new ArrayList<>(workflowLimits.keySet())) limitWorkflow(name, null);
+  }
+
+  /** How long a primary that is asked to step down lets the steps that are running finish first. */
+  static final long STEP_DOWN_MS = 5000;
+
+  /**
+   * Another server takes this one's place. Asked by its standby before it is promoted, this one starts nothing new,
+   * gives the running steps a moment to finish, and stops; the answer says how many records the standby has to have.
+   * Told by a server that was promoted already, it stops at once: every step it still did would be done twice.
+   *
+   * @param promoted the number of the era the other server has begun, or 0 if it has not been promoted yet
+   */
+  ObjectNode stepDown(String server, String history, int promoted) throws InterruptedException {
+    lock.lock();
+    try {
+      if (closed) throw new Closed();
+      if (eras.isEmpty() || !eras.get(0).id().equals(history)) throw new Conflict("this server holds another journal than the one that is being taken over, so it did not step down");
+      if (promoted > 0) {
+        if (standing == Standing.STANDBY || (standing == Standing.SUPERSEDED && mark.server().equals(server))) return steppedDown();
+        if (promoted <= Math.max(last().number(), mark == null ? 0 : mark.era()))
+          throw new Conflict("this server was promoted as well, in era " + last().number() + " to the other's " + promoted + ", so it did not step down; stop one of the two");
+        giveWay(server, promoted);
+        return steppedDown();
+      }
+      if (standing == Standing.SUPERSEDED && mark.server().equals(server)) return steppedDown();
+      if (standing == Standing.STANDBY || standing == Standing.SUPERSEDED) throw new Conflict("this server is not the primary: " + notPrimary().getMessage());
+      if (!server.equals(standbyId)) throw new Conflict("the server that asked is not this one's standby, so it did not step down");
+    } finally {
+      lock.unlock();
+    }
+    try {
+      if (standing == Standing.PRIMARY) drain(STEP_DOWN_MS);
+    } catch (InterruptedException e) {
+      lock.lock();
+      try { draining = false; slots.hold(paused); follow(this::goOn); } finally { lock.unlock(); }
+      throw e;
+    }
+    lock.lock();
+    try {
+      if (closed) throw new Closed();
+      if (standing == Standing.PRIMARY || standing == Standing.HELD) giveWay(server, last().number() + 1);
+      return steppedDown();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private ObjectNode steppedDown() { return Json.obj().put("role", standing.word()).put("records", syncedSeq()); }
+
+  private void giveWay(String server, int number) {
+    try { sync(); } catch (JournalDown e) { /* what is not on disk was never confirmed to anyone, and is not sent */ }
+    mark = new Mark("superseded", server, null, number);
+    // Not written, it changes nothing: started again with a standby in its journal, this server waits to hear from it.
+    try { mark.write(journal.path().toAbsolutePath().getParent()); }
+    catch (IOException e) { System.err.println("baton: could not note beside the journal that this server was replaced: " + e.getMessage()); }
+    standing = Standing.SUPERSEDED;
+    journal.wake();   // a standby that is waiting for more hears of it at once
+    slots.hold(true);
+    for (Map<String, Future<?>> all : List.of(inflight, alarms, limits)) { for (Future<?> f : all.values()) f.cancel(all == inflight); all.clear(); }
+    unrecovered.clear();
+    System.err.println("baton: another server has taken this one's place as the primary; this one starts nothing more and takes no changes");
+    synchronized (changeMonitor) { changes++; changeMonitor.notifyAll(); }
+  }
+
+  /**
+   * Makes this server the primary. A standby first asks the primary to step down and fetches what it still lacks; if
+   * that one does not answer, whoever asks has to say that it is stopped, because nothing here can find out.
+   *
+   * @param otherStopped that the other server is stopped and will stay so, or has been cut off
+   */
+  public ObjectNode promote(boolean otherStopped, String by) {
+    synchronized (promoting) {
+      if (closed) throw new Closed();
+      Standing was = standing;
+      if (was == Standing.PRIMARY) throw new Conflict("this server is the primary already");
+      if (was != Standing.STANDBY) {
+        if (!otherStopped) throw new Conflict("this server cannot ask its standby whether that one has been promoted: it is the standby that calls. Make sure that it is stopped, or is not the primary, and send {\"other_stopped\": true}");
+        if (link != null) link.pause();
+        ObjectNode out = promoted(by, "Promoted this server to primary; the other one was said to be stopped");
+        if (link != null) link.tell(serverId(), eraNumber());
+        return out;
+      }
+      if (history().isEmpty()) throw new Conflict("this standby has not had a copy of the primary's journal yet, so it has nothing to carry on with");
+      link.pause();
+      try {
+        String undone = link.takeOver();
+        if (undone != null && !otherStopped) throw new Conflict(undone);
+        ObjectNode out = promoted(by, undone == null ? "Promoted this server to primary; the one before stepped down, and nothing is missing"
+            : "Promoted this server to primary without the one before, which was said to be stopped");
+        if (undone != null) link.tell(serverId(), eraNumber());
+        return out.put("handed_over", undone == null);
+      } catch (RuntimeException e) {
+        if (standing == Standing.STANDBY) link.follow();
+        throw e;
+      }
+    }
+  }
+
+  private ObjectNode promoted(String by, String text) {
+    lock.lock();
+    try {
+      if (closed) throw new Closed();
+      Standing was = standing;
+      int number = Math.max(last().number(), mark == null ? 0 : mark.era()) + 1;
+      long before = seq();
+      ObjectNode d = Json.obj();
+      d.set("era", eraJson(new Era(token(), number, before, (mark == null ? "srv_" + token() : mark.server()) + "/" + number)));
+      standing = Standing.PRIMARY;
+      // On disk before anything is done as the primary, and before the file that says this is none goes.
+      try { admin("engine.promote", by, text, d); sync(); } catch (RuntimeException e) { standing = was; throw e; }
+      try { Mark.delete(journal.path().toAbsolutePath().getParent()); }
+      catch (IOException e) { System.err.println("baton: could not delete the note beside the journal that this server is no primary; the journal says otherwise and is believed: " + e.getMessage()); }
+      mark = null;
+      heardAt = heardSeq = 0;
+      recoveredRuns = interruptedSteps = 0;
+      toWork();
+      System.err.println("baton: this server is now the primary (era " + number + "), and carries on " + count(recoveredRuns, "run"));
+      return Json.obj().put("role", standing.word()).put("era", number).put("records", before).put("resumed_runs", recoveredRuns).put("restarted_steps", interruptedSteps);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Lets go of a standby that is gone for good, which makes room for another. */
+  public ObjectNode forgetStandby(String by) {
+    lock.lock();
+    try {
+      needPrimary();
+      if (standbyId == null) throw new NotFound("this server has no standby");
+      admin("standby.forget", by, "Let go of the standby", Json.obj().put("server", standbyId));
+      heardAt = heardSeq = 0;
+    } finally {
+      lock.unlock();
+    }
+    sync();
+    return Json.obj().put("forgotten", true);
+  }
+
+  /** Before closing: waits until the standby, if there is one within reach, has every record. @return whether it has */
+  public boolean awaitStandby(long maxWaitMs) throws InterruptedException {
+    if (standing != Standing.PRIMARY || !standbyNear()) return true;
+    try { sync(); } catch (JournalDown e) { return false; }
+    long deadline = now() + maxWaitMs;
+    while (heardSeq < syncedSeq()) {
+      if (now() >= deadline) return false;
+      Thread.sleep(5);
+    }
+    return true;
   }
 
   // ---------------------------------------------------------------- access keys
@@ -2188,6 +2701,7 @@ public final class Engine implements AutoCloseable {
     lock.lock();
     try {
       if (!journal.onDisk()) throw new Conflict("this engine keeps everything in memory, so there is no journal to compact");
+      if (standing != Standing.PRIMARY) throw notPrimary();
       long before = journal.size();
       compact();
       long after = journal.size();
@@ -2370,6 +2884,7 @@ public final class Engine implements AutoCloseable {
         int[] c = counts.getOrDefault(name, new int[3]);
         w.put("active_runs", c[0]).put("failed_runs", c[1]).put("waiting_runs", c[2]);
       }
+      out.set("standing", standing());
       out.set("storage", storage());
       out.set("keys", keys());
       Runtime rt = Runtime.getRuntime();
@@ -2785,6 +3300,7 @@ public final class Engine implements AutoCloseable {
       out.put("waiting_count", waitingSteps);
       out.set("waiting", waiting(MAX_WAITING_LISTED));
       out.set("recent_failures", failures);
+      out.set("standing", standing());
       out.putObject("storage").put("journal_bytes", journal.size()).put("events", liveEvents).put("retained_runs_limit", retain)
           .put("recovered_runs", recoveredRuns).put("interrupted_steps", interruptedSteps).put("dropped_bytes", journal.droppedBytes());
       if (journalError != null) ((ObjectNode) out.get("storage")).put("journal_error", journalError);
@@ -2820,6 +3336,7 @@ public final class Engine implements AutoCloseable {
   }
 
   @Override public void close() {
+    if (link != null) link.close();
     lock.lock();
     try {
       if (closed) return;

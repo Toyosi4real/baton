@@ -79,6 +79,7 @@ class RolesTest {
         {"admin", "GET", "/api/admin/audit"}, {"admin", "GET", "/api/admin/limits"}, {"admin", "POST", "/api/admin/limits"}, {"admin", "POST", "/api/admin/compact"},
         {"admin", "GET", "/api/admin/retention"}, {"admin", "POST", "/api/admin/retention"}, {"admin", "GET", "/api/admin/bulk"}, {"admin", "POST", "/api/admin/bulk"},
         {"admin", "POST", "/api/admin/workflows/nope/pause"}, {"admin", "POST", "/api/admin/workflows/nope/resume"},
+        {"admin", "GET", "/api/admin/journal"}, {"admin", "GET", "/api/admin/journal/copy"}, {"admin", "POST", "/api/admin/step-down"}, {"admin", "POST", "/api/admin/promote"}, {"admin", "DELETE", "/api/admin/standby"},
         {"admin", "POST", "/api/admin/engine/pause"}, {"admin", "POST", "/api/admin/engine/resume"}};
     try (Engine engine = new Engine(null, 8, 100, null); Api api = open(engine, "start-up")) {
       for (Engine.Role has : Engine.Role.values()) {

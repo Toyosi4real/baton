@@ -87,6 +87,18 @@ class MainTest {
     assertEquals("--key must not be empty", refused("serve", "--key", " "));
   }
 
+  @Test void aStandbyIsToldWhomToFollow(@TempDir Path dir) {
+    assertEquals("http://10.0.0.5:7800", Main.toFollow("http://10.0.0.5:7800/").toString());
+    assertEquals("https://baton.example/one", Main.toFollow("https://baton.example/one").toString());
+    assertTrue(refused("serve", "--follow", "10.0.0.5:7800").contains("--follow"));
+    assertTrue(refused("serve", "--follow", "ftp://10.0.0.5").contains("must be an address such as http://10.0.0.5:7800"));
+    String secret = refused("serve", "--follow", "http://ada:s3cret@10.0.0.5");
+    assertTrue(secret.contains("--follow-key") && !secret.contains("s3cret"), secret);
+    assertTrue(refused("serve", "--follow-key", "k").contains("goes with --follow"));
+    assertTrue(refused("serve", "--follow", "http://10.0.0.5", "--memory").contains("does not go with --memory"));
+    assertTrue(refused("serve", "--follow", "http://10.0.0.5", "--demo").contains("--demo does not go with --follow"));
+  }
+
   @Test void whatHttpStepsMayCallIsReadFromTheCommandLine(@TempDir Path dir) throws Exception {
     String file = Files.writeString(dir.resolve("w.json"), "{\"name\":\"w\",\"steps\":[{\"id\":\"a\",\"type\":\"http\",\"params\":{\"url\":\"http://10.0.0.5:8080/\"}}]}").toString();
     assertTrue(printed(true, 1, "validate", file).endsWith("is not a valid workflow: step 'a': an http step may not call '10.0.0.5', which is in a private network; to allow it, start the server with --allow-http 10.0.0.5"));
