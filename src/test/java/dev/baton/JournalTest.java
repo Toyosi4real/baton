@@ -1,6 +1,7 @@
 package dev.baton;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -165,6 +166,38 @@ class JournalTest {
       j.sync();
     }
     assertEquals(List.of("written while interrupted", "written afterwards"), readAll(file, null));
+  }
+
+  @Test void whatIsOnDiskIsReadBackInPieces() throws Exception {
+    Path file = dir.resolve("journal.log"), copy = dir.resolve("copy");
+    try (Journal j = Journal.open(file, b -> { })) {
+      List<String> put = new ArrayList<>();
+      for (int i = 0; i < 300; i++) { String r = i + "x".repeat(i % 7 * 50); put.add(r); j.append(r.getBytes(StandardCharsets.UTF_8)); }
+      assertEquals(0, j.frames(j.generation(), 0, 1000).length, "a record that a power cut could still take is not handed out");
+      j.sync();
+      j.append("late".getBytes(StandardCharsets.UTF_8));
+      for (int most : new int[] {1, 100, 1000, 1 << 20}) {
+        List<String> got = new ArrayList<>();
+        for (byte[] b; (b = j.frames(j.generation(), got.size(), most)).length > 0; )
+          for (java.nio.ByteBuffer in = java.nio.ByteBuffer.wrap(b); in.hasRemaining(); ) { byte[] one = new byte[in.getInt()]; in.getInt(); in.get(one); got.add(new String(one, StandardCharsets.UTF_8)); }
+        assertEquals(put, got, "in pieces of " + most);
+      }
+      Files.write(copy, j.part(j.generation(), 0, 1 << 20));
+      assertTrue(Journal.sound(copy));
+      Files.write(copy, j.part(j.generation(), 0, 1000));
+      assertFalse(Journal.sound(copy), "cut in the middle of a record");
+      long before = j.generation();
+      j.rewrite(List.of("a".getBytes(StandardCharsets.UTF_8), "b".getBytes(StandardCharsets.UTF_8)));
+      assertEquals(0, j.frames(before, 0, 1000).length, "places in the file before a rewrite mean nothing after it");
+      assertEquals(null, j.part(before, 0, 1000));
+      j.append("c".getBytes(StandardCharsets.UTF_8));   // still goes to the end, wherever was read last
+      j.sync();
+      assertEquals(j.lastCrc(), j.checksumOf(3));
+      assertEquals(3, j.count());
+    }
+    List<String> all = new ArrayList<>();
+    Journal.open(file, b -> all.add(new String(b, StandardCharsets.UTF_8))).close();
+    assertEquals(List.of("a", "b", "c"), all);
   }
 
   @Test void onlyOneProcessMayUseAFolder() throws IOException {
