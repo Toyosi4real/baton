@@ -29,6 +29,7 @@ Any process longer than one request has the same problems. The server restarts b
 - **Undo (compensation).** A step can say how to reverse itself. When a run fails for good or is cancelled, the steps that completed are undone, newest first, each undo with its own retries. So is a step that was cut off while it ran, since it may have taken effect. The run ends as *undone*, or as *undo failed* when an undo could not finish and a person has to look. It survives a restart like everything else. See [Undoing a run](#undoing-a-run).
 - **Checks before saving.** A workflow is refused, with the reason, if steps depend on each other in a circle, a step reads the output of a step that is not certain to have finished first, a step, its `params` or the workflow itself has a field the engine would ignore, such as `retries` for `retry` or, on a `wait`, `timeout` for `timeout_ms` (the message names the field that was probably meant), or a parameter holds something written like a placeholder that is not one, such as `{{input.items[0]}}` for `{{input.items.0}}`.
 - **Console.** Live overview, searchable run list, and for each run a step graph, a timeline of every attempt, the event history, and each step's parameters and output. When a run is undone, the graph numbers the steps in the order they were undone and the page lists every undo and each of its attempts. Approve, reject, cancel, retry, undo and resume from the page. Light and dark, and usable on a phone.
+- **A standby.** A second server can follow the journal of the first, and be promoted by an operator when the first is gone. The runs carry on from where they were. See [A standby](#a-standby).
 - **Admin.** Pause and resume the whole engine or one workflow, change how many steps may run at once (overall and per workflow) without a restart, delete old finished runs, compact the journal, retry every failed run or cancel every waiting run of a workflow, and create and revoke API keys that may read, operate or administer. Everything set here survives a restart, and every action is kept in an audit trail. See [Admin](#admin).
 
 ![One run: step graph, a timeline of each attempt including retries, and the event history](docs/run.png)
@@ -50,7 +51,7 @@ Open http://127.0.0.1:7800. `--demo` adds five sample workflows and starts a run
 ```
 baton serve [--port 7800] [--host 127.0.0.1] [--data ./baton-data] [--memory]
             [--key <secret>] [--workers 64] [--retain 2000] [--drain 5] [--demo]
-            [--allow-http <where>]
+            [--allow-http <where>] [--follow <url> [--follow-key <secret>]]
 baton validate [--allow-http <where>] <file.json>...
 baton bench [--runs 20000]
 baton --version
@@ -316,6 +317,60 @@ Status shows the version, how long the engine has been up, the Java version, the
 
 **How it stays set.** A pause, a limit, a key and a deletion are events in the same journal as everything else, written before they take effect and applied by the same code when the journal is read again. When the journal is compacted, the settings are written once as they stand and the actions that led to them are kept as the audit trail.
 
+## A standby
+
+A standby is a second server with a data folder of its own, which copies the journal of the first, the primary, as it is written. It is started with the primary's address:
+
+```bash
+java -jar target/baton.jar serve --host 10.0.0.6 --data ./standby-data --follow http://10.0.0.5:7800
+```
+
+If the primary asks for a key, the standby needs one **with the role `admin`**, in `BATON_FOLLOW_KEY` or `--follow-key`. A `read` or `operate` key is refused: the journal holds the input and output of every run, the audit trail and the fingerprints of the access keys, and a standby can have the primary step down. Put TLS in front of the primary if the line between the two is not private.
+
+While it follows, a standby has the same workflows, runs, settings and access keys, and its console and API can be used to look at them. It starts nothing, and refuses every change with `503` and the primary's address. `/api/health` answers `503` with the status `standby`, so a load balancer sends the traffic to the primary only. A standby that was stopped, or lost the line, goes on from the last record it has. One that starts empty, or so far behind that the primary has rewritten its journal since, gets a full copy. A primary has one standby at a time.
+
+Start it with the same `--retain`, `--allow-http`, `--workers` and `BATON_SECRET_` variables as the primary, and with the same step types if you have your own: those are not in the journal, and count from the moment it is promoted.
+
+### Promoting the standby
+
+**This is done by a person, never automatically.** Two servers on a broken line cannot tell whether the other one is down or only out of reach, and if both worked, every step would be done twice.
+
+```bash
+curl -X POST 10.0.0.6:7800/api/admin/promote                              # the primary can still be reached
+curl 10.0.0.6:7800/api/admin/promote -d '{"other_stopped": true}'         # it cannot
+```
+
+Or use *Promote* on the standby's Admin page. It takes an `admin` key.
+
+- **If the primary answers,** it starts nothing more, gives the steps it is running five seconds to finish, and steps down. The standby fetches what it still lacks and takes over. Nothing is lost, so this is also how to move Baton to another machine.
+- **If it does not answer,** the promotion is refused, unless the request says `other_stopped`. **Before you send that, make sure that the old primary is stopped and will stay so, or that it is cut off from every service its steps call.** Nothing in Baton can check this for you. While a primary that is only out of reach goes on working, its steps are done by both servers.
+
+The new primary then picks up every run as an engine does after a restart. Waiting runs wait on, timers and retries are armed, and steps whose result is in its journal are not run again. A step that was running is run again with the `Idempotency-Key` it had before. Send clients to the new address yourself: Baton does not move one.
+
+### What can be lost
+
+The primary confirms a change when it is on its own disk. It does not wait for the standby, which is sent a record only after that. So if the primary is lost for good, **whatever it had confirmed and not yet sent is missing** from the standby: normally the last moments, and everything since the line broke if the standby was not connected. The Admin page of both servers and `baton_standby_behind_events` in the metrics say how far behind it is. What that means for a run:
+
+- A run that was started in that window is not there. Starting it again with its key starts it once on the new primary, even if the old one had begun it.
+- A signal is not there either, and the run waits for it again.
+- A step that finished in that window is run again, with the same `Idempotency-Key`.
+
+An orderly stop of the primary (Ctrl-C or TERM) finishes its running steps within `--drain` and then gives a connected standby up to two seconds to fetch the last records. It says so if the standby did not get them all.
+
+### When the old primary comes back
+
+It cannot take up its work, and it cannot put its journal in the place of the newer one:
+
+- **It waits before it does anything.** That it has a standby is in its own journal, on disk before the standby gets its first record. An engine that finds this when it starts is *held*: it starts no step and no timer and refuses changes until its standby calls it to follow, which a standby that was promoted never does. An ordinary restart of the primary goes through this too, and takes about as long as the standby needs to call again.
+- **It is told.** The new primary goes on calling the address it used to follow until it has an answer. The old one then notes in `standing.json`, beside its journal, that it was superseded, and stays so across restarts. This also stops an old primary that had never gone down and was only out of reach, steps in progress included, as soon as the line is back. Keep `--follow` in the new primary's start command until then: once promoted it no longer follows that address, and only uses it for this.
+- **Journals have an order.** Each promotion begins a new *era*, a number and a random id, recorded in the journal. A server never takes records from one whose era is older, nor from a primary that lacks records it has itself, as after restoring an old disk.
+
+If primary and standby are both down and only the old primary can be started, it stays held, because it cannot know. Promote it with `other_stopped` if the standby was not promoted. If the standby is gone for good while the primary runs, let go of it on the Admin page or with `DELETE /api/admin/standby`, or the primary will wait for it at its next start.
+
+To make the old primary the new standby, start it with `--follow` and the new primary's address. Records that only it had are not merged. If there are any, its journal is kept as `journal.log.superseded-<time>` and a full copy takes its place.
+
+Promote only one of the two. If both are promoted by hand while they cannot reach each other, neither era is newer and neither server gives way: the one that was the standby says so on its Admin page, and you have to stop one.
+
 ## Your own step types
 
 Your own step types are Java lambdas, registered when the engine is created:
@@ -356,13 +411,13 @@ curl -X POST localhost:7800/api/runs/RUN_ID/compensate
 | `POST /api/runs/{id}/retry` | Continue a failed run from the failure, or a run whose undoing failed from the undo that failed |
 | `POST /api/runs/{id}/compensate` | Undo the steps of a failed or cancelled run that completed or were cut off, and still stand |
 | `GET /api/stats` | Counts, durations, failing steps, and the 20 steps that have waited longest for a signal; `waiting_count` is how many there are |
-| `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written. Run counts are of the runs the engine remembers, so they are gauges |
+| `GET /api/metrics` | The same numbers as text for Prometheus to scrape: runs by status and by workflow, steps running and waiting for a place, the limit, retries, durations, journal size, whether the engine is paused, whether the journal can be written, whether this is the primary and how far behind its standby is. Run counts are of the runs the engine remembers, so they are gauges |
 | `GET /api/events` | Server-sent stream that says when something changed |
-| `GET /api/health` | For a load balancer or a monitor: 200 while the engine can do its work, 503 with the reason while it cannot write its journal or is shutting down. A paused engine is well. Never needs the key |
+| `GET /api/health` | For a load balancer or a monitor: 200 while the engine can do its work, 503 with the reason while it cannot write its journal, is shutting down or is not the [primary](#a-standby). A paused engine is well. Never needs the key |
 | `GET /api/me` | The name and role of the key that makes the call |
 | `GET /api/meta` | Version, whether a key is needed, whether sample data is on. Never needs the key |
 
-Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal. With `--key`, or once an access key has been created, every call except `/api/meta` and `/api/health` needs `Authorization: Bearer <key>`. A `read` key may make the `GET` calls above, an `operate` key also those that start a run or act on one, and the rest take an `admin` key; see [Access keys](#admin).
+Errors are `{"error": "..."}` with 400, 401, 403, 404, 405 (with an `Allow` header naming the methods the path takes), 409, 413 or 500, or 503 for a change that arrives while the engine is shutting down or cannot write its journal, or at a server that is not the [primary](#a-standby). With `--key`, or once an access key has been created, every call except `/api/meta` and `/api/health` needs `Authorization: Bearer <key>`. A `read` key may make the `GET` calls above, an `operate` key also those that start a run or act on one, and the rest take an `admin` key; see [Access keys](#admin).
 
 The calls behind the Admin page:
 
@@ -386,6 +441,9 @@ curl localhost:7800/api/admin/keys -d '{"name": "deploy pipeline", "role": "oper
 | `POST /api/admin/bulk` | `{"action": "retry_failed", "workflow": "name"}`, or `cancel_waiting`. Answers with how many runs it acted on |
 | `GET` `POST /api/admin/keys` | List keys (name, role, first characters, when and by whom; never the key). `{"name": "...", "role": "read"}` creates one and answers with the key, once. `role` is `read`, `operate` or `admin`; left out, it is `admin` |
 | `DELETE /api/admin/keys/{id}` | Revoke a key |
+| `POST /api/admin/promote` | Make this server the primary. 409 if the other one could not be asked to step down; `{"other_stopped": true}` says that it is stopped. See [A standby](#a-standby) |
+| `DELETE /api/admin/standby` | Let go of a standby that is gone for good, which makes room for another |
+| `GET /api/admin/journal` `…/copy`, `POST /api/admin/step-down` | What a standby calls on its primary |
 | `GET /api/admin/audit?limit=` | The audit trail, newest first, up to 2,000 entries |
 
 ## What "durable" means here
@@ -421,11 +479,13 @@ The journal took 930 bytes per run. The steps here do no real work, so this is t
 mvn test
 ```
 
-239 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
+258 tests: the condition language and placeholders, every validation rule, what is refused in a request and why, secrets that must not reach the journal, ordering, parallel steps, retries and backoff timing (and a server's `Retry-After`), time limits for steps and for whole runs, branching, signals (including ones that arrive early, too late or under the wrong name), cancellation, idempotent starts, versions, the concurrency limit, the HTTP API end to end, and the command line's messages for mistyped options. Restart behaviour is tested by closing an engine mid-run and opening a new one on the same folder: sleeping, waiting, retrying and interrupted steps all resume, and completed steps are shown not to run a second time.
 
 The journal is tested against what goes wrong with files. Torn and corrupted tails are cut off or set aside. A stand-in for a disk that fills up writes half of a record and then fails, and the tests check that a step which finished meanwhile is recorded once there is room and not done again, that a cancel which could not be recorded interrupts nothing, that a rewrite of the journal which fails leaves the old one in use, and that everything reads back whole afterwards.
 
 Repeating is tested against a server that is not ready at first: the step stops at the answer it waits for and at its maximum, and an engine opened on every prefix of the journal of such a run still ends with exactly as many times as allowed.
+
+The standby is tested with two servers on 127.0.0.1, each with its own port and data folder. While following, both show the same runs, field for field, and the standby runs no step and refuses every call that changes something. Then the primary goes away: in the middle of a step, a wait, a sleep, a retry and the writing of a record, and once as a process that is killed. The standby is promoted and every run is finished, with the calls that reached the outside counted by idempotency key. One test cuts the line after every record of a run in turn. Others start the old primary again after the promotion, with and without a line to the new one, keep it running through the promotion, put it back to an older copy of its disk, and show what becomes of records that it had confirmed and not sent.
 
 Going through a list is tested with lists of different lengths in the same workflow, items that finish out of order, fail, are undone or are interrupted, and, as above, an engine opened on every prefix of the journal, which has to run exactly the items with no result in it.
 
@@ -445,6 +505,8 @@ Every Admin control has tests, and each is checked across a restart by closing t
 src/main/java/dev/baton/
   Engine.java     runs, events, scheduling, recovery, administration, views
   Journal.java    checksummed append-only log
+  Standby.java    following a primary, and taking its place
+  Mark.java       the note beside a journal that is not a primary's
   Slots.java      limits on steps running at once
   Defs.java       reading and validating workflow definitions
   Expr.java       the condition language
@@ -459,7 +521,8 @@ src/main/resources/ui/   the console (plain HTML, CSS and JavaScript)
 
 ## Limits
 
-- One process on one machine. There is no clustering, so the machine is a single point of failure and the ceiling on throughput.
+- One server does all the work, so one machine is the ceiling on throughput. A [standby](#a-standby) can take its place, but a person has to promote it, and what the primary had not sent by then is missing. There is one standby at a time, and no election.
+- The console and the API of a standby are for looking only. Changes sent to it are refused, not passed on.
 - Everything the engine remembers is held in memory; `--retain` bounds it.
 - All state changes take one lock. That keeps the event order simple to reason about and is the reason for the throughput ceiling above.
 - A step's output can be at most 256 KB, and its parameters, once their placeholders are filled in, 1 MB; neither may be nested more than 500 levels deep, and nor may a run's input. A step over one of these limits fails without being retried, and says which.

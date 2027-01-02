@@ -50,6 +50,11 @@ main:focus-visible { outline: none; }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--completed) 60%, transparent); } 70%, 100% { box-shadow: 0 0 0 7px transparent; } }
 
 main { position: relative; z-index: 1; max-width: 1320px; margin: 0 auto; padding: 28px 24px 64px; outline: none; }
+#standing { position: relative; z-index: 1; max-width: 1320px; margin: 0 auto; padding: 20px 24px 0; }
+#standing:empty { display: none; }
+#standing .banner { margin: 0; }
+.check { display: flex; align-items: flex-start; gap: 10px; margin: 14px 0 10px; font-size: 13px; line-height: 1.5; cursor: pointer; }
+.check input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
 .page-head p { margin: 4px 0 0; color: var(--muted); max-width: 70ch; }
 .crumbs { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 12.5px; margin-bottom: 8px; }
@@ -352,6 +357,7 @@ dialog.modal[open] { animation: in .16s ease-out; }
   #role-badge:not([hidden]) ~ .btn { padding: 0 2px; }
   .top:has(#role-badge:not([hidden])) #nav a { padding: 0 4px; }
   main { padding: 18px 14px 48px; }
+  #standing { padding: 14px 14px 0; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tile .v { font-size: 22px; }
   th, td { padding: 10px 12px; }

@@ -76,7 +76,7 @@ const undoGlyph = (size) => s('svg', { class: 'undo-glyph', viewBox: '0 0 12 12'
 const undoIcon = (attrs = {}) => s('path', { d: 'M4.2 2.2 1.6 4.8l2.6 2.6M1.9 4.8h5.2a3.1 3.1 0 0 1 0 6.2H4.6', fill: 'none', 'stroke-width': 1.5, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', ...attrs });
 
 /** Said wherever work is being held back because an administrator paused the engine. */
-const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}, 'The engine is paused. '), `Nothing new starts until it is resumed. ${rest} `, can('admin') && h('a', { class: 'inline', href: '#/admin' }, 'Open Admin'));
+const pausedBanner = (rest) => h('div', { class: 'banner s-WAITING' }, h('b', {}, 'The engine is paused. '), `Nothing new starts until it is resumed. ${rest} `, may('admin') && h('a', { class: 'inline', href: '#/admin' }, 'Open Admin'));
 
 /** Said while the journal cannot be written: nothing on the page can change until it can. */
 const journalBanner = (why) => h('div', { class: 'banner s-FAILED', role: 'alert' }, h('b', {}, 'The journal cannot be written. '), `${why}. No run moves on and every change is refused, so that nothing is done that is not recorded. The engine carries on by itself once there is room or the disk answers again.`);
@@ -144,7 +144,7 @@ function tip(target, build) {
 
 // ---------------------------------------------------------------- talking to the engine
 
-const state = { key: sessionStorage.getItem('baton-key') || '', role: null, meta: null, page: null, visit: 0, selected: null, drafts: {} };
+const state = { server: 'primary', key: sessionStorage.getItem('baton-key') || '', role: null, meta: null, page: null, visit: 0, selected: null, drafts: {} };
 
 async function api(path, opts = {}) {
   const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}) };
@@ -152,6 +152,7 @@ async function api(path, opts = {}) {
   let res;
   try { res = await fetch(`/api${path}`, { method: opts.method || 'GET', headers, body: opts.body ? JSON.stringify(opts.body) : undefined, signal: opts.signal }); }
   catch { throw Object.assign(new Error('The engine cannot be reached.'), { unreachable: true }); }
+  noteStanding(res.headers.get('Baton-Standing') || 'primary');
   if (res.status === 401) { showGate(true); throw new Error('key needed'); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `the engine answered ${res.status}`);
@@ -160,14 +161,30 @@ async function api(path, opts = {}) {
 
 const ROLES = ['read', 'operate', 'admin'];
 /** Whether the key this console is signed in with may do what takes this role. The server decides; this is only so that no button is shown that it would refuse. */
-const can = (role) => !state.role || ROLES.indexOf(state.role) >= ROLES.indexOf(role);
+const may = (role) => !state.role || ROLES.indexOf(state.role) >= ROLES.indexOf(role);
+/** Whether it may, and this server takes changes at all: only a primary does. */
+const can = (role) => may(role) && state.server === 'primary';
+
+const STANDING = {
+  standby: ['This is a standby. ', 'It copies the journal of the primary and does no work. Everything can be looked at here, and nothing changed. '],
+  held: ['This server is waiting for its standby. ', 'It does not know whether the standby was promoted while it was stopped, so it does no work until the standby calls or someone promotes this server. '],
+  superseded: ['Another server has taken over. ', 'This one was the primary before. It does no work any more, and what it shows is as it was then. '],
+};
+/** Every answer says what the server is. When that changes, so do the buttons, and the page is drawn afresh. */
+function noteStanding(now) {
+  if (now === state.server) return;
+  state.server = now;
+  const said = STANDING[now];
+  put($('#standing'), said && h('div', { class: `banner ${now === 'standby' ? 's-RUNNING' : 's-WAITING'}` }, h('b', {}, said[0]), said[1], may('admin') && h('a', { class: 'inline', href: '#/admin' }, 'Open Admin')));
+  if (state.page) setTimeout(route, 0);
+}
 
 /** Asks what this console may do, and shows it: no Admin page to who cannot open it, and a word beside the theme button. */
 async function learnRole() {
   state.role = (await api('/me')).role;
-  document.querySelector('#nav a[data-r="admin"]').hidden = !can('admin');
+  document.querySelector('#nav a[data-r="admin"]').hidden = !may('admin');
   const badge = $('#role-badge');
-  badge.hidden = can('admin');
+  badge.hidden = may('admin');
   badge.textContent = state.role === 'read' ? 'Read only' : 'Operator';
   badge.title = state.role === 'read' ? 'This key can look at everything but the Admin page, and change nothing' : 'This key can start and steer runs, but not change workflows or open the Admin page';
 }
@@ -975,6 +992,21 @@ const Admin = {
   mount(main) {
     this.data = null;
     const card = (title, sub, ...rest) => h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, title), sub), rest);
+    clearInterval(this.tick);
+    this.tick = setInterval(() => refresh(600), 2000);
+    if (state.server !== 'primary') {
+      main.replaceChildren(
+        h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Admin'), h('p', {}, 'This server takes no changes. It can be made the primary, which does the work; the controls of the engine are on the primary.'))),
+        h('div', { id: 'admin-note' }),
+        h('div', { class: 'grid cols-2' },
+          h('div', { class: 'stack' },
+            card('This server', h('span', { id: 'standing-pill' }), h('div', { class: 'card-body', id: 'standing-body' }, h('div', { class: 'empty' }, 'Loading…'))),
+            card('Audit trail', h('span', { class: 'sub', id: 'audit-count' }), h('div', { class: 'list audit', id: 'audit' }))),
+          h('div', { class: 'stack' },
+            card('Status', h('span', { class: 'sub', id: 'status-sub' }), h('div', { class: 'card-body', id: 'status' })),
+            card('Journal and storage', h('span', { class: 'sub', id: 'storage-sub' }), h('div', { class: 'card-body' }, h('div', { id: 'storage' }))))));
+      return;
+    }
     main.replaceChildren(
       h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Admin'), h('p', {}, 'Controls that change how the engine behaves. Each change is written to the journal before it takes effect, so it is still in force after a restart, and each is listed in the audit trail.'))),
       h('div', { id: 'admin-note' }),
@@ -1007,14 +1039,21 @@ const Admin = {
                 h('option', { value: 'read' }, 'Read'), h('option', { value: 'operate' }, 'Operate'), h('option', { value: 'admin', selected: true }, 'Admin'))),
               h('button', { class: 'btn primary', type: 'submit' }, 'Create key')),
             h('p', { class: 'hint key-hint' }, 'Read sees workflows and runs. Operate also starts, signals, cancels, retries and undoes runs. Admin also changes workflows and uses this page.')))));
-    clearInterval(this.tick);
-    this.tick = setInterval(() => refresh(600), 2000);
   },
   unmount() { clearInterval(this.tick); },
   fail(e) { const n = $('#admin-note'); if (n) n.replaceChildren(h('div', { class: 'err', style: 'margin-bottom:16px' }, e.unreachable ? e.message : `The engine could not answer: ${e.message}`)); },
 
   async update() {
     const d = await load('/admin');
+    if (!$('#engine-body') !== (d.standing.role !== 'primary')) return;   // it has changed places just now, and the page is about to be drawn afresh
+    if (d.standing.role !== 'primary') {
+      put($('#admin-note'), d.storage.journal_error && journalBanner(d.storage.journal_error));
+      this.drawStanding(d);
+      this.drawAudit(d);
+      this.drawStatus(d);
+      this.drawStorage(d);
+      return;
+    }
     if (!this.data) $('#key-role').value = d.access.key_required ? 'read' : 'admin';   // the first key has to be an admin one; after it, the least is offered
     this.data = d;
     put($('#admin-note'), d.storage.journal_error && journalBanner(d.storage.journal_error));
@@ -1025,6 +1064,39 @@ const Admin = {
     this.drawStatus(d);
     this.drawStorage(d);
     this.drawKeys(d);
+  },
+
+  drawStanding(d) {
+    const t = d.standing, p = t.primary;
+    const [word, look] = t.role === 'standby' ? (p.connected ? ['Following', 'COMPLETED'] : ['Not connected', 'FAILED']) : t.role === 'held' ? ['Waiting', 'WAITING'] : ['Superseded', 'CANCELLED'];
+    $('#standing-pill').replaceChildren(pill(look, word));
+    put($('#standing-body'),
+      h('dl', { class: 'kv wide' },
+        h('dt', {}, 'Role'), h('dd', {}, t.role === 'standby' ? 'Standby' : t.role === 'held' ? 'Primary, held until its standby calls' : 'Primary before, replaced since'),
+        p && [h('dt', {}, 'Follows'), h('dd', { class: 'mono' }, p.url),
+          h('dt', {}, 'Last heard'), h('dd', {}, p.heard_at ? ago(p.heard_at, d.now) : 'Not yet'),
+          h('dt', {}, 'Has'), h('dd', {}, !p.heard_at ? 'Unknown' : p.behind ? `All but ${plural(p.behind, 'event')} of the primary` : p.connected ? 'Everything the primary has sent to disk' : 'Everything up to then; what came after is not known'),
+          p.problem && [h('dt', {}, 'Problem'), h('dd', {}, p.problem)]],
+        h('dt', {}, 'Era'), h('dd', {}, `${t.era}: ${t.era < 1 ? 'nothing has been copied yet' : t.role === 'superseded' ? 'the server that took over has begun a later one' : t.era === 1 ? 'no server has been promoted' : `${plural(t.era - 1, 'promotion')} so far`}`)),
+      h('div', { class: 'ctl', style: 'margin-top:14px' },
+        h('p', {}, t.role === 'standby' ? 'Promoting makes this server the primary. If the other one answers, it steps down first and nothing is lost.' : 'Promoting makes this server the primary again. Only do that if no other server is.'),
+        h('button', { class: 'btn primary', type: 'button', 'data-focus': 'promote', onclick: () => this.promote(t) }, 'Promote…')));
+  },
+
+  promote(t) {
+    const sure = h('input', { type: 'checkbox', id: 'other-stopped' });
+    ask({
+      title: 'Make this server the primary?',
+      body: [
+        h('p', {}, t.role === 'standby' ? 'The primary is asked to finish the steps it is running and step down, and this server carries on from there. If it cannot be reached, only you can know that it is stopped.'
+          : 'This server cannot ask the other one. Make sure that it is stopped, or is not the primary.'),
+        h('label', { class: 'check' }, sure, h('span', {}, 'The other server is stopped and will stay so, or is cut off from everything it calls. Two primaries would each do the same work.')),
+        h('p', { class: 'hint' }, 'Whatever the other server recorded and had not sent is then missing here.')],
+      confirm: 'Promote',
+      run: async () => {
+        const r = await api('/admin/promote', { method: 'POST', body: { other_stopped: sure.checked } });
+        toast(`This server is now the primary, with ${plural(r.resumed_runs, 'run')} in progress`);
+      } });
   },
 
   drawEngine(d) {
@@ -1133,7 +1205,7 @@ const Admin = {
   drawAudit(d) {
     $('#audit-count').textContent = d.audit_total ? `${plural(d.audit_total, 'action')}, newest first` : '';
     put($('#audit'), (d.audit.length ? d.audit.map((a) => h('div', { class: 'row' },
-      h('span', { class: `dot ${/pause|revoke|purge|cancel|delete/.test(a.action) ? 's-WAITING' : 's-RUNNING'}` }),
+      h('span', { class: `dot ${/pause|forget|promote|revoke|purge|cancel|delete/.test(a.action) ? 's-WAITING' : 's-RUNNING'}` }),
       h('div', { class: 'grow' }, h('div', { class: 't', title: a.text }, a.text), h('div', { class: 's' }, `by ${a.by}`)),
       h('span', { class: 'when', title: new Date(a.ts).toLocaleString() }, ago(a.ts, d.now))))
       : [h('div', { class: 'empty' }, h('b', {}, 'Nothing yet'), 'Every change made on this page is listed here, with who made it.')]),
@@ -1147,14 +1219,27 @@ const Admin = {
       + (r.resumed_runs ? `; resumed ${r.resumed_runs} in progress${r.restarted_steps ? `, restarting ${plural(r.restarted_steps, 'step')} that had been cut off` : ''}` : '; nothing was in progress')
       + (r.damaged_file ? `; a record was damaged, and the ${bytes(r.dropped_bytes)} from it on were set aside in ${r.damaged_file}` : r.dropped_bytes ? `; dropped ${bytes(r.dropped_bytes)} of an unfinished write` : '')
       + (r.paused ? '; the engine was paused, and stayed paused' : '');
-    $('#status').replaceChildren(h('dl', { class: 'kv wide' },
+    put($('#status'), h('dl', { class: 'kv wide' },
       h('dt', {}, 'Version'), h('dd', {}, `Baton ${s.version}`),
       h('dt', {}, 'Up for'), h('dd', {}, `${dur(s.uptime_ms)}, since ${new Date(s.started_at).toLocaleString()}`),
       h('dt', {}, 'Java'), h('dd', {}, `${s.java_version}${s.java_vendor ? ` (${s.java_vendor})` : ''}`),
       h('dt', {}, 'Machine'), h('dd', {}, `${s.os}, ${plural(s.processors, 'processor')}, process ${s.pid}`),
       h('dt', {}, 'Worker threads'), h('dd', {}, `${num(s.step_threads)} in use of up to ${num(s.step_threads_max)} running at once. Each step has a virtual thread of its own; the process has ${num(s.jvm_threads)} ordinary threads.`),
       h('dt', {}, 'Memory'), h('dd', {}, `${bytes(s.heap_used_bytes)} in use of at most ${bytes(s.heap_max_bytes)}`),
-      h('dt', {}, 'Last start found'), h('dd', {}, found)));
+      h('dt', {}, 'Last start found'), h('dd', {}, found),
+      d.standing.standby ? [h('dt', {}, 'Standby'), h('dd', {}, this.standbyText(d))] : [],
+      d.standing.other_not_told ? [h('dt', {}, 'Old primary'), h('dd', {}, `Has not been told yet that this server took its place: ${d.standing.other_not_told}`)] : []));
+  },
+
+  /** How the standby is, as its primary sees it, and a way to let go of one that will not come back. */
+  standbyText(d) {
+    const b = d.standing.standby;
+    return [b.connected ? (b.behind ? `Connected, ${plural(b.behind, 'event')} behind` : 'Connected, and has everything') : b.heard_at ? `Last heard ${ago(b.heard_at, d.now)}; it lacks what was recorded since` : 'Has not called since this server started',
+      !b.connected && can('admin') && [' · ', h('button', { class: 'pick inline', type: 'button', 'data-focus': 'forget-standby', onclick: () => ask({
+        title: 'Let go of the standby?',
+        body: h('p', {}, 'Do this only if it is gone for good and was never promoted. Another standby can then join, and this server no longer waits for the old one when it starts.'),
+        confirm: 'Let go', danger: true,
+        run: async () => { await api('/admin/standby', { method: 'DELETE' }); toast('The standby was let go'); } }) }, 'Let go…')]];
   },
 
   drawStorage(d) {
@@ -1167,7 +1252,7 @@ const Admin = {
         h('dt', {}, 'Oldest record'), h('dd', {}, st.oldest_ts ? `${new Date(st.oldest_ts).toLocaleString()} (${ago(st.oldest_ts, d.now)})` : 'None yet'),
         h('dt', {}, 'Runs'), h('dd', {}, `${num(st.runs)} remembered, ${num(st.finished_runs)} of them finished. The last ${num(st.retained_runs_limit)} finished runs are kept.`),
         st.on_disk && [h('dt', {}, 'File'), h('dd', { class: 'mono' }, st.path)]),
-      h('div', { class: 'ctl', style: 'margin-top:14px' },
+      can('admin') && h('div', { class: 'ctl', style: 'margin-top:14px' },
         h('p', {}, 'Compacting rewrites the journal without the events of runs that have been forgotten. It happens by itself when they are more than half the file.'),
         h('button', { class: 'btn', type: 'button', 'data-focus': 'compact', disabled: !st.on_disk, onclick: () => act(async () => {
           const r = await api('/admin/compact', { method: 'POST' });
@@ -1246,6 +1331,13 @@ const Refused = {
   },
 };
 
+/** In place of the editor on a server that takes no changes. */
+const NotHere = {
+  mount(main) {
+    main.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'empty' }, h('b', {}, 'Workflows cannot be saved here'), 'Only the primary takes changes. This server is not the primary.')));
+  },
+};
+
 function showGate(wrong) {
   if (state.page && state.page.unmount) state.page.unmount();
   state.page = null;
@@ -1272,7 +1364,8 @@ function route() {
   if (parts[0] === 'runs') { page = parts[1] ? RunPage : Runs; arg = parts[1]; }
   else if (parts[0] === 'workflows') { page = parts[1] === 'new' ? Editor : parts[1] ? WorkflowPage : Workflows; arg = parts[1]; }
   else if (parts[0] === 'admin') page = Admin;
-  if ((page === Admin || page === Editor) && !can('admin')) page = Refused;
+  if ((page === Admin || page === Editor) && !may('admin')) page = Refused;
+  if (page === Editor && !can('admin')) page = NotHere;
   if (state.page && state.page.unmount) state.page.unmount();
   document.querySelectorAll('#nav a').forEach((a) => {
     const on = a.dataset.r === (parts[0] || 'overview');
